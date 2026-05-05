@@ -1,0 +1,714 @@
+# ==============================================================================
+#  Fichier    : config/dblp_acm.yaml
+#  Rôle       : Centralise TOUS les paramètres pour le dataset dblp_acm
+#  Utilisé par: core/ + models/*.py + viz/plots.py
+#  Dépend de  : rien — couche 1
+#  MIT L1     : BCE, Focal (alpha=0.80), Label Smoothing, seed=42,
+#               Confidence Score (certitude prédiction)
+#  MIT L2     : PAD mask, Contrastive, Triplet, Généralisation cross-domain
+#  SPÉCIAL    : 100% HOLDOUT — jamais vu pendant l'entraînement
+#               vocab + modèle chargés depuis amazon_google
+#               pos_neg_ratio = null (pas de paires train)
+#               mesure généralisation cross-domain → argument jury
+#  FIXES v2.1 : use_residual, num_layers, num_heads, dim_feedforward
+#               tuning complet (n_trials, timeout, storage, force_loss)
+#  STATUT     : ✅ COMPLET v2.1
+# ==============================================================================
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 1 — GLOBAL
+# MIT L1 : seed=42 → reproductibilité totale
+# ──────────────────────────────────────────────────────────────────────────────
+global:
+  seed: 42
+  device: cpu
+  num_workers: 4
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 2 — DATASET
+# 100% holdout → train=0.0, val=0.0, test=1.0
+# pos_neg_ratio=null → pas de génération de paires train
+# MIT L2 : généralisation cross-domain → données jamais vues
+# ──────────────────────────────────────────────────────────────────────────────
+dataset:
+  name: dblp_acm
+  pos_neg_ratio: null
+  files:
+    source: data/dblp_acm/dataset.csv
+  columns:
+    text: [title, authors, venue, year]
+    label: cluster
+  split:
+    train: 0.0
+    val:   0.0
+    test:  1.0
+  stratify_by_cluster: false
+  dedup:
+    enabled: true
+    jaccard_threshold: 0.95
+    log_duplicates: true
+  semi_hard_sampling:
+    enabled: false              # holdout → pas de sampling train
+    field: venue                # ignoré si enabled=false, gardé pour cohérence
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 3 — PREPROCESSING
+# Vocab chargé depuis amazon_google → jamais reconstruit ici
+# MIT L2 : vocab df_train uniquement → règle absolue zéro leakage
+# ──────────────────────────────────────────────────────────────────────────────
+preprocessing:
+  char:
+    max_len: 128
+    vocab_size: 100
+  ngram:
+    max_len: 64
+    vocab_size: 5000
+    ngram_range: [2, 3]
+  special_tokens:
+    PAD: 0                      # TOUS les modèles
+    UNK: 1                      # TOUS les modèles
+    BOS: 2                      # char_transformer UNIQUEMENT
+    EOS: 3                      # char_transformer UNIQUEMENT
+  cache:
+    enabled: true
+    cache_dir: results/dblp_acm/cache/
+    clear_on_start: false
+    clear_on_vocab_change: true
+    cache_format: pt
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 4 — CROSS DATASET
+# SPÉCIAL dblp_acm uniquement
+# MIT L2 : généralisation → modèle entraîné sur amazon appliqué à dblp
+# ──────────────────────────────────────────────────────────────────────────────
+cross_dataset:
+  source_dataset:     amazon_google
+  source_vocab_dir:   results/amazon_google/
+  source_results_dir: results/amazon_google/
+  delta_log: true     # log delta = composite_dblp - composite_amazon
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 5 — LOSSES
+# alpha=0.80, gamma=1.5 → entre restaurants (0.75/1.0) et amazon (0.85/2.0)
+# ──────────────────────────────────────────────────────────────────────────────
+losses:
+  enabled: [bce, focal, contrastive, triplet]
+  bce:
+    label_smoothing: 0.005
+  focal:
+    alpha: 0.80
+    gamma: 1.5
+    label_smoothing: 0.005
+  contrastive:
+    margin: 1.0
+    l2_normalize: true
+  triplet:
+    margin: 0.5
+    hard_negative_mining: false
+    mining_start_epoch: 10
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 6 — TRAINING DEFAULTS
+# holdout → peu utilisé mais DOIT exister → config.get() ne plante jamais
+# ──────────────────────────────────────────────────────────────────────────────
+training_defaults:
+  learning_rate: 1.0e-3
+  weight_decay:  1.0e-5
+  dropout:       0.3
+  patience_bce:         30
+  patience_contrastive: 20
+  patience_triplet:     10
+  epochs_bce:         60
+  epochs_contrastive: 50
+  epochs_triplet:     40
+  gradient_clip:   1.0
+  warmup_epochs:   5
+  warmup_start_lr: 1.0e-6
+  scheduler: cosine_warm_restarts
+  T0:     20
+  T_mult:  2
+  min_delta:               1.0e-4
+  nan_guard:               true
+  empty_batch_skip:        true
+  optuna_catch_exceptions: true
+  mlflow_silent_fail:      true
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 7 — METRIC
+# gap_max = null → holdout, pas de gap train/val
+# ──────────────────────────────────────────────────────────────────────────────
+metric:
+  composite_weights:
+    auc:    0.40
+    f1:     0.40
+    recall: 0.20
+  threshold: 0.8
+  confidence:
+    low:  0.20
+    high: 0.80
+  targets:
+    composite: 0.75
+    auc:       0.78
+    f1:        0.70
+    recall:    0.70
+    gap_max:   null
+  collapse_detection:
+    f1_min:        0.05
+    auc_min:       0.55
+    composite_min: 0.30
+  delta_targets:
+    excellent:  -0.05
+    acceptable: -0.15
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 8 — MLFLOW
+# ──────────────────────────────────────────────────────────────────────────────
+mlflow:
+  experiment_name: record_linkage_dblp_acm
+  tracking_uri: mlruns/
+  log_best_only: true
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 9 — RESULTS
+# ──────────────────────────────────────────────────────────────────────────────
+results:
+  output_dir: results/dblp_acm/
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 10 — VIZ
+# Plots partiels → holdout, pas de courbes train/val ni optuna
+# ──────────────────────────────────────────────────────────────────────────────
+viz:
+  enabled: true
+  plots:
+    curves_train_val:      false  # holdout → pas de courbes train/val
+    roc_curve:             true
+    pr_curve:              true
+    confusion_matrix:      true
+    score_distribution:    true
+    embedding_space:       true
+    threshold_sensitivity: true
+    composite_evolution:   false  # holdout → pas d'évolution epochs
+    lr_schedule:           false  # holdout → pas de scheduler
+    error_analysis:        true
+    losses_radar:          true
+    optuna_trials:         false  # tuning désactivé
+    optuna_importance:     false  # tuning désactivé
+  output_format: png
+  dpi: 150
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 11 — TUNING
+# dblp_acm = holdout → tuning désactivé définitivement
+# n_trials + timeout + storage + force_loss présents → config.get() sécurisé
+# ──────────────────────────────────────────────────────────────────────────────
+tuning:
+  enabled: false                # définitivement false pour dblp_acm
+  n_trials:
+    bce_focal:   15
+    contrastive: 10
+    triplet:      5
+  timeout:
+    bce_focal:   600
+    contrastive: 480
+    triplet:     300
+  force_loss: bce
+  storage: null
+  immutable_params:
+    - threshold
+    - seed
+    - device
+    - num_workers
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 12 — ENSEMBLE (Phase 1 finale)
+# ──────────────────────────────────────────────────────────────────────────────
+ensemble:
+  enabled: false
+  strategy: weighted_average
+  top_n: 3
+  weights: null
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 13 — VALIDATION
+# required_sections inclut cross_dataset (spécifique dblp_acm)
+# ──────────────────────────────────────────────────────────────────────────────
+validation:
+  required_sections:
+    - global
+    - dataset
+    - preprocessing
+    - losses
+    - metric
+    - mlflow
+    - results
+    - viz
+    - cross_dataset
+    - models
+  required_models:
+    - tfidf
+    - char_cnn
+    - ngram_cnn
+    - char_lstm
+    - ngram_lstm
+    - char_bilstm
+    - ngram_bilstm
+    - ngram_rnn
+    - rnn_attention
+    - char_transformer
+    - char_phonetic
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 14 — BLOCKING (Phase 2)
+# ──────────────────────────────────────────────────────────────────────────────
+blocking:
+  enabled: false
+  methods:
+    lsh:
+      enabled: true
+      num_bands: 20
+      band_size:  5
+    sorted_neighborhood:
+      enabled: true
+      window_size: 10
+    canopy:
+      enabled: false
+      t1: 0.8
+      t2: 0.5
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 15 — COMPARISON (Phase 2)
+# ──────────────────────────────────────────────────────────────────────────────
+comparison:
+  enabled: false
+  string_similarity:
+    levenshtein:  true
+    jaro_winkler: true
+    jaccard:      true
+  semantic_similarity:
+    cosine: true
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 16 — SCOREBOARD (Phase 2)
+# ──────────────────────────────────────────────────────────────────────────────
+scoreboard:
+  enabled: false
+  output: results/scoreboard.html
+  auto_update: true
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 17 — ACTIVE LEARNING (Phase 3)
+# MIT L1 : uncertainty → |score - 0.5| < threshold
+# ──────────────────────────────────────────────────────────────────────────────
+active_learning:
+  enabled: false
+  strategy: uncertainty
+  n_samples_per_round: 50
+  n_rounds: 10
+  uncertainty_threshold: 0.20
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 18 — EXPLAINABILITY (Phase 3)
+# MIT L2 : attention heatmaps rnn_attention + char_transformer
+# ──────────────────────────────────────────────────────────────────────────────
+explainability:
+  enabled: false
+  attention_viz: true
+  shap: false
+  tsne:
+    enabled: true
+    n_components: 2
+    perplexity: 30
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 19 — API (Phase 4)
+# ──────────────────────────────────────────────────────────────────────────────
+api:
+  enabled: false
+  host: 0.0.0.0
+  port: 8000
+  default_model:   char_transformer
+  default_dataset: amazon_google
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 20 — DASHBOARD (Phase 4)
+# ──────────────────────────────────────────────────────────────────────────────
+dashboard:
+  enabled: false
+  port: 8501
+  results_dir: results/
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 21 — EXPORT (Phase 4)
+# ──────────────────────────────────────────────────────────────────────────────
+export:
+  onnx:
+    enabled: false
+    output_dir: results/onnx/
+    opset_version: 14
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SECTION 22 — MODELS
+# Holdout uniquement → mêmes params qu'amazon_google
+# TOUS les champs présents → config.get() ne plante JAMAIS
+# batch_size identique à amazon_google → cohérence architecture
+# ──────────────────────────────────────────────────────────────────────────────
+models:
+
+  # ── [1] TF-IDF ──────────────────────────────────────────────────────────────
+  # MIT L1 : Perceptron, features manuelles, baseline non-neurale
+  tfidf:
+    training:
+      max_features: 10000
+      analyzer: char_wb
+      ngram_range: [2, 4]
+      hidden_dim: 256
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: null
+      warmup_epochs: 0
+      warmup_start_lr: 0.0
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [2] CHAR CNN ─────────────────────────────────────────────────────────────
+  # MIT L1+L2 : Conv1D, BatchNorm, MaxPool, mix_pool, use_residual
+  char_cnn:
+    training:
+      hidden_dim: 128
+      num_kernels: 64
+      kernel_sizes: [2, 3, 4, 5]
+      pool_type: mix_pool
+      use_residual: true      
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: null
+      warmup_epochs: 3
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [3] NGRAM CNN ────────────────────────────────────────────────────────────
+  # MIT L1+L2 : idem char_cnn + vocab n-gram
+  ngram_cnn:
+    training:
+      hidden_dim: 128
+      num_kernels: 64
+      kernel_sizes: [2, 3, 4, 5]
+      pool_type: mix_pool
+      use_residual: true        # FIX v2.1 — manquait
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: null
+      warmup_epochs: 3
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [4] CHAR LSTM ────────────────────────────────────────────────────────────
+  # MIT L2 : BPTT, PAD mask, CosineAnnealing, Gradient Clipping
+  char_lstm:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      pool_type: concat_mean_max
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [5] NGRAM LSTM ───────────────────────────────────────────────────────────
+  # MIT L2 : idem char_lstm + vocab n-gram
+  ngram_lstm:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      pool_type: concat_mean_max
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [6] CHAR BILSTM ──────────────────────────────────────────────────────────
+  # MIT L2 : BiLSTM, R-Drop KL, Gradient Accumulation ×4
+  char_bilstm:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      pool_type: concat_mean_max
+      dropout: 0.3
+      learning_rate: 5.0e-4
+      batch_size: 32
+      gradient_accumulation: 4  # batch effectif = 32×4 = 128
+      rdrop_alpha: 0.1
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-7
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [7] NGRAM BILSTM ─────────────────────────────────────────────────────────
+  # MIT L2 : idem char_bilstm + vocab n-gram
+  ngram_bilstm:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      pool_type: concat_mean_max
+      dropout: 0.3
+      learning_rate: 5.0e-4
+      batch_size: 32
+      gradient_accumulation: 4
+      rdrop_alpha: 0.1
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-7
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [8] NGRAM RNN (GRU) ──────────────────────────────────────────────────────
+  # MIT L2 : GRU, variant léger LSTM, compromis efficacité/performance
+  ngram_rnn:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      pool_type: concat_mean_max
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [9] RNN ATTENTION ────────────────────────────────────────────────────────
+  # MIT L2 : BiLSTM + Self-Attention QKV, Hard Negative Mining activé
+  rnn_attention:
+    training:
+      hidden_dim: 128
+      num_layers: 2             # FIX v2.1 — manquait
+      num_heads: 4              # FIX v2.1 — manquait
+      pool_type: attention
+      dropout: 0.3
+      learning_rate: 5.0e-4
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 5
+      warmup_start_lr: 1.0e-6
+      gradient_clip: 1.0
+      hard_negative_mining: true
+      mining_start_epoch: 10
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [10] CHAR TRANSFORMER ────────────────────────────────────────────────────
+  # MIT L2 : Multi-Head Attention, Positional Encoding, BOS/EOS, Warmup long
+  char_transformer:
+    training:
+      hidden_dim: 128
+      num_heads: 4
+      num_layers: 2
+      dim_feedforward: 256      # FIX v2.1 — manquait
+      pool_type: cls_token
+      use_bos_eos: true
+      dropout: 0.3
+      learning_rate: 3.0e-4
+      batch_size: 32
+      weight_decay: 1.0e-4
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: cosine_warm_restarts
+      T0: 20
+      T_mult: 2
+      warmup_epochs: 10
+      warmup_start_lr: 1.0e-7
+      gradient_clip: 1.0
+      hard_negative_mining: true
+      mining_start_epoch: 10
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
+
+  # ── [11] CHAR PHONETIC ───────────────────────────────────────────────────────
+  # MIT L1 : Soundex/Metaphone, features symboliques vs neural
+  char_phonetic:
+    training:
+      phonetic_methods: [soundex, metaphone]
+      hidden_dim: 128
+      dropout: 0.3
+      learning_rate: 1.0e-3
+      batch_size: 64
+      weight_decay: 1.0e-5
+      epochs_bce: 60
+      epochs_contrastive: 50
+      epochs_triplet: 40
+      patience_bce: 30
+      patience_contrastive: 20
+      patience_triplet: 10
+      scheduler: null
+      warmup_epochs: 0
+      warmup_start_lr: 0.0
+      gradient_clip: 1.0
+      hard_negative_mining: false
+      confidence_threshold: null    # ← score de certitude prédiction
+      nan_guard: true
+      empty_batch_skip: true
+    tuning_best:
+      bce_focal:   {}
+      contrastive: {}
+      triplet:     {}
