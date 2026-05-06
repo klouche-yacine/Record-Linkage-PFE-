@@ -1,0 +1,638 @@
+# ==============================================================================
+#  Fichier    : core/config.py
+#  Rôle       : Charge un YAML dataset et expose TOUTES les valeurs
+#               via des méthodes typées — SEUL fichier qui lit les YAML
+#               Tous les autres fichiers core/ + models/ passent par lui
+#  Dépend de  : config/*.yaml (couche 1)
+#  Utilisé par: core/preprocessor.py, core/dataset.py, core/losses.py,
+#               core/trainer.py, core/evaluator.py, core/tracker.py,
+#               models/*.py, viz/plots.py
+#  MIT L1     : seed=42, threshold=0.8, Confidence Score,
+#               Empirical Loss, Early Stopping, Dropout, Weight Decay
+#  MIT L2     : PAD mask, Contrastive, Triplet, Hard Mining, R-Drop,
+#               Gradient Clipping, Gradient Accumulation, Warmup,
+#               CosineAnnealing, BOS/EOS, Cross-domain, Semi-hard
+#  STATUT     : ✅ COMPLET
+# ==============================================================================
+
+import os
+import yaml
+from pathlib import Path
+from typing import Any, Optional
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# EXCEPTION CUSTOM
+# Message clair → clé + section + fichier + conseil
+# ──────────────────────────────────────────────────────────────────────────────
+class ConfigError(Exception):
+    """
+    Levée quand une clé ou section est absente dans le YAML.
+    Message clair → évite les KeyError silencieux.
+    """
+    def __init__(self, message: str, yaml_file: str = "", hint: str = ""):
+        full = f"\n{'═'*60}\n"
+        full += f"  ConfigError : {message}\n"
+        if yaml_file:
+            full += f"  Fichier     : {yaml_file}\n"
+        if hint:
+            full += f"  Conseil     : {hint}\n"
+        full += f"{'═'*60}"
+        super().__init__(full)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CONFIG DIR
+# ──────────────────────────────────────────────────────────────────────────────
+CONFIG_DIR = Path(__file__).parent.parent / "config"
+
+VALID_DATASETS = ["restaurants", "amazon_google", "dblp_acm"]
+
+VALID_LOSSES = ["bce", "focal", "contrastive", "triplet"]
+
+# mapping loss → clé tuning_best
+LOSS_TO_TUNING_KEY = {
+    "bce":         "bce_focal",
+    "focal":       "bce_focal",
+    "contrastive": "contrastive",
+    "triplet":     "triplet",
+}
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# CLASSE CONFIG
+# ──────────────────────────────────────────────────────────────────────────────
+class Config:
+    """
+    Charge un YAML dataset et expose toutes les valeurs.
+
+    Usage :
+        cfg = Config("restaurants")
+        lr  = cfg.get_training("char_cnn", "learning_rate")
+        thr = cfg.get("metric", "threshold")
+    """
+
+    def __init__(self, dataset_name: str, strict: bool = True):
+        """
+        Parameters
+        ----------
+        dataset_name : str
+            "restaurants" | "amazon_google" | "dblp_acm"
+        strict : bool
+            True  → valide required_sections + required_models
+            False → charge sans valider (tests unitaires)
+        """
+        if dataset_name not in VALID_DATASETS:
+            raise ConfigError(
+                f"dataset '{dataset_name}' inconnu",
+                hint=f"Valeurs valides : {VALID_DATASETS}"
+            )
+
+        self._dataset_name = dataset_name
+        self._strict       = strict
+        self._yaml_path    = CONFIG_DIR / f"{dataset_name}.yaml"
+        self._cfg          = {}
+
+        self._load_yaml()
+
+        if strict:
+            self._validate()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # MÉTHODES PRIVÉES
+    # ──────────────────────────────────────────────────────────────────────────
+    def _load_yaml(self) -> None:
+        """Charge le YAML depuis config/. Lève ConfigError si absent."""
+        if not self._yaml_path.exists():
+            raise ConfigError(
+                f"Fichier YAML introuvable : {self._yaml_path}",
+                hint="Lancer generate_configs.py pour valider"
+            )
+        with open(self._yaml_path, "r", encoding="utf-8") as f:
+            self._cfg = yaml.safe_load(f)
+
+        if not self._cfg:
+            raise ConfigError(
+                f"YAML vide : {self._yaml_path}",
+                hint="Vérifier le contenu du fichier"
+            )
+
+    def _validate(self) -> None:
+        """
+        Valide required_sections et required_models.
+        MIT L1 : reproductibilité → seed=42 obligatoire
+        """
+        required_sections = (
+            self._cfg.get("validation", {})
+            .get("required_sections", [])
+        )
+        required_models = (
+            self._cfg.get("validation", {})
+            .get("required_models", [])
+        )
+
+        # Sections
+        missing_sections = [
+            s for s in required_sections
+            if s not in self._cfg
+        ]
+        if missing_sections:
+            raise ConfigError(
+                f"Sections manquantes : {missing_sections}",
+                yaml_file=str(self._yaml_path),
+                hint="Lancer : python config/generate_configs.py"
+            )
+
+        # Modèles
+        models = self._cfg.get("models", {})
+        missing_models = [
+            m for m in required_models
+            if m not in models
+        ]
+        if missing_models:
+            raise ConfigError(
+                f"Modèles manquants : {missing_models}",
+                yaml_file=str(self._yaml_path),
+                hint="Lancer : python config/generate_configs.py"
+            )
+
+        # MIT L1 : seed=42 obligatoire
+        seed = self._cfg.get("global", {}).get("seed")
+        if seed != 42:
+            raise ConfigError(
+                f"global.seed = {seed} → doit être 42",
+                yaml_file=str(self._yaml_path),
+                hint="MIT L1 : seed=42 → reproductibilité totale"
+            )
+
+        # threshold = 0.8 obligatoire
+        threshold = self._cfg.get("metric", {}).get("threshold")
+        if threshold != 0.8:
+            raise ConfigError(
+                f"metric.threshold = {threshold} → doit être 0.8",
+                yaml_file=str(self._yaml_path),
+                hint="threshold = seule valeur fixe — ne pas modifier"
+            )
+
+    def _resolve_dot(self, data: dict, key: str, default: Any = None) -> Any:
+        """
+        Résout une clé dot notation dans un dict.
+        "char.max_len" → data["char"]["max_len"]
+        """
+        try:
+            for part in key.split("."):
+                data = data[part]
+            return data
+        except (KeyError, TypeError):
+            return default
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # PROPRIÉTÉS DIRECTES
+    # MIT L1 : seed, device, dataset_name → accès direct sans get()
+    # ──────────────────────────────────────────────────────────────────────────
+    @property
+    def dataset_name(self) -> str:
+        """Nom du dataset : 'restaurants' | 'amazon_google' | 'dblp_acm'"""
+        return self._dataset_name
+
+    @property
+    def output_dir(self) -> Path:
+        """Dossier racine des résultats : results/restaurants/"""
+        return Path(self._cfg["results"]["output_dir"])
+
+    @property
+    def mlflow_experiment(self) -> str:
+        """Nom expérience MLflow : 'record_linkage_restaurants'"""
+        return self._cfg["mlflow"]["experiment_name"]
+
+    @property
+    def seed(self) -> int:
+        """MIT L1 : seed=42 → reproductibilité totale"""
+        return self._cfg["global"]["seed"]
+
+    @property
+    def device(self) -> str:
+        """'cpu' | 'cuda'"""
+        return self._cfg["global"]["device"]
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # LECTURE GÉNÉRIQUE
+    # ──────────────────────────────────────────────────────────────────────────
+    def get(self, section: str, key: str, default: Any = None) -> Any:
+        """
+        Lit une valeur depuis le YAML.
+        Supporte dot notation : cfg.get("preprocessing", "char.max_len")
+
+        Parameters
+        ----------
+        section : str  Section YAML (ex: "metric", "preprocessing")
+        key     : str  Clé simple ou dot notation (ex: "char.max_len")
+        default : Any  Valeur retournée si absent
+
+        Returns
+        -------
+        Valeur ou default
+        """
+        section_data = self._cfg.get(section)
+        if section_data is None:
+            if default is not None:
+                return default
+            raise ConfigError(
+                f"Section '{section}' absente",
+                yaml_file=str(self._yaml_path),
+                hint="Lancer : python config/generate_configs.py"
+            )
+        return self._resolve_dot(section_data, key, default)
+
+    def get_model_list(self) -> list:
+        """
+        Retourne la liste des 11 modèles définis dans models:.
+        ['tfidf', 'char_cnn', 'ngram_cnn', ...]
+        """
+        return list(self._cfg.get("models", {}).keys())
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # LECTURE MODÈLES — HIÉRARCHIE 3 NIVEAUX
+    # MIT L1 : training_defaults → fallback global
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_training(
+        self,
+        model_name: str,
+        key: str,
+        loss: Optional[str] = None,
+        default: Any = None
+    ) -> Any:
+        """
+        Lit un paramètre d'entraînement avec hiérarchie 3 niveaux :
+          1. models.<model>.training.<key>       ← spécifique modèle
+          2. training_defaults.<key>             ← défaut global
+          3. default                             ← fallback final
+
+        Si loss fourni → cherche d'abord dans tuning_best.<loss_key>
+        MIT L1 : hiérarchie garantit que training_defaults sert de base
+
+        Parameters
+        ----------
+        model_name : str  Nom du modèle (ex: "char_cnn")
+        key        : str  Paramètre (ex: "learning_rate")
+        loss       : str  Loss optionnelle → cherche tuning_best d'abord
+        default    : Any  Fallback final
+        """
+        models = self._cfg.get("models", {})
+        if model_name not in models:
+            raise ConfigError(
+                f"Modèle '{model_name}' absent dans models:",
+                yaml_file=str(self._yaml_path),
+                hint=f"Modèles disponibles : {list(models.keys())}"
+            )
+
+        training = models[model_name].get("training", {})
+        defaults = self._cfg.get("training_defaults", {})
+
+        # Si loss fourni → cherche tuning_best d'abord
+        if loss is not None:
+            tuning_key = LOSS_TO_TUNING_KEY.get(loss)
+            if tuning_key:
+                tuning_best = (
+                    models[model_name]
+                    .get("tuning_best", {})
+                    .get(tuning_key, {})
+                )
+                if tuning_best and key in tuning_best:
+                    return tuning_best[key]
+
+        # Niveau 1 → training spécifique modèle
+        if key in training:
+            return training[key]
+
+        # Niveau 2 → training_defaults
+        if key in defaults:
+            return defaults[key]
+
+        # Niveau 3 → fallback
+        return default
+
+    def get_tuned(
+        self,
+        model_name: str,
+        key: str,
+        loss: str,
+        default: Any = None
+    ) -> Any:
+        """
+        Lit un paramètre depuis tuning_best si disponible.
+        Fallback automatique vers get_training() si tuning_best vide.
+
+        MIT L2 : après Optuna → tuning_best écrase training
+        Utilisé par trainer.py en mode tuned
+
+        Parameters
+        ----------
+        model_name : str  Nom du modèle
+        key        : str  Paramètre
+        loss       : str  "bce" | "focal" | "contrastive" | "triplet"
+        default    : Any  Fallback final
+        """
+        tuning_key = LOSS_TO_TUNING_KEY.get(loss)
+        if tuning_key is None:
+            return self.get_training(model_name, key, default=default)
+
+        models = self._cfg.get("models", {})
+        if model_name not in models:
+            return default
+
+        tuning_best = (
+            models[model_name]
+            .get("tuning_best", {})
+            .get(tuning_key, {})
+        )
+
+        # tuning_best non vide → retourne valeur si présente
+        if tuning_best and key in tuning_best:
+            return tuning_best[key]
+
+        # Fallback → get_training sans loss (évite boucle infinie)
+        return self.get_training(model_name, key, default=default)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # CHEMINS RÉSULTATS
+    # Structure : results/<dataset>/normal|tuned/<model>/<loss>/
+    # ──────────────────────────────────────────────────────────────────────────
+    def _build_run_dir(
+        self,
+        model_name: str,
+        loss: str,
+        mode: str
+    ) -> Path:
+        """
+        Construit le chemin de base pour un run.
+        mode = "normal" | "tuned"
+
+        Protection : dblp_acm ne peut pas avoir mode="tuned"
+        """
+        if mode not in ("normal", "tuned"):
+            raise ConfigError(
+                f"mode='{mode}' invalide → 'normal' ou 'tuned'",
+                hint="mode='tuned' uniquement après Optuna"
+            )
+        if mode == "tuned" and self.is_holdout():
+            raise ConfigError(
+                f"dataset '{self._dataset_name}' = holdout → "
+                f"mode='tuned' impossible",
+                yaml_file=str(self._yaml_path),
+                hint="dblp_acm = holdout → toujours mode='normal'"
+            )
+        if loss not in VALID_LOSSES:
+            raise ConfigError(
+                f"loss='{loss}' invalide",
+                hint=f"Valeurs valides : {VALID_LOSSES}"
+            )
+        return self.output_dir / mode / model_name / loss
+
+    def get_output_dir(
+        self,
+        model_name: str,
+        loss: str,
+        mode: str = "normal",
+        makedirs: bool = False
+    ) -> Path:
+        """
+        results/restaurants/normal/char_cnn/bce/
+        results/restaurants/tuned/char_cnn/bce/
+        """
+        path = self._build_run_dir(model_name, loss, mode)
+        if makedirs:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def get_model_path(
+        self,
+        model_name: str,
+        loss: str,
+        mode: str = "normal",
+        makedirs: bool = False
+    ) -> Path:
+        """
+        results/restaurants/normal/char_cnn/bce/model.pt
+        Utilisé par trainer.py pour sauvegarder le modèle
+        """
+        path = self._build_run_dir(model_name, loss, mode) / "model.pt"
+        if makedirs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def get_metrics_path(
+        self,
+        model_name: str,
+        loss: str,
+        mode: str = "normal",
+        makedirs: bool = False
+    ) -> Path:
+        """
+        results/restaurants/normal/char_cnn/bce/metrics.json
+        Utilisé par evaluator.py pour sauvegarder les métriques
+        """
+        path = self._build_run_dir(model_name, loss, mode) / "metrics.json"
+        if makedirs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def get_graphs_dir(
+        self,
+        model_name: str,
+        loss: str,
+        mode: str = "normal",
+        makedirs: bool = False
+    ) -> Path:
+        """
+        results/restaurants/normal/char_cnn/bce/graphs/
+        Utilisé par viz/plots.py pour sauvegarder les 13 graphiques
+        """
+        path = self._build_run_dir(model_name, loss, mode) / "graphs"
+        if makedirs:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # LOSSES
+    # MIT L1 : BCE, Focal | MIT L2 : Contrastive, Triplet
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_enabled_losses(self) -> list:
+        """
+        Retourne la liste des losses actives depuis losses.enabled.
+        ['bce', 'focal', 'contrastive', 'triplet']
+        Utilisé par trainer.py pour itérer les 4 phases
+        """
+        return self._cfg.get("losses", {}).get("enabled", [])
+
+    def get_loss_params(self, loss_name: str) -> dict:
+        """
+        Retourne les paramètres d'une loss.
+        cfg.get_loss_params("focal")
+        → {"alpha": 0.75, "gamma": 1.0, "label_smoothing": 0.005}
+
+        MIT L1 : Focal Loss params
+        MIT L2 : Contrastive/Triplet margin, l2_normalize
+
+        Parameters
+        ----------
+        loss_name : str  "bce" | "focal" | "contrastive" | "triplet"
+        """
+        losses = self._cfg.get("losses", {})
+        if loss_name not in losses:
+            raise ConfigError(
+                f"Loss '{loss_name}' absente dans losses:",
+                yaml_file=str(self._yaml_path),
+                hint=f"Losses disponibles : {list(losses.keys())}"
+            )
+        params = losses.get(loss_name, {})
+        return params if params else {}
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # PHASES / FLAGS
+    # ──────────────────────────────────────────────────────────────────────────
+    def is_enabled(self, section: str) -> bool:
+        """
+        Vérifie si une section phase est activée.
+        cfg.is_enabled("blocking")      → False
+        cfg.is_enabled("tuning")        → False
+        cfg.is_enabled("active_learning") → False
+        cfg.is_enabled("ensemble")      → False
+
+        Parameters
+        ----------
+        section : str  Nom de la section YAML
+        """
+        return bool(
+            self._cfg.get(section, {}).get("enabled", False)
+        )
+
+    def is_holdout(self) -> bool:
+        """
+        True si dataset = holdout total (split.train == 0.0).
+        MIT L2 : dblp_acm → généralisation cross-domain
+        Utilisé par trainer.py pour skip entraînement
+        Utilisé par evaluator.py pour skip gap train/val
+        """
+        train_split = (
+            self._cfg.get("dataset", {})
+            .get("split", {})
+            .get("train", 1.0)
+        )
+        return train_split == 0.0
+
+    def is_cross_dataset(self) -> bool:
+        """
+        True si section cross_dataset présente.
+        Différent de is_holdout() :
+          is_holdout()       → pas d'entraînement
+          is_cross_dataset() → vocab chargé depuis autre dataset
+        Utilisé par preprocessor.py pour charger vocab amazon_google
+        """
+        return "cross_dataset" in self._cfg
+
+    def get_cross_dataset_info(self) -> dict:
+        """
+        Retourne les infos cross_dataset si présentes.
+        {} si section absente (restaurants, amazon_google).
+        MIT L2 : généralisation cross-domain dblp_acm
+        Utilisé par preprocessor.py pour charger vocab amazon_google
+        """
+        return self._cfg.get("cross_dataset", {})
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # CONFIDENCE
+    # MIT L1 : Confidence Score → certitude prédiction
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_confidence(
+        self,
+        model_name: Optional[str] = None
+    ) -> dict:
+        """
+        Retourne les seuils de confidence.
+
+        Si model_name=None → retourne le seuil global
+        Si model_name fourni → vérifie confidence_threshold du modèle
+          null → hérite du global
+          0.15 → override : {"low": 0.15, "high": 0.85}
+
+        MIT L1 : |score - 0.5| < low  → incertain → active learning
+                 score > high          → confiant  → décision ferme
+
+        Parameters
+        ----------
+        model_name : str optionnel  Nom du modèle
+        """
+        global_conf = self._cfg.get("metric", {}).get("confidence", {})
+        global_low  = global_conf.get("low",  0.20)
+        global_high = global_conf.get("high", 0.80)
+
+        if model_name is None:
+            return {"low": global_low, "high": global_high}
+
+        # Vérifie confidence_threshold du modèle
+        models = self._cfg.get("models", {})
+        if model_name not in models:
+            return {"low": global_low, "high": global_high}
+
+        model_threshold = (
+            models[model_name]
+            .get("training", {})
+            .get("confidence_threshold")
+        )
+
+        # null → hérite du global
+        if model_threshold is None:
+            return {"low": global_low, "high": global_high}
+
+        # Override → symétrique autour de 0.5
+        return {
+            "low":  model_threshold,
+            "high": 1.0 - model_threshold
+        }
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # CACHE
+    # MIT L2 : cache encodings → évite re-tokenisation à chaque run
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_cache_dir(self) -> Path:
+        """
+        Retourne le dossier cache des encodings.
+        results/restaurants/cache/
+        Utilisé par preprocessor.py
+        MIT L2 : clear_on_vocab_change → cohérence vocab/cache
+        """
+        cache_dir = (
+            self._cfg.get("preprocessing", {})
+            .get("cache", {})
+            .get("cache_dir", f"results/{self._dataset_name}/cache/")
+        )
+        return Path(cache_dir)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # VIZ
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_viz_plots(self) -> list:
+        """
+        Retourne la liste des plots activés (filtre les False).
+        ["roc_curve", "pr_curve", "confusion_matrix", ...]
+        Utilisé par viz/plots.py pour savoir quoi générer
+
+        dblp_acm → retourne liste partielle (curves_train_val=False etc.)
+        """
+        plots = (
+            self._cfg.get("viz", {})
+            .get("plots", {})
+        )
+        return [name for name, enabled in plots.items() if enabled]
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # REPR
+    # ──────────────────────────────────────────────────────────────────────────
+    def __repr__(self) -> str:
+        return (
+            f"Config(dataset='{self._dataset_name}', "
+            f"strict={self._strict}, "
+            f"models={len(self.get_model_list())}, "
+            f"holdout={self.is_holdout()})"
+        )

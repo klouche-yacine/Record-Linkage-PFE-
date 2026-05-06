@@ -156,7 +156,9 @@ mlflow:
 # SECTION 8 — RESULTS
 # ──────────────────────────────────────────────────────────────────────────────
 results:
-  output_dir: results/restaurants/
+  output_dir:  results/restaurants/
+  normal_dir:  results/restaurants/normal/
+  tuned_dir:   results/restaurants/tuned/
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 9 — VIZ
