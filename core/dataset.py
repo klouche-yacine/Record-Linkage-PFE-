@@ -2,24 +2,99 @@
 #  Fichier   : core/dataset.py
 #  Rôle      : Charge données brutes, split records, génère paires,
 #              encode via Preprocessor, expose DataLoaders PyTorch
-#  Dépend de : core/config.py, core/preprocessor.py
-#  Utilisé   : core/trainer.py
-#  MIT L1    : Reproductibilité seed=42, Jaccard similarity, Mini-batch SGD,
-#              Empirical data, Label binaire {0,1}
-#  MIT L2    : Zéro data leakage (split records avant paires),
-#              Généralisation holdout dblp_acm, PAD mask exposé,
-#              Semi-hard sampling, Cross-domain vocab
-#  STATUT    : ✅ COMPLET
+#  Dépend de : core/config.py (Config), core/preprocessor.py (Preprocessor)
+#  Utilisé   : core/trainer.py  (get_train/val/test_loader, get_stats)
+#  MIT L1    : Reproductibilité seed=42, Jaccard similarity,
+#              Mini-batch SGD (DataLoader), Empirical data,
+#              Label binaire {0,1}, Stabilité numérique (guards)
+#  MIT L2    : Zéro data leakage (split records AVANT paires),
+#              Généralisation holdout dblp_acm (100% test),
+#              PAD mask exposé (char+ngram), Semi-hard sampling,
+#              Cross-domain vocab (amazon_google → dblp_acm)
+# ------------------------------------------------------------------------------
+#  CE QUI SE PASSE DANS CE FICHIER
+# ------------------------------------------------------------------------------
 #
-#  ÉTAPES INTERNES :
-#    1. __init__              → charge CSV selon dataset_name
-#    2. _split_records()      → StratifiedShuffleSplit sur records (seed=42)
-#    3. build_vocab()         → fit preprocessors sur df_train UNIQUEMENT
-#    4. save_cache()          → encode + sauvegarde .pt pour 3 splits
-#    5. _build_pairs_*()      → paires positives + négatifs + semi-hard + dedup
-#    5b. _add_cache_indices() → index .pt ajoutés dans pairs_df (homo ET hétéro)
-#    6. _validate_pairs()     → guards anti-crash
-#    7. get_*_loader()        → DataLoader prêt pour trainer.py
+#  [TRAINER] appelle DatasetLoader(cfg, prep_char, prep_ngram)
+#       │
+#       ├─ 1. Charge CSV selon dataset_name
+#       │       restaurants   → 1 CSV  (cluster label)
+#       │       amazon_google → 3 CSV  (Amazon + Google + mapping)
+#       │       dblp_acm      → 1 CSV  (holdout total)
+#       │
+#       ├─ 2. Split RECORDS — StratifiedShuffleSplit seed=42
+#       │       70% train / 15% val / 15% test sur RECORDS
+#       │       dblp_acm → 100% test (holdout)
+#       │       MIT L2 — Zéro leakage : split AVANT génération paires
+#       │
+#       ├─ 3. Fit vocab sur df_train UNIQUEMENT
+#       │       prep_char.build_vocab(df_train)
+#       │       prep_ngram.build_vocab(df_train)
+#       │       dblp_acm → vocab chargé depuis amazon_google (cross-domain)
+#       │       MIT L2 — Zéro leakage : vocab jamais contaminé par val/test
+#       │
+#       ├─ 4. Encode + cache .pt (ids + masks par split)
+#       │       results/<dataset>/cache/train_char_ids.pt ...
+#       │       Invalidation automatique via vocab_hash
+#       │
+#       ├─ 5. Build paires (homogène OU hétérogène)
+#       │       Positifs   : même cluster
+#       │       Négatifs   : clusters différents × pos_neg_ratio
+#       │       Semi-hard  : NON-MATCH même champ (augmentation)
+#       │       Dedup      : Jaccard ≥ 0.95 supprimé
+#       │       Cache CSV  : train_pairs.csv + pairs_hash.json
+#       │       MIT L1 — Jaccard similarity : |A∩B|/|A∪B|
+#       │       MIT L2 — Semi-hard : paires difficiles → frontières nettes
+#       │
+#       ├─ 6. Validate paires — guards anti-crash
+#       │       Zéro NaN · label ∈ {0,1} · id_a ≠ id_b
+#       │
+#       └─ 7. Expose DataLoaders PyTorch
+#               get_train_loader(batch_size) → DataLoader | None (holdout)
+#               get_val_loader(batch_size)   → DataLoader | None (holdout)
+#               get_test_loader(batch_size)  → DataLoader (toujours présent)
+#               get_stats()                  → dict 14 clés pour MLflow
+#
+# ------------------------------------------------------------------------------
+#  ÉTAPES RÉALISÉES
+# ------------------------------------------------------------------------------
+#
+#  [✅ E1]  DatasetError(Exception)             — format ═══ cohérent projet
+#  [✅ E2]  worker_init_fn(worker_id)           — seed=42+id reproductibilité
+#  [✅ E3]  PairDataset(Dataset)                — 11 clés __getitem__ + cache
+#  [✅ E4]  PairDataset._get_encoding()         — lookup O(1) .pt ou fallback
+#  [✅ E5]  PairDataset.collate_fn()            — strings + tenseurs batchés
+#  [✅ E6]  DatasetLoader.__init__()            — pipeline 7 étapes complet
+#  [✅ E7]  _load_restaurants()                — 1 CSV + guard colonnes
+#  [✅ E8]  _load_amazon_google()              — 3 CSV + _source tag
+#  [✅ E9]  _load_dblp_acm()                  — 1 CSV holdout
+#  [✅ E10] _split_records()                  — StratifiedShuffleSplit seed=42
+#  [✅ E11] _split_records_heterogeneous()    — rng seed=42 par source
+#  [✅ E12] _build_pairs_homogeneous()        — pos+neg+semi_hard+dedup
+#  [✅ E13] _build_pairs_heterogeneous()      — mapping+cartésien+dedup+cache_idx
+#  [✅ E14] _sample_negatives()              — ratio × pos, cluster_a≠cluster_b
+#  [✅ E15] _sample_negatives_heterogeneous()— cross-source hors mapping
+#  [✅ E16] _add_semi_hard()                 — augmentation NON-MATCH même field
+#  [✅ E17] _jaccard_sim()                   — MIT L1 |A∩B|/|A∪B|
+#  [✅ E18] _dedup_pairs()                   — Jaccard ≥ 0.95 supprimé
+#  [✅ E19] _remove_symmetric_duplicates()   — canonique min/max id
+#  [✅ E20] _concat_record_text()            — texte brut pour tfidf.py
+#  [✅ E21] _add_cache_indices()             — idx_char/ngram_a/b dans pairs_df
+#  [✅ E22] _validate_pairs()               — guards NaN/self-pair/label
+#  [✅ E23] _pairs_hash()                   — MD5 config → invalidation cache
+#  [✅ E24] _save_pairs_cache()             — pairs_*.csv + pairs_hash.json
+#  [✅ E25] _load_pairs_cache()             — hash check avant chargement
+#  [✅ E26] _clear_pairs_cache()            — clear_on_start nettoyage complet
+#  [✅ E27] _make_loader()                  — generator+worker+drop_last+pin
+#  [✅ E28] get_train/val/test_loader()     — None si holdout (train/val)
+#  [✅ E29] get_stats()                     — 14 clés pour MLflow tracker
+#  [✅ E30] __repr__()                      — debug cohérent projet
+#  [✅ E31] 13 tests __main__ T1→T13        — MIT L1+L2 couverts
+#
+# ------------------------------------------------------------------------------
+#  STATUT    : ✅ COMPLET — v1.1
+#  Version   : 1.1
+#  Créé le   : 06 Mai 2026
 # ==============================================================================
 
 import os
@@ -44,6 +119,8 @@ from core.config import Config
 from core.preprocessor import Preprocessor
 
 logger = logging.getLogger(__name__)
+
+device = torch.device("cpu")  # MIT L1 — CPU explicite
 
 # ==============================================================================
 #  EXCEPTION
@@ -439,8 +516,8 @@ class DatasetLoader:
             train_r = self._cfg.get("dataset", "split.train", 0.70)
             val_r   = self._cfg.get("dataset", "split.val",   0.15)
             n       = len(df)
-            idx     = list(range(n))
-            random.shuffle(idx)
+            rng     = np.random.default_rng(self._cfg.seed)
+            idx     = rng.permutation(n).tolist()
             n_train = int(n * train_r)
             n_val   = int(n * val_r)
             return (df.iloc[idx[:n_train]].reset_index(drop=True),
@@ -1206,6 +1283,34 @@ if __name__ == "__main__":
         print("[T12][OK] _remove_symmetric_duplicates() — doublons (a,b)/(b,a) éliminés")
     except Exception:
         _fail("[T12] _remove_symmetric_duplicates")
+
+    # [T13] — get_stats() retourne 14 clés pour MLflow
+    try:
+        dl_stats = object.__new__(DatasetLoader)
+        dl_stats._n_train_pairs   = 10
+        dl_stats._n_val_pairs     = 4
+        dl_stats._n_test_pairs    = 4
+        dl_stats._n_semi_hard     = 2
+        dl_stats._n_dedup_removed = 1
+        dl_stats._n_train_records = 70
+        dl_stats._n_val_records   = 15
+        dl_stats._n_test_records  = 15
+        dl_stats._heterogeneous   = False
+        dl_stats._pairs_train     = pd.DataFrame({"label": [1,1,0,0,1,0,1,0,1,0]})
+        dl_stats._pairs_val       = pd.DataFrame({"label": [1,0,1,0]})
+        dl_stats._pairs_test      = pd.DataFrame({"label": [1,0,0,1]})
+        dl_stats._prep_char       = _MockPrep()
+        dl_stats._prep_ngram      = _MockPrep()
+
+        stats = dl_stats.get_stats()
+        assert len(stats) == 14,               f"Attendu 14 clés, got {len(stats)}"
+        assert "n_train_pairs"   in stats,     "n_train_pairs manquant"
+        assert "vocab_size_char" in stats,     "vocab_size_char manquant"
+        assert stats["n_train_pairs"] == 10,   f"n_train_pairs : {stats['n_train_pairs']}"
+        assert stats["dataset_type"]  == "homogeneous"
+        print("[T13][OK] get_stats() — 14 clés MLflow — cohérent losses.get_params()")
+    except Exception:
+        _fail("[T13] get_stats()")
 
     print("=" * 60)
     if _all_ok:
