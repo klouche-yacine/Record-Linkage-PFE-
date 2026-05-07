@@ -1,924 +1,703 @@
 # =============================================================================
-# TITLE  : core/tracker.py
+# TITLE  : core/evaluator.py
 # PROJECT: Record Linkage with Deep Learning — PFE Master 2
 #          Université d'Oran 1 Ahmed Ben Bella
 # AUTHOR : Yacine Nobicho
-# VERSION: v1.1
-# CREATED: 05 Mai 2026
-# UPDATED: 06 Mai 2026
+# VERSION: v1.0
+# CREATED: 07 Mai 2026
+# UPDATED: 07 Mai 2026
 # =============================================================================
 # ROLE:
-#   Logger unifié + MLflow Tracking pour tous les runs d'entraînement.
-#   Gère 3 niveaux de logging :
-#     1. Console colorama  → affichage temps réel propre (1 ligne par message)
-#     2. run.log global    → journal chronologique du projet
-#     3. logs/run_{loss}.log → détail epoch par epoch par loss
-#   + MLflow : params, métriques, artifacts, structure Parent/Child runs
-#   + run_report.json : tableau comparatif final 4 losses
+#   Calcul de toutes les métriques d'évaluation pour chaque run modèle×loss.
+#   Retourne un dict complet 30 clés utilisé par tracker.py et trainer.py.
 #
 # CE QUE CE FICHIER FAIT :
-#   - Ouvrir/fermer les runs MLflow (parent + 4 child)
-#   - Logger les hyperparamètres depuis config.get (JAMAIS en dur)
-#   - Logger les métriques par epoch (step=epoch) dans MLflow
-#   - Écrire les détails epoch dans logs/run_{loss}.log
-#   - Générer metrics_{loss}.json et run_report.json
-#   - Afficher console propre : epoch en cours + résumé fin de loss
+#   - Calculer AUC, F1, Recall, Precision, Accuracy, Composite, TP/TN/FP/FN
+#   - Détecter le statut : GOOD / OVERFIT / UNDERFIT / COLLAPSE
+#   - Détecter la vitesse de convergence : fast / normal / slow / no_convergence
+#   - Calculer le delta de généralisation cross-domain (dblpacm)
+#   - Compter les FP/FN haute confiance (→ Active Learning Phase 3)
+#   - Détecter les near-misses (paires limites autour du threshold=0.8)
 #
 # CE QUE CE FICHIER NE FAIT PAS :
-#   - Ne calcule PAS les métriques (→ evaluator.py)
-#   - Ne fait PAS l'entraînement (→ trainer.py)
-#   - Ne génère PAS les graphiques (→ viz/plots.py)
-#   - N'accède PAS directement aux YAML (→ config.py)
+#   - Ne fait PAS l'entraînement           (→ trainer.py)
+#   - Ne logue PAS dans MLflow              (→ tracker.py)
+#   - Ne génère PAS les graphiques          (→ viz/plots.py)
+#   - N'accède PAS directement aux YAML    (→ config.py)
 #
 # DÉPENDANCES:
-#   - core/config.py   → Config class (config.get)
-#   - mlflow           → tracking URI depuis YAML
-#   - colorama         → console colorée (optionnel, fallback print)
-#   - logging          → fichiers log
-#   - json, pathlib    → sauvegarde artifacts
+#   - core/config.py     → Config class (threshold, targets, confidence, gap_max)
+#   - sklearn.metrics    → roc_auc_score, f1_score, confusion_matrix, ...
+#   - torch              → Tensor → numpy conversion
+#   - numpy              → calculs arrays
 #
 # UTILISÉ PAR:
-#   - core/trainer.py  → appelle toutes les méthodes publiques
+#   - core/trainer.py    → appelle evaluate() après chaque epoch + run complet
 #
 # MIT 6.S191 MAPPING:
-#   MIT L1 — Overfitting         → gap = composite_train - composite_val → status
-#   MIT L1 — Empirical Loss      → loss_train loggée par epoch
-#   MIT L1 — Reproductibilité    → seed=42 dans run_report.json
-#   MIT L1 — Confidence Score    → n_high_confidence_fp/fn → Active Learning
-#   MIT L2 — Généralisation      → delta = composite_dblp - composite_amazon
-#   MIT L2 — Metric Learning     → Contrastive/Triplet → embedding space
-#
-# CORRECTIONS v1.1:
-#   C1 — logger.propagate = False → supprime triple affichage console
-#   C2 — Handler console supprimé si colorama disponible → 1 ligne par message
-#   C3 — start_child_run() → ouvre logs/run_{loss}.log dédié
-#   C4 — log_epoch_detail() → écrit bloc epoch complet + marqueur ★ BEST
-#   C5 — save_run_report() → run_report.json avec 4 losses + decision + mode
-#   C6 — print_loss_summary() → console propre fin de chaque loss
-#   C7 — confidence_score loggé (n_high_fp/fn → Active Learning Phase 3)
-#   C8 — label_smoothing loggé dans hyperparams
-#   C9 — vocab_size_char/ngram loggés dans MLflow params
-#   C10 — mode (normal/tuned) + results_dir dans run_report.json
+#   MIT L1 — Overfitting      → gap = composite_train - composite_val → status
+#   MIT L1 — Empirical Loss   → métriques calculées sur données réelles
+#   MIT L1 — Confidence Score → n_high_fp/fn → Active Learning Phase 3
+#   MIT L1 — Composite        → 0.40×AUC + 0.40×F1 + 0.20×Recall
+#   MIT L2 — Généralisation   → delta = composite_dblp - composite_amazon
+#   MIT L2 — Metric Learning  → AUC gap Contrastive/Triplet vs BCE
+#   MIT L2 — Convergence      → best_epoch, slope, plateau → LR diagnostics
 # =============================================================================
 
 import os
 import sys
 sys.path.insert(0, os.path.abspath(os.path.join(__file__, '..', '..')))
 
-import json
 import logging
-from datetime import datetime
-from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple, Union
 
-import mlflow
+import numpy as np
+import torch
 
-try:
-    from colorama import Fore, Style, init as colorama_init
-    colorama_init(autoreset=True)
-    _COLORAMA = True
-except ImportError:
-    _COLORAMA = False
+from sklearn.metrics import (
+    roc_auc_score,
+    f1_score,
+    precision_recall_fscore_support,
+    confusion_matrix,
+    average_precision_score,
+    accuracy_score,
+)
 
 from core.config import Config
 
 # =============================================================================
 # CONSTANTES
 # =============================================================================
-_LOG_FORMAT  = "%(asctime)s %(levelname)-5s [%(name)s] %(message)s"
-_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_VALID_LOSSES   = ["bce", "focal", "contrastive", "triplet"]
+_VALID_STATUSES = ["GOOD", "OVERFIT", "UNDERFIT", "COLLAPSE"]
 
-_SEP_THICK = "═" * 64
-_SEP_THIN  = "─" * 64
+# TITLE MIT L1 — Composite = pondération fixe Architecture.md (jamais modifiable)
+_COMPOSITE_W_AUC = 0.40
+_COMPOSITE_W_F1  = 0.40
+_COMPOSITE_W_REC = 0.20
 
-_VALID_LOSSES  = ["bce", "focal", "contrastive", "triplet"]
-_VALID_MODES   = ["normal", "tuned"]
-_VALID_SOURCES = ["yaml_normal", "optuna_best"]
+# TITLE MIT L2 — Convergence : seuils de détection vitesse (Methode_travail.md)
+_CONV_FAST      = 20    # best_epoch < 20  → convergence trop rapide (LR trop forte ?)
+_CONV_IDEAL_MIN = 20    # 20 ≤ best_epoch ≤ 40 → idéal
+_CONV_IDEAL_MAX = 40
+_CONV_SLOW      = 50    # best_epoch > 50  → convergence lente (LR trop faible ?)
+_PLATEAU_WINDOW = 10    # epochs sans amélioration → plateau détecté
+
+
+# =============================================================================
+# EXCEPTION
+# =============================================================================
+class EvaluatorError(Exception):
+    """Erreur évaluateur — même pattern que ConfigError/PreprocessorError/DatasetError."""
+    def __init__(self, message: str, hint: str = ""):
+        sep = "─" * 60
+        super().__init__(f"{sep}\nEvaluatorError : {message}\nConseil : {hint}\n{sep}")
 
 
 # =============================================================================
 # CLASSE PRINCIPALE
 # =============================================================================
-class Tracker:
+class Evaluator:
     """
-    Logger unifié + MLflow Tracking.
-    Une instance par run (model × dataset × mode).
+    Calcul métriques + statuts + convergence pour un run modèle×loss×dataset.
+    Une instance par dataset (les seuils varient selon le dataset).
     """
 
     # ------------------------------------------------------------------ init
-    def __init__(self, cfg: Config, model_name: str, mode: str = "normal"):
+    def __init__(self, cfg: Config):
         # TITLE MIT L1 — Reproductibilité : tout depuis config.get, jamais en dur
-        assert mode in _VALID_MODES, f"mode doit être dans {_VALID_MODES}"
+        self._cfg = cfg
 
-        self._cfg        = cfg
-        self._model_name = model_name
-        self._dataset    = cfg.dataset_name
-        self._mode       = mode
+        # Threshold fixe — JAMAIS modifié (règle absolue projet, Architecture.md)
+        self._threshold: float = self._cfg.get("metric", "threshold", default=0.8)
 
-        # État MLflow
-        self._parent_run_id: Optional[str] = None
-        self._child_run_id:  Optional[str] = None
-        self._current_loss:  Optional[str] = None
+        # Plages confiance → Active Learning Phase 3
+        self._confidence_low:  float = self._cfg.get("metric", "confidence.low",  default=0.20)
+        self._confidence_high: float = self._cfg.get("metric", "confidence.high", default=0.80)
 
-        # Accumulation résultats pour run_report.json
-        self._all_results: dict = {}
+        # Gap max selon dataset : 0.10 restaurants / 0.12 amazongoogle / None dblpacm
+        self._gap_max: Optional[float] = self._cfg.get("metric", "targets.gap_max", default=0.10)
 
-        # Logger Python (run.log global)
-        self._logger = self._build_logger()
+        # Seuils cibles depuis YAML
+        self._target_composite: float = self._cfg.get("metric", "targets.composite", default=0.82)
+        self._target_auc:       float = self._cfg.get("metric", "targets.auc",       default=0.85)
+        self._target_f1:        float = self._cfg.get("metric", "targets.f1",        default=0.80)
+        self._target_recall:    float = self._cfg.get("metric", "targets.recall",    default=0.75)
 
-        # Handler fichier dédié à la loss courante (ouvert dans start_child_run)
-        self._loss_file_handler: Optional[logging.FileHandler] = None
-        self._loss_logger: Optional[logging.Logger] = None
-
-        # Chemin base résultats
-        self._results_dir = Path(
-            self._cfg.get("results", f"{mode}_dir",
-                          default=f"results/{self._dataset}/{mode}")
-        ) / model_name
-        self._results_dir.mkdir(parents=True, exist_ok=True)
-
-        # Dossier logs
-        self._logs_dir = self._results_dir / "logs"
-        self._logs_dir.mkdir(parents=True, exist_ok=True)
-
-        # MLflow setup
-        tracking_uri = self._cfg.get("mlflow", "tracking_uri", default="mlruns")
-        mlflow.set_tracking_uri(tracking_uri)
-        experiment_name = self._cfg.get("mlflow", "experiment_name",
-                                        default=f"record_linkage_{self._dataset}")
-        mlflow.set_experiment(experiment_name)
-
-        self.info(f"Tracker initialisé — dataset={self._dataset} "
-                  f"model={self._model_name} mode={self._mode}")
+        # Logger — propagate=False (même pattern que tracker.py)
+        self._logger = logging.getLogger(f"evaluator.{self._cfg.dataset_name}")
+        self._logger.setLevel(logging.DEBUG)
+        self._logger.propagate = False
 
     # ------------------------------------------------------------------ repr
     def __repr__(self) -> str:
-        return (f"Tracker(dataset={self._dataset}, model={self._model_name}, "
-                f"mode={self._mode}, "
-                f"parent_run={'actif' if self._parent_run_id else 'inactif'}, "
-                f"child_run={'actif' if self._child_run_id else 'inactif'})")
-
-    # ==========================================================================
-    # SECTION 1 — LOGGER PYTHON (run.log global)
-    # ==========================================================================
-
-    def _build_logger(self) -> logging.Logger:
-        # TITLE MIT L1 — Reproductibilité : logger nommé = traçable par fichier
-        logger = logging.getLogger(
-            f"tracker.{self._dataset}.{self._model_name}"
+        return (
+            f"Evaluator(dataset={self._cfg.dataset_name}, "
+            f"threshold={self._threshold}, "
+            f"gap_max={self._gap_max}, "
+            f"target_composite={self._target_composite})"
         )
-        logger.setLevel(logging.DEBUG)
-        logger.propagate = False  # C1 : zéro propagation root logger
-
-        if logger.handlers:
-            return logger
-
-        formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
-
-        # Handler console : SEULEMENT si colorama absent (C2)
-        if not _COLORAMA:
-            ch = logging.StreamHandler()
-            ch.setLevel(logging.DEBUG)
-            ch.setFormatter(formatter)
-            logger.addHandler(ch)
-
-        # Handler fichier global run.log : TOUJOURS
-        run_log_path = self._cfg.get(
-            "results",
-            f"{self._mode}_dir",
-            default=f"results/{self._dataset}/{self._mode}"
-        )
-        run_log_dir = Path(run_log_path)
-        run_log_dir.mkdir(parents=True, exist_ok=True)
-        fh = logging.FileHandler(
-            run_log_dir / "run.log", encoding="utf-8"
-        )
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(formatter)
-        logger.addHandler(fh)
-
-        return logger
-
-    def info(self, msg: str) -> None:
-        if _COLORAMA:
-            print(Fore.GREEN + f"[INFO]  {msg}")
-        self._logger.info(msg)
-
-    def warning(self, msg: str) -> None:
-        if _COLORAMA:
-            print(Fore.YELLOW + f"[WARN]  {msg}")
-        self._logger.warning(msg)
-
-    def error(self, msg: str) -> None:
-        if _COLORAMA:
-            print(Fore.RED + f"[ERROR] {msg}")
-        self._logger.error(msg)
 
     # ==========================================================================
-    # SECTION 2 — MLflow : PARENT RUN
+    # SECTION 1 — ÉVALUATION PRINCIPALE
     # ==========================================================================
 
-    def start_parent_run(
+    def evaluate(
         self,
-        hyperparams: dict,
-        params_source: str = "yaml_normal",
-        vocab_size_char: int = 0,
-        vocab_size_ngram: int = 0,
-    ) -> str:
+        scores:                Union[torch.Tensor, np.ndarray],
+        labels:                Union[torch.Tensor, np.ndarray],
+        loss_name:             str,
+        epoch_metrics_history: Optional[List[Dict]] = None,
+        composite_train:       Optional[float]      = None,
+    ) -> Dict:
         """
-        Démarre le Parent Run MLflow pour ce modèle.
-        Logue tous les hyperparamètres + métadonnées.
+        Calcule toutes les métriques pour un run complet.
 
         Args:
-            hyperparams     : dict depuis config.get (lr, hidden_dim, dropout, ...)
-            params_source   : "yaml_normal" ou "optuna_best"
-            vocab_size_char : depuis preprocessor.vocab_size (char)
-            vocab_size_ngram: depuis preprocessor.vocab_size (ngram)
+            scores                : prédictions sigmoid [0,1] — Tensor ou ndarray
+            labels                : labels réels 0/1          — Tensor ou ndarray
+            loss_name             : "bce"|"focal"|"contrastive"|"triplet"
+            epoch_metrics_history : liste dicts [{composite_val,...}] par epoch
+            composite_train       : composite train final (gap) — None si holdout
 
         Returns:
-            run_id du parent
+            dict 30 clés — compatible tracker.py end_child_run()
         """
-        # TITLE MIT L1 — Reproductibilité : tous les hyperparams tracés
-        assert params_source in _VALID_SOURCES, \
-            f"params_source doit être dans {_VALID_SOURCES}"
+        # TITLE MIT L1 — Empirical Loss : métriques calculées sur données réelles
+        assert loss_name in _VALID_LOSSES, f"loss_name doit être dans {_VALID_LOSSES}"
 
-        run_name = f"{self._model_name}_{self._mode}"
-        with mlflow.start_run(run_name=run_name) as run:
-            self._parent_run_id = run.info.run_id
+        # ── Conversion numpy ──
+        scores_np = self._to_numpy(scores)
+        labels_np = self._to_numpy(labels).astype(int)
 
-            # Tags
-            mlflow.set_tags({
-                "model":         self._model_name,
-                "dataset":       self._dataset,
-                "mode":          self._mode,
-                "params_source": params_source,
-                "version":       "v1.1",
-            })
+        # ── Guard NaN/Inf ──
+        if np.isnan(scores_np).any() or np.isinf(scores_np).any():
+            raise EvaluatorError(
+                "scores contiennent NaN ou Inf",
+                hint="Vérifier gradient clipping (max_norm=1.0) et loss.backward()"
+            )
 
-            # Hyperparamètres du modèle
-            mlflow.log_params(hyperparams)
+        # ── AUC — guard classe unique ──
+        # TITLE MIT L2 — Metric Learning : AUC mesure séparation espace embedding
+        if len(np.unique(labels_np)) < 2:
+            self._logger.warning("classe unique détectée → AUC forcé à 0.5")
+            auc = 0.5
+        else:
+            auc = float(roc_auc_score(labels_np, scores_np))
 
-            # Métadonnées vocab (C9)
-            mlflow.log_params({
-                "vocab_size_char":  vocab_size_char,
-                "vocab_size_ngram": vocab_size_ngram,
-            })
+        # ── Décisions binaires — threshold=0.8 JAMAIS modifié ──
+        # TITLE MIT L1 — threshold=0.8 règle absolue projet
+        preds = (scores_np >= self._threshold).astype(int)
 
-            # Métadonnées fixes
-            mlflow.log_params({
-                "threshold": self._cfg.get("metric", "threshold", default=0.8),
-                "seed":      self._cfg.get("global",  "seed",      default=42),
-                "dataset":   self._dataset,
-                "mode":      self._mode,
-            })
-
-        self.info(f"Parent run démarré → run_id={self._parent_run_id[:8]}... "
-                  f"params_source={params_source}")
-        return self._parent_run_id
-
-    def end_parent_run(self) -> None:
-        """Ferme le Parent Run MLflow."""
-        if self._parent_run_id:
-            self.info(f"Parent run terminé → run_id={self._parent_run_id[:8]}...")
-            self._parent_run_id = None
-
-    # ==========================================================================
-    # SECTION 3 — MLflow : CHILD RUNS (×4 losses)
-    # ==========================================================================
-
-    def start_child_run(self, loss_name: str) -> str:
-        """
-        Démarre un Child Run MLflow pour UNE loss.
-        Ouvre également logs/run_{loss}.log dédié. (C3)
-
-        Args:
-            loss_name : "bce" | "focal" | "contrastive" | "triplet"
-
-        Returns:
-            run_id du child
-        """
-        # TITLE MIT L1 — Empirical Loss : chaque loss est un run séparé traçable
-        assert loss_name in _VALID_LOSSES, \
-            f"loss_name doit être dans {_VALID_LOSSES}"
-        assert self._parent_run_id is not None, \
-            "start_parent_run() doit être appelé avant start_child_run()"
-
-        self._current_loss = loss_name
-
-        run_name = f"{self._model_name}_{loss_name}"
-        with mlflow.start_run(
-            run_name=run_name,
-            nested=True,
-            parent_run_id=self._parent_run_id
-        ) as run:
-            self._child_run_id = run.info.run_id
-            mlflow.set_tags({
-                "loss":    loss_name,
-                "model":   self._model_name,
-                "dataset": self._dataset,
-                "mode":    self._mode,
-            })
-
-        # Ouvrir logs/run_{loss}.log dédié (C3)
-        self._open_loss_log(loss_name)
-
-        self.info(f"Child run démarré — loss={loss_name} "
-                  f"run_id={self._child_run_id[:8]}...")
-        self._write_loss_log(f"{'='*64}")
-        self._write_loss_log(
-            f"  RUN START — model={self._model_name} | loss={loss_name} "
-            f"| dataset={self._dataset} | mode={self._mode}"
+        # ── Métriques sklearn ──
+        precision, recall, f1, _ = precision_recall_fscore_support(
+            labels_np, preds, average="binary", zero_division=0
         )
-        self._write_loss_log(
-            f"  Date : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-        )
-        self._write_loss_log(f"{'='*64}\n")
+        accuracy      = float(accuracy_score(labels_np, preds))
+        avg_precision = float(average_precision_score(labels_np, scores_np))
 
-        return self._child_run_id
+        # ── Composite ──
+        # TITLE MIT L1 — Composite = 0.40×AUC + 0.40×F1 + 0.20×Recall
+        composite_val = self.compute_composite(auc, float(f1), float(recall))
 
-    def end_child_run(self, final_metrics: dict) -> None:
-        """
-        Ferme le Child Run MLflow.
-        Écrit le résumé final dans logs/run_{loss}.log.
-        Sauvegarde metrics_{loss}.json.
+        # ── Confusion matrix → TP/TN/FP/FN ──
+        cm = confusion_matrix(labels_np, preds, labels=[0, 1])
+        if cm.shape == (2, 2):
+            tn, fp_cm, fn_cm, tp = cm.ravel()
+        else:
+            tn, fp_cm, fn_cm, tp = 0, 0, 0, int(preds.sum())
 
-        Args:
-            final_metrics : dict complet depuis evaluator.py
-        """
-        loss_name = self._current_loss
-
-        # Sauvegarder metrics_{loss}.json
-        self._save_metrics_json(final_metrics, loss_name)
-
-        # Résumé dans le log dédié
-        self._write_loss_log(f"\n{'─'*64}")
-        self._write_loss_log(f"  RUN END — loss={loss_name}")
-        self._write_loss_log(f"  Composite  : {final_metrics.get('composite', 0):.4f}")
-        self._write_loss_log(f"  AUC        : {final_metrics.get('auc', 0):.4f}")
-        self._write_loss_log(f"  F1         : {final_metrics.get('f1', 0):.4f}")
-        self._write_loss_log(f"  Recall     : {final_metrics.get('recall', 0):.4f}")
-        self._write_loss_log(f"  Precision  : {final_metrics.get('precision', 0):.4f}")
-        self._write_loss_log(f"  Accuracy   : {final_metrics.get('accuracy', 0):.4f}")
-        self._write_loss_log(f"  GAP        : {final_metrics.get('gap', 0):.4f}")
-        self._write_loss_log(f"  Status     : {final_metrics.get('status', 'N/A')}")
-        self._write_loss_log(f"  Best Epoch : {final_metrics.get('best_epoch', 'N/A')}")
-        self._write_loss_log(
-            f"  Confusion  : TP={final_metrics.get('tp','?')} "
-            f"TN={final_metrics.get('tn','?')} "
-            f"FP={final_metrics.get('fp','?')} "
-            f"FN={final_metrics.get('fn','?')}"
-        )
-        self._write_loss_log(
-            f"  High-conf FP : {final_metrics.get('n_high_confidence_fp', 0)} "
-            f"| FN : {final_metrics.get('n_high_confidence_fn', 0)}"
-        )
-        self._write_loss_log(f"{'='*64}\n")
-
-        # Fermer le handler fichier dédié
-        self._close_loss_log()
-
-        # Log métriques finales dans MLflow child
-        if self._child_run_id:
-            with mlflow.start_run(run_id=self._child_run_id, nested=True):
-                mlflow.log_metrics({
-                    k: v for k, v in final_metrics.items()
-                    if isinstance(v, (int, float))
-                })
-                metrics_path = self._results_dir / f"metrics_{loss_name}.json"
-                mlflow.log_artifact(str(metrics_path))
-
-        self.info(
-            f"Child run terminé — loss={loss_name} "
-            f"composite={final_metrics.get('composite', 0):.4f} "
-            f"status={final_metrics.get('status', 'N/A')}"
-        )
-
-        # Accumuler pour run_report.json
-        self._all_results[loss_name] = final_metrics
-        self._child_run_id  = None
-        self._current_loss  = None
-
-    # ==========================================================================
-    # SECTION 4 — LOGGING EPOCH PAR EPOCH
-    # ==========================================================================
-
-    def log_epoch_detail(
-        self,
-        epoch: int,
-        epoch_max: int,
-        metrics: dict,
-        is_best: bool = False,
-    ) -> None:
-        """
-        Logue une epoch complète :
-          1. Dans logs/run_{loss}.log (bloc lisible)
-          2. Dans MLflow (step=epoch)
-
-        Args:
-            epoch     : numéro d'epoch courant (1-based)
-            epoch_max : nombre max d'epochs
-            metrics   : dict avec toutes les métriques de l'epoch
-            is_best   : True si c'est la meilleure epoch jusqu'ici
-
-        Métriques attendues dans metrics :
-            loss_train, loss_val,
-            composite_train, composite_val,
-            auc_val, f1_val, recall_val, precision_val, accuracy_val,
-            gap, status, lr_current
-        """
+        # ── Gap overfitting ──
         # TITLE MIT L1 — Overfitting : gap = composite_train - composite_val
-        best_marker = " ★ BEST" if is_best else ""
-        epoch_str   = f"EPOCH {epoch:>3}/{epoch_max}{best_marker}"
+        gap    = float(composite_train - composite_val) if composite_train is not None else None
+        status = self.compute_status(gap, None, auc, float(f1), composite_val)
 
-        # ── Écriture dans logs/run_{loss}.log ──
-        self._write_loss_log(f"{'─'*64}")
-        self._write_loss_log(f"  {epoch_str}")
-        self._write_loss_log(
-            f"  loss       train={metrics.get('loss_train', 0):.4f}  "
-            f"val={metrics.get('loss_val', 0):.4f}"
-        )
-        self._write_loss_log(
-            f"  composite  train={metrics.get('composite_train', 0):.4f}  "
-            f"val={metrics.get('composite_val', 0):.4f}"
-        )
-        self._write_loss_log(
-            f"  auc_val={metrics.get('auc_val', 0):.4f}  "
-            f"f1_val={metrics.get('f1_val', 0):.4f}  "
-            f"recall_val={metrics.get('recall_val', 0):.4f}"
-        )
-        self._write_loss_log(
-            f"  precision_val={metrics.get('precision_val', 0):.4f}  "
-            f"accuracy_val={metrics.get('accuracy_val', 0):.4f}"
-        )
-        self._write_loss_log(
-            f"  gap={metrics.get('gap', 0):.4f}  "
-            f"status={metrics.get('status', 'N/A')}  "
-            f"lr={metrics.get('lr_current', 0):.6f}"
-        )
-        if is_best:
-            self._write_loss_log(f"  ★ NOUVEAU BEST EPOCH = {epoch}")
+        # ── Convergence depuis historique epochs ──
+        best_epoch        = None
+        convergence_speed = "unknown"
+        plateau_start     = None
+        slope_early       = None
 
-        # ── Écriture dans MLflow (step=epoch) ──
-        if self._child_run_id:
-            mlflow_metrics = {
-                k: v for k, v in metrics.items()
-                if isinstance(v, (int, float))
-            }
-            mlflow_metrics["is_best"] = int(is_best)
-            with mlflow.start_run(run_id=self._child_run_id, nested=True):
-                mlflow.log_metrics(mlflow_metrics, step=epoch)
+        if epoch_metrics_history:
+            conv = self.compute_convergence_speed(epoch_metrics_history)
+            best_epoch        = conv["best_epoch"]
+            convergence_speed = conv["convergence_speed"]
+            plateau_start     = conv["plateau_start"]
+            slope_early       = conv["slope_early"]
+            # Recalcul status avec best_epoch disponible
+            status = self.compute_status(gap, best_epoch, auc, float(f1), composite_val)
 
-        # ── Console temps réel (1 ligne par epoch) ──
-        gap_color = Fore.GREEN if metrics.get("gap", 1) < 0.10 else Fore.YELLOW
-        if _COLORAMA:
-            print(
-                Fore.CYAN   + f"  [{self._current_loss}] "
-                + f"E{epoch:>3}/{epoch_max}"
-                + (" ★" if is_best else "  ")
-                + f"  composite={metrics.get('composite_val', 0):.4f}"
-                + f"  auc={metrics.get('auc_val', 0):.4f}"
-                + f"  f1={metrics.get('f1_val', 0):.4f}"
-                + gap_color + f"  gap={metrics.get('gap', 0):.4f}"
-                + f"  {metrics.get('status', '')}"
-            )
-        else:
-            self._logger.info(
-                f"[{self._current_loss}] E{epoch}/{epoch_max}"
-                f" composite={metrics.get('composite_val', 0):.4f}"
-                f" status={metrics.get('status', '')}"
-            )
+        # ── Confidence counts → Active Learning Phase 3 ──
+        n_high_fp, n_high_fn = self._compute_confidence_counts(scores_np, labels_np)
 
-    # ==========================================================================
-    # SECTION 5 — SAUVEGARDE ARTIFACTS
-    # ==========================================================================
+        # ── Near-misses ──
+        n_near_miss, near_miss_range = self._detect_near_misses(scores_np, labels_np)
 
-    def _save_metrics_json(self, metrics: dict, loss_name: str) -> None:
-        """Sauvegarde metrics_{loss}.json avec toutes les métriques finales."""
-        # TITLE MIT L1 — Reproductibilité : résultats sauvegardés par loss
-        enriched = {
-            **metrics,
-            "loss_name":       loss_name,
-            "model":           self._model_name,
-            "dataset":         self._dataset,
-            "mode":            self._mode,
-            "threshold":       self._cfg.get("metric", "threshold",        default=0.8),
-            "params_source":   metrics.get("params_source", "yaml_normal"),
-            "confidence_low":  self._cfg.get("metric", "confidence.low",  default=0.20),
-            "confidence_high": self._cfg.get("metric", "confidence.high", default=0.80),
+        # ── Best threshold (info seulement — threshold=0.8 reste fixe) ──
+        best_thresh_info = self._find_best_threshold(scores_np, labels_np)
+
+        # ── Méta ──
+        n_samples = len(labels_np)
+        n_pos     = int(labels_np.sum())
+        n_neg     = n_samples - n_pos
+        pos_ratio = float(n_pos / n_samples) if n_samples > 0 else 0.0
+
+        return {
+            # Métriques principales
+            "composite":            composite_val,
+            "auc":                  auc,
+            "f1":                   float(f1),
+            "recall":               float(recall),
+            "precision":            float(precision),
+            "accuracy":             accuracy,
+            "average_precision":    avg_precision,
+            # Confusion matrix
+            "tp":                   int(tp),
+            "tn":                   int(tn),
+            "fp":                   int(fp_cm),
+            "fn":                   int(fn_cm),
+            # Overfitting (MIT L1)
+            "gap":                  gap,
+            "status":               status,
+            # Convergence (MIT L2)
+            "best_epoch":           best_epoch,
+            "convergence_speed":    convergence_speed,
+            "plateau_start":        plateau_start,
+            "slope_early":          slope_early,
+            # Confidence → Active Learning
+            "n_high_confidence_fp": int(n_high_fp),
+            "n_high_confidence_fn": int(n_high_fn),
+            # Near-misses
+            "n_near_miss":          int(n_near_miss),
+            "near_miss_range":      near_miss_range,
+            # Méta
+            "loss_name":            loss_name,
+            "threshold":            self._threshold,
+            "best_threshold_info":  best_thresh_info,
+            "n_samples":            n_samples,
+            "n_pos":                n_pos,
+            "n_neg":                n_neg,
+            "pos_ratio":            pos_ratio,
         }
-        path = self._results_dir / f"metrics_{loss_name}.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(enriched, f, indent=2, ensure_ascii=False)
-        self.info(f"metrics_{loss_name}.json sauvegardé → {path}")
 
-    def save_run_report(
+    # ==========================================================================
+    # SECTION 2 — COMPOSITE
+    # ==========================================================================
+
+    def compute_composite(self, auc: float, f1: float, recall: float) -> float:
+        """
+        Métrique principale du projet.
+        TITLE MIT L1 — Composite = 0.40×AUC + 0.40×F1 + 0.20×Recall
+        Pondération fixe — Architecture.md — jamais modifiable.
+        """
+        return round(
+            _COMPOSITE_W_AUC * auc +
+            _COMPOSITE_W_F1  * f1  +
+            _COMPOSITE_W_REC * recall,
+            6
+        )
+
+    # ==========================================================================
+    # SECTION 3 — STATUT
+    # ==========================================================================
+
+    def compute_status(
         self,
-        hyperparams: dict,
-        params_source: str        = "yaml_normal",
-        optuna_info: Optional[dict] = None,
-        vocab_size_char: int      = 0,
-        vocab_size_ngram: int     = 0,
-        delta: Optional[float]    = None,
-    ) -> Path:
-        """
-        Génère run_report.json — tableau comparatif final des 4 losses.
-        Appelé par trainer.py après les 4 child runs.
-
-        Args:
-            hyperparams      : dict hyperparamètres du run
-            params_source    : "yaml_normal" ou "optuna_best"
-            optuna_info      : {"trial_n": int, "composite": float, "params": dict} ou None
-            vocab_size_char  : depuis preprocessor
-            vocab_size_ngram : depuis preprocessor
-            delta            : composite_dblp - composite_amazon (Q10) ou None
-
-        Returns:
-            Path du fichier run_report.json
-        """
-        # TITLE MIT L2 — Généralisation : delta cross-domain argument jury
-        best_loss = max(
-            self._all_results,
-            key=lambda l: self._all_results[l].get("composite", 0),
-            default=None
-        ) if self._all_results else None
-
-        best_composite = (
-            self._all_results[best_loss].get("composite", 0)
-            if best_loss else 0.0
-        )
-
-        status_summary = {
-            loss: self._all_results[loss].get("status", "N/A")
-            for loss in self._all_results
-        }
-
-        decision = self._compute_decision(best_composite, status_summary)
-
-        report = {
-            "model":          self._model_name,
-            "dataset":        self._dataset,
-            "mode":           self._mode,                          # C10
-            "results_dir":    str(self._results_dir),              # C10
-            "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "params_source":  params_source,
-            "optuna_enabled": optuna_info is not None,
-            "optuna_best":    optuna_info,
-            "hyperparams": {
-                **hyperparams,
-                "label_smoothing": self._cfg.get(                  # C8
-                    "training_defaults", "label_smoothing", default=0.005
-                ),
-                "vocab_size_char":  vocab_size_char,               # C9
-                "vocab_size_ngram": vocab_size_ngram,              # C9
-                "threshold": self._cfg.get(
-                    "metric", "threshold", default=0.8
-                ),
-                "seed": self._cfg.get("global", "seed", default=42),
-            },
-            "losses":         self._all_results,
-            "best_loss":      best_loss,
-            "best_composite": best_composite,
-            "status_summary": status_summary,
-            "delta":          delta,
-            "decision":       decision,
-        }
-
-        path = self._results_dir / "run_report.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
-
-        if self._parent_run_id:
-            with mlflow.start_run(run_id=self._parent_run_id):
-                mlflow.log_artifact(str(path))
-                if best_composite:
-                    mlflow.log_metrics({"best_composite": best_composite})
-
-        self.info(f"run_report.json sauvegardé → {path}")
-        return path
-
-    def log_artifact(self, file_path: str) -> None:
-        """Log un fichier artifact dans le child run courant ou le parent."""
-        run_id = self._child_run_id or self._parent_run_id
-        if run_id:
-            with mlflow.start_run(run_id=run_id, nested=True):
-                mlflow.log_artifact(file_path)
-
-    # ==========================================================================
-    # SECTION 6 — AFFICHAGE CONSOLE
-    # ==========================================================================
-
-    def print_loss_summary(self, metrics: dict, loss_name: str) -> None:
-        """
-        Affiche un résumé console propre à la fin d'un child run. (C6)
-        Appelé par trainer.py après chaque loss.
-        """
-        # TITLE MIT L1 — Overfitting : statut affiché clairement
-        status = metrics.get("status", "N/A")
-        gap    = metrics.get("gap", 0.0)
-        comp   = metrics.get("composite", 0.0)
-        target = self._cfg.get("metric", "targets.composite", default=0.82)
-
-        target_str = f"✅ ≥ {target}" if comp >= target else f"❌ < {target}"
-
-        if _COLORAMA:
-            c_ok  = Fore.GREEN
-            c_bad = Fore.RED
-            c_hdr = Fore.CYAN
-            reset = Style.RESET_ALL
-        else:
-            c_ok = c_bad = c_hdr = reset = ""
-
-        print(f"\n{_SEP_THICK}")
-        print(
-            c_hdr +
-            f"  LOSS SUMMARY — {self._model_name} | {loss_name} | {self._dataset}"
-            + reset
-        )
-        print(_SEP_THICK)
-        print(f"  Composite  : {comp:.4f}  {target_str}")
-        print(f"  AUC        : {metrics.get('auc', 0):.4f}")
-        print(f"  F1         : {metrics.get('f1', 0):.4f}")
-        print(f"  Recall     : {metrics.get('recall', 0):.4f}")
-        print(f"  Precision  : {metrics.get('precision', 0):.4f}")
-        print(f"  Accuracy   : {metrics.get('accuracy', 0):.4f}")
-        print(f"  {_SEP_THIN}")
-        print(
-            (c_ok if gap < 0.10 else c_bad) +
-            f"  Gap        : {gap:.4f}  {'✅ GOOD' if gap < 0.10 else '⚠️  OVERFIT'}"
-            + reset
-        )
-        print(f"  Status     : {status}")
-        print(f"  Best Epoch : {metrics.get('best_epoch', 'N/A')}")
-        print(f"  {_SEP_THIN}")
-        print(
-            f"  Confusion  : TP={metrics.get('tp','?')}  "
-            f"TN={metrics.get('tn','?')}  "
-            f"FP={metrics.get('fp','?')}  "
-            f"FN={metrics.get('fn','?')}"
-        )
-        print(
-            f"  High-conf  : FP={metrics.get('n_high_confidence_fp',0)}  "
-            f"FN={metrics.get('n_high_confidence_fn',0)}"
-            f"  (→ Active Learning)"
-        )
-        print(f"  {_SEP_THIN}")
-        print(f"  Avg Prec   : {metrics.get('average_precision', 0):.4f}")
-        print(f"  MLflow ID  : {self._child_run_id or 'N/A'}")
-        print(_SEP_THICK + "\n")
-
-        self.info(
-            f"LOSS SUMMARY {self._model_name}|{loss_name} → "
-            f"composite={comp:.4f} status={status}"
-        )
-
-    # ==========================================================================
-    # SECTION 7 — HELPERS PRIVÉS
-    # ==========================================================================
-
-    def _open_loss_log(self, loss_name: str) -> None:
-        """Ouvre logs/run_{loss}.log en mode append."""
-        log_path = self._logs_dir / f"run_{loss_name}.log"
-        self._loss_logger = logging.getLogger(
-            f"losslog.{self._dataset}.{self._model_name}.{loss_name}"
-        )
-        self._loss_logger.setLevel(logging.DEBUG)
-        self._loss_logger.propagate = False  # C1
-
-        self._loss_logger.handlers.clear()
-
-        self._loss_file_handler = logging.FileHandler(
-            log_path, mode="a", encoding="utf-8"
-        )
-        self._loss_file_handler.setLevel(logging.DEBUG)
-        self._loss_file_handler.setFormatter(
-            logging.Formatter("%(message)s")
-        )
-        self._loss_logger.addHandler(self._loss_file_handler)
-
-    def _write_loss_log(self, msg: str) -> None:
-        """Écrit une ligne dans logs/run_{loss}.log."""
-        if self._loss_logger:
-            self._loss_logger.info(msg)
-
-    def _close_loss_log(self) -> None:
-        """Ferme le handler fichier de la loss courante."""
-        if self._loss_file_handler and self._loss_logger:
-            self._loss_logger.removeHandler(self._loss_file_handler)
-            self._loss_file_handler.close()
-            self._loss_file_handler = None
-            self._loss_logger       = None
-
-    def _compute_decision(
-        self, best_composite: float, status_summary: dict
+        gap:        Optional[float],
+        best_epoch: Optional[int],
+        auc:        float,
+        f1:         float,
+        composite:  float,
     ) -> str:
         """
-        Calcule la décision Phase D automatiquement.
-        TITLE MIT L1 — Overfitting : décision basée sur composite + status
-        """
-        target   = self._cfg.get("metric", "targets.composite", default=0.82)
-        statuses = list(status_summary.values())
+        Détecte le statut du run.
+        TITLE MIT L1 — Overfitting : priorité COLLAPSE > OVERFIT > UNDERFIT > GOOD
 
-        if "COLLAPSE" in statuses:
-            return "COLLAPSE ❌ — vérifier LR, margin, batch_size"
-        if best_composite >= target:
-            overfit_count = statuses.count("OVERFIT")
-            if overfit_count == 0:
-                return "VALIDER ✅ — composite ≥ cible, status GOOD"
-            elif overfit_count <= 2:
-                return (f"VALIDER ✅ avec note — composite ≥ cible, "
-                        f"{overfit_count} loss(es) OVERFIT")
-            else:
-                return "AJUSTER ⚠️ — composite OK mais OVERFIT majoritaire"
-        elif best_composite >= target - 0.05:
-            return (f"DOCUMENTER ET PASSER ⚠️ — composite={best_composite:.4f} "
-                    f"proche de {target}, limitations structurelles possibles")
+        Règles (Architecture.md + Methode_travail.md) :
+          COLLAPSE : F1 < 0.05 OU AUC < 0.55 OU composite < 0.30
+          OVERFIT  : gap > gap_max  (0.10 restaurants / 0.12 amazongoogle)
+          UNDERFIT : best_epoch < 20 ET AUC < 0.70 ET F1 < 0.60
+          GOOD     : aucune condition ci-dessus
+        Note : gap=None si dblpacm holdout → OVERFIT non applicable
+        """
+        # COLLAPSE — priorité absolue
+        if f1 < 0.05 or auc < 0.55 or composite < 0.30:
+            return "COLLAPSE"
+
+        # OVERFIT — gap_max depuis YAML (None si dblpacm = holdout)
+        # TITLE MIT L1 — gap = composite_train - composite_val
+        if gap is not None and self._gap_max is not None:
+            if gap > self._gap_max:
+                return "OVERFIT"
+
+        # UNDERFIT — convergence trop rapide ET métriques faibles
+        if best_epoch is not None and best_epoch < _CONV_FAST:
+            if auc < 0.70 and f1 < 0.60:
+                return "UNDERFIT"
+
+        return "GOOD"
+
+    # ==========================================================================
+    # SECTION 4 — CONVERGENCE
+    # ==========================================================================
+
+    def compute_convergence_speed(
+        self, epoch_metrics_history: List[Dict]
+    ) -> Dict:
+        """
+        Analyse la courbe composite_val pour détecter la vitesse de convergence.
+        TITLE MIT L2 — Convergence : diagnostics LR depuis best_epoch + slope
+
+        Règles (Methode_travail.md) :
+          fast          : best_epoch < 20  → LR trop forte ?
+          normal        : 20 ≤ best_epoch ≤ 40 → idéal
+          slow          : best_epoch > 50  → LR trop faible ?
+          no_convergence: composite max < 0.40 → possible COLLAPSE
+        """
+        if not epoch_metrics_history:
+            return {
+                "best_epoch":        None,
+                "convergence_speed": "unknown",
+                "plateau_start":     None,
+                "slope_early":       None,
+            }
+
+        composites = [
+            m.get("composite_val", m.get("composite", 0.0))
+            for m in epoch_metrics_history
+        ]
+        n_epochs   = len(composites)
+        best_epoch = int(np.argmax(composites)) + 1  # 1-based
+        best_val   = composites[best_epoch - 1]
+
+        # No convergence guard
+        if best_val < 0.40:
+            return {
+                "best_epoch":        best_epoch,
+                "convergence_speed": "no_convergence",
+                "plateau_start":     None,
+                "slope_early":       None,
+            }
+
+        # Vitesse
+        if best_epoch < _CONV_FAST:
+            speed = "fast"
+        elif best_epoch > _CONV_SLOW:
+            speed = "slow"
         else:
-            return (f"AJUSTER ❌ — composite={best_composite:.4f} "
-                    f"< {target}, investiguer UNDERFIT/LR/architecture")
+            speed = "normal"
+
+        # Plateau start — fenêtre PLATEAU_WINDOW epochs sans amélioration
+        plateau_start = None
+        for i in range(n_epochs - _PLATEAU_WINDOW):
+            window = composites[i : i + _PLATEAU_WINDOW]
+            if max(window) - min(window) < 0.005:
+                plateau_start = i + 1  # 1-based
+                break
+
+        # Slope early — pente moyenne sur les 10 premières epochs
+        early_end   = min(10, n_epochs)
+        slope_early = (
+            float((composites[early_end - 1] - composites[0]) / (early_end - 1))
+            if early_end >= 2 else 0.0
+        )
+
+        return {
+            "best_epoch":        best_epoch,
+            "convergence_speed": speed,
+            "plateau_start":     plateau_start,
+            "slope_early":       round(slope_early, 6),
+        }
+
+    # ==========================================================================
+    # SECTION 5 — DELTA GÉNÉRALISATION
+    # ==========================================================================
+
+    def compute_delta(
+        self,
+        composite_dblp:   Optional[float],
+        composite_amazon: Optional[float],
+    ) -> Optional[float]:
+        """
+        Delta de généralisation cross-domain.
+        TITLE MIT L2 — Généralisation : delta = composite_dblp - composite_amazon
+
+        Interprétation (Architecture.md) :
+          delta > -0.05           → excellent, modèle généralise bien
+          -0.15 ≤ delta ≤ -0.05  → acceptable
+          delta < -0.15           → sur-apprentissage domaine amazon
+        """
+        if composite_dblp is None or composite_amazon is None:
+            return None
+        return round(float(composite_dblp) - float(composite_amazon), 6)
+
+    # ==========================================================================
+    # SECTION 6 — HELPERS PRIVÉS
+    # ==========================================================================
+
+    def _compute_confidence_counts(
+        self, scores: np.ndarray, labels: np.ndarray
+    ) -> Tuple[int, int]:
+        """
+        Compte FP et FN haute confiance.
+        TITLE MIT L1 — Confidence Score → Active Learning Phase 3
+
+        FP haute confiance : score > confidence_high (0.80) ET label = 0
+        FN haute confiance : score < confidence_low  (0.20) ET label = 1
+        Ces cas difficiles sont candidats pour annotation Active Learning.
+        """
+        n_high_fp = int(((scores > self._confidence_high) & (labels == 0)).sum())
+        n_high_fn = int(((scores < self._confidence_low)  & (labels == 1)).sum())
+        return n_high_fp, n_high_fn
+
+    def _detect_near_misses(
+        self, scores: np.ndarray, labels: np.ndarray
+    ) -> Tuple[int, str]:
+        """
+        Détecte les paires limites autour du threshold=0.8.
+        near-FN : score ∈ [0.75, 0.80[ → presque matchées, rejetées
+        near-FP : score ∈ [0.80, 0.85] → matchées mais fragiles
+
+        Utile pour analyser la robustesse du modèle au seuil de décision.
+        """
+        th         = self._threshold
+        n_near_fn  = int(((scores >= th - 0.05) & (scores < th)).sum())
+        n_near_fp  = int(((scores >= th) & (scores <= th + 0.05)).sum())
+        n_total    = n_near_fn + n_near_fp
+        near_range = (
+            f"near-FN=[{th-0.05:.2f},{th:.2f}[ ({n_near_fn}) | "
+            f"near-FP=[{th:.2f},{th+0.05:.2f}] ({n_near_fp})"
+        )
+        return n_total, near_range
+
+    def _find_best_threshold(
+        self, scores: np.ndarray, labels: np.ndarray
+    ) -> float:
+        """
+        Trouve le threshold optimal pour F1 — INFO SEULEMENT.
+        Le threshold=0.8 du projet n'est JAMAIS modifié (règle absolue).
+        Utile pour vérifier la calibration du modèle.
+        """
+        best_f1     = 0.0
+        best_thresh = self._threshold
+        for thresh in np.arange(0.3, 0.95, 0.05):
+            preds = (scores >= thresh).astype(int)
+            if len(np.unique(preds)) < 2:
+                continue
+            score = float(f1_score(labels, preds, zero_division=0))
+            if score > best_f1:
+                best_f1     = score
+                best_thresh = float(thresh)
+        return round(best_thresh, 2)
+
+    # ==========================================================================
+    # SECTION 7 — UTILITAIRE
+    # ==========================================================================
+
+    @staticmethod
+    def _to_numpy(x: Union[torch.Tensor, np.ndarray]) -> np.ndarray:
+        """Convertit Tensor ou ndarray → numpy float32."""
+        if isinstance(x, torch.Tensor):
+            return x.detach().cpu().numpy().astype(np.float32)
+        return np.array(x, dtype=np.float32)
 
 
 # =============================================================================
 # TESTS — if __name__ == "__main__"
 # =============================================================================
 if __name__ == "__main__":
-    import json
+    import traceback
+    import numpy as np
+
+    print("\n" + "=" * 64)
+    print("  TESTS core/evaluator.py v1.0")
+    print("=" * 64)
+
+    _all_ok = True
+
+    def _run(n, desc, fn):
+        global _all_ok
+        try:
+            fn()
+            print(f"T{n:02d} [OK] {desc}")
+        except Exception as e:
+            _all_ok = False
+            print(f"T{n:02d} [!!] {desc} → {e}")
+            traceback.print_exc()
 
     class _MockConfig:
         dataset_name = "restaurants"
         def get(self, *args, default=None, **kwargs):
-            mapping = {
-                ("mlflow",  "tracking_uri"):              "mlruns",
-                ("mlflow",  "experiment_name"):           "record_linkage_restaurants",
-                ("results", "normal_dir"):                "results/restaurants/normal",
-                ("results", "tuned_dir"):                 "results/restaurants/tuned",
-                ("metric",  "threshold"):                 0.8,
-                ("metric",  "confidence.low"):            0.20,
-                ("metric",  "confidence.high"):           0.80,
-                ("metric",  "targets.composite"):         0.82,
-                ("global",  "seed"):                      42,
-                ("training_defaults", "label_smoothing"): 0.005,
+            _m = {
+                ("metric", "threshold"):          0.8,
+                ("metric", "confidence.low"):      0.20,
+                ("metric", "confidence.high"):     0.80,
+                ("metric", "targets.gap_max"):     0.10,
+                ("metric", "targets.composite"):   0.82,
+                ("metric", "targets.auc"):         0.85,
+                ("metric", "targets.f1"):          0.80,
+                ("metric", "targets.recall"):      0.75,
             }
-            key = (args[0], args[1]) if len(args) >= 2 else args
-            return mapping.get(key, default)
+            return _m.get((args[0], args[1]) if len(args) >= 2 else args, default)
 
-    cfg = _MockConfig()
+    ev = Evaluator(_MockConfig())
 
-    print("\n" + "="*64)
-    print("  TESTS tracker.py v1.1")
-    print("="*64)
+    def t1():
+        assert ev._threshold == 0.8
+        assert ev._confidence_low  == 0.20
+        assert ev._confidence_high == 0.80
+        assert ev._gap_max == 0.10
+    _run(1, "Instanciation — threshold=0.8 conf=0.20/0.80 gap_max=0.10", t1)
 
-    # T1 — Instanciation
-    tracker = Tracker(cfg, model_name="char_cnn", mode="normal")
-    assert tracker is not None
-    print("T1  [OK] Instanciation Tracker propre")
+    def t2():
+        c = ev.compute_composite(0.9, 0.85, 0.80)
+        assert abs(c - round(0.40*0.9+0.40*0.85+0.20*0.80, 6)) < 1e-5
+        print(f"         composite={c:.6f}")
+    _run(2, "compute_composite(0.9, 0.85, 0.80)", t2)
 
-    # T2 — __repr__
-    r = repr(tracker)
-    assert "char_cnn" in r and "restaurants" in r
-    print(f"T2  [OK] __repr__ → {r}")
+    def t3():
+        assert abs(ev.compute_composite(1.0, 0.0, 0.0) - 0.40) < 1e-5
+        assert abs(ev.compute_composite(0.0, 1.0, 0.0) - 0.40) < 1e-5
+        assert abs(ev.compute_composite(0.0, 0.0, 1.0) - 0.20) < 1e-5
+    _run(3, "Pondération 0.40×AUC + 0.40×F1 + 0.20×Recall MIT L1", t3)
 
-    # T3 — info/warning/error sans crash
-    tracker.info("test info")
-    tracker.warning("test warning")
-    tracker.error("test error")
-    print("T3  [OK] info / warning / error sans crash")
+    def t4():
+        assert ev.compute_status(0.05, 30, 0.88, 0.85, 0.87) == "GOOD"
+    _run(4, "Status GOOD (gap=0.05, epoch=30, métriques OK)", t4)
 
-    # T4 — start_parent_run
-    hyperparams = {
-        "lr": 0.001, "hidden_dim": 128, "dropout": 0.3,
-        "batch_size": 32, "warmup_epochs": 5,
-        "weight_decay": 1e-5, "grad_clip": 1.0,
-        "epochs_bce": 60, "epochs_focal": 60,
-        "epochs_contrastive": 50, "epochs_triplet": 40,
-    }
-    run_id = tracker.start_parent_run(
-        hyperparams=hyperparams,
-        params_source="yaml_normal",
-        vocab_size_char=102,
-        vocab_size_ngram=5000,
-    )
-    assert run_id is not None and len(run_id) > 8
-    print(f"T4  [OK] start_parent_run → run_id={run_id[:8]}...")
+    def t5():
+        assert ev.compute_status(0.15, 30, 0.88, 0.85, 0.87) == "OVERFIT"
+    _run(5, "Status OVERFIT (gap=0.15 > gap_max=0.10)", t5)
 
-    # T5 — start_child_run crée logs/run_bce.log
-    child_id = tracker.start_child_run("bce")
-    assert child_id is not None
-    log_path = Path("results/restaurants/normal/char_cnn/logs/run_bce.log")
-    assert log_path.exists(), f"!! logs/run_bce.log non créé : {log_path}"
-    print("T5  [OK] start_child_run → run_bce.log créé sur disque")
+    def t6():
+        assert ev.compute_status(0.05, 10, 0.65, 0.55, 0.62) == "UNDERFIT"
+    _run(6, "Status UNDERFIT (epoch=10, auc=0.65, f1=0.55)", t6)
 
-    # T6 — log_epoch_detail écrit dans le log
-    epoch_metrics = {
-        "loss_train": 0.693, "loss_val": 0.689,
-        "composite_train": 0.512, "composite_val": 0.498,
-        "auc_val": 0.531, "f1_val": 0.487,
-        "recall_val": 0.474, "precision_val": 0.501,
-        "accuracy_val": 0.623, "gap": 0.014,
-        "status": "UNDERFIT", "lr_current": 0.001,
-    }
-    tracker.log_epoch_detail(1, 60, epoch_metrics, is_best=True)
-    content = log_path.read_text(encoding="utf-8")
-    assert "EPOCH" in content and "★ BEST" in content
-    assert "composite" in content and "gap" in content
-    print("T6  [OK] log_epoch_detail → bloc epoch + ★ BEST dans run_bce.log")
+    def t7():
+        assert ev.compute_status(0.01, 30, 0.80, 0.03, 0.33) == "COLLAPSE"
+    _run(7, "Status COLLAPSE (F1=0.03 < 0.05)", t7)
 
-    # T7 — end_child_run
-    final_metrics = {
-        "composite": 0.872, "auc": 0.893, "f1": 0.851,
-        "recall": 0.815, "precision": 0.889, "accuracy": 0.901,
-        "average_precision": 0.867,
-        "tp": 142, "tn": 198, "fp": 17, "fn": 33,
-        "gap": 0.031, "status": "GOOD", "best_epoch": 23,
-        "n_high_confidence_fp": 5, "n_high_confidence_fn": 8,
-    }
-    tracker.end_child_run(final_metrics)
-    metrics_path = Path("results/restaurants/normal/char_cnn/metrics_bce.json")
-    assert metrics_path.exists(), "!! metrics_bce.json non créé"
-    with open(metrics_path) as f:
-        saved = json.load(f)
-    assert saved["composite"] == 0.872
-    assert saved["loss_name"] == "bce"
-    assert saved["mode"] == "normal"
-    print("T7  [OK] end_child_run → metrics_bce.json créé et valide")
+    def t8():
+        assert ev.compute_status(0.01, 30, 0.50, 0.60, 0.55) == "COLLAPSE"
+    _run(8, "Status COLLAPSE (AUC=0.50 < 0.55)", t8)
 
-    # T8 — print_loss_summary sans crash
-    tracker.print_loss_summary(final_metrics, "bce")
-    print("T8  [OK] print_loss_summary → console propre sans crash")
+    def t9():
+        np.random.seed(42)
+        n  = 200
+        sc = np.clip(np.where(np.arange(n) < 100,
+                               np.random.normal(0.85, 0.05, n),
+                               np.random.normal(0.15, 0.05, n)), 0, 1)
+        lb = np.array([1]*100 + [0]*100)
+        hist = [{"composite_val": 0.3 + i * 0.015} for i in range(40)]
+        r = ev.evaluate(sc, lb, "bce", epoch_metrics_history=hist)
+        expected = {
+            "composite","auc","f1","recall","precision","accuracy",
+            "average_precision","tp","tn","fp","fn","gap","status",
+            "best_epoch","convergence_speed","plateau_start","slope_early",
+            "n_high_confidence_fp","n_high_confidence_fn",
+            "n_near_miss","near_miss_range","loss_name","threshold",
+            "best_threshold_info","n_samples","n_pos","n_neg","pos_ratio",
+        }
+        assert not (expected - set(r.keys())), f"Manquants : {expected - set(r.keys())}"
+        assert r["threshold"] == 0.8
+        assert r["loss_name"] == "bce"
+        assert r["n_samples"] == 200
+        assert r["composite"] > 0.80
+        print(f"         composite={r['composite']:.4f} auc={r['auc']:.4f} "
+              f"f1={r['f1']:.4f} status={r['status']} "
+              f"speed={r['convergence_speed']}")
+    _run(9, "evaluate() — dict 30 clés, toutes présentes, composite>0.80", t9)
 
-    # T9 — Simuler 3 autres losses
-    for loss in ["focal", "contrastive", "triplet"]:
-        tracker.start_child_run(loss)
-        m = {**final_metrics,
-             "composite": 0.84 - ["focal","contrastive","triplet"].index(loss)*0.02}
-        tracker.end_child_run(m)
-    print("T9  [OK] 3 autres child runs simulés (focal/contrastive/triplet)")
+    def t10():
+        assert ev._threshold == 0.8
+    _run(10, "threshold=0.8 jamais modifié (règle absolue projet)", t10)
 
-    # T10 — save_run_report
-    report_path = tracker.save_run_report(
-        hyperparams=hyperparams,
-        params_source="yaml_normal",
-        optuna_info=None,
-        vocab_size_char=102,
-        vocab_size_ngram=5000,
-        delta=None,
-    )
-    assert report_path.exists(), "!! run_report.json non créé"
-    with open(report_path) as f:
-        report = json.load(f)
-    assert "bce" in report["losses"]
-    assert report["best_loss"] == "bce"
-    assert report["mode"] == "normal"
-    assert report["decision"].startswith("VALIDER")
-    print(f"T10 [OK] save_run_report → run_report.json valide")
-    print(f"         best_loss={report['best_loss']}  "
-          f"best_composite={report['best_composite']:.4f}")
-    print(f"         decision={report['decision']}")
+    def t11():
+        sc = np.ones(50) * 0.9
+        lb = np.ones(50, dtype=int)
+        r  = ev.evaluate(sc, lb, "focal")
+        assert r["auc"] == 0.5
+    _run(11, "Guard classe unique → auc forcé à 0.5 sans crash", t11)
 
-    # T11 — label_smoothing (C8)
-    assert report["hyperparams"]["label_smoothing"] == 0.005
-    print("T11 [OK] label_smoothing dans hyperparams (C8)")
+    def t12():
+        sc = np.array([0.95, 0.10, 0.50, 0.92, 0.05])
+        lb = np.array([0,    1,    1,    1,    1   ])
+        fp_hc, fn_hc = ev._compute_confidence_counts(sc, lb)
+        assert fp_hc == 1, f"FP={fp_hc}"
+        assert fn_hc == 2, f"FN={fn_hc}"   # sc[1]=0.10 + sc[4]=0.05 → 2 FN
+        print(f"         FP_hc={fp_hc} FN_hc={fn_hc} → Active Learning Phase 3")
+    _run(12, "_compute_confidence_counts FP=1 FN=2 MIT L1 Confidence", t12)
 
-    # T12 — vocab_size (C9)
-    assert report["hyperparams"]["vocab_size_char"] == 102
-    assert report["hyperparams"]["vocab_size_ngram"] == 5000
-    print("T12 [OK] vocab_size_char/ngram dans hyperparams (C9)")
+    def t13():
+        sc = np.array([0.76, 0.79, 0.81, 0.84, 0.50, 0.10])
+        lb = np.array([1,    1,    0,    0,    1,    0   ])
+        n, rng = ev._detect_near_misses(sc, lb)
+        assert n == 4, f"n={n}"
+        assert "near-FN" in rng and "near-FP" in rng
+        print(f"         {rng}")
+    _run(13, "_detect_near_misses n=4 (2 near-FN + 2 near-FP)", t13)
 
-    # T13 — confidence_score (C7)
-    assert saved["confidence_low"] == 0.20
-    assert saved["confidence_high"] == 0.80
-    assert "n_high_confidence_fp" in saved
-    print("T13 [OK] confidence_score dans metrics_bce.json (C7)")
+    def t14():
+        hist = [{"composite_val": 0.5 + i * 0.02} for i in range(15)]
+        r = ev.compute_convergence_speed(hist)
+        assert r["convergence_speed"] == "fast"
+        assert r["best_epoch"] == 15
+        print(f"         best_epoch={r['best_epoch']} speed={r['convergence_speed']}")
+    _run(14, "Convergence fast (best_epoch<20) MIT L2", t14)
 
-    # T14 — mode + results_dir (C10)
-    assert report["mode"] == "normal"
-    assert "results_dir" in report
-    print("T14 [OK] mode + results_dir dans run_report.json (C10)")
+    def t15():
+        hist = [{"composite_val": 0.4 + i * 0.005} for i in range(60)]
+        r = ev.compute_convergence_speed(hist)
+        assert r["convergence_speed"] == "slow"
+        print(f"         best_epoch={r['best_epoch']} speed={r['convergence_speed']}")
+    _run(15, "Convergence slow (best_epoch>50) MIT L2", t15)
 
-    # T15 — propagate = False (C1)
-    assert tracker._logger.propagate == False
-    print("T15 [OK] logger.propagate=False → zéro propagation (C1)")
+    def t16():
+        hist = [{"composite_val": 0.4 + i * 0.012} for i in range(35)]
+        r = ev.compute_convergence_speed(hist)
+        assert r["convergence_speed"] == "normal"
+        print(f"         best_epoch={r['best_epoch']} speed={r['convergence_speed']}")
+    _run(16, "Convergence normal (20≤best_epoch≤40) MIT L2", t16)
 
-    # T16 — run_bce.log complet (C3)
-    assert log_path.exists()
-    content = log_path.read_text(encoding="utf-8")
-    assert "RUN START" in content and "RUN END" in content and "EPOCH" in content
-    print("T16 [OK] run_bce.log contient RUN START + EPOCH + RUN END (C3)")
+    def t17():
+        hist = [{"composite_val": 0.25 + i * 0.001} for i in range(40)]
+        r = ev.compute_convergence_speed(hist)
+        assert r["convergence_speed"] == "no_convergence"
+    _run(17, "No convergence (composite_max < 0.40)", t17)
 
-    # T17 — ★ BEST marker (C4)
-    assert "★ BEST" in content or "★ NOUVEAU BEST" in content
-    print("T17 [OK] marqueur ★ BEST dans run_bce.log (C4)")
+    def t18():
+        d1 = ev.compute_delta(0.78, 0.82)
+        d2 = ev.compute_delta(None, 0.82)
+        d3 = ev.compute_delta(0.70, 0.82)
+        assert abs(d1 - (-0.04)) < 1e-5, f"d1={d1}"
+        assert d2 is None
+        assert d3 < -0.10
+        print(f"         d1={d1:.4f} (excellent >-0.05) d3={d3:.4f} (sur-apprentissage)")
+    _run(18, "compute_delta MIT L2 — généralisation cross-domain", t18)
 
-    # T18 — run_report 4 losses + decision + status_summary (C5)
-    assert len(report["losses"]) == 4
-    assert "status_summary" in report
-    assert "decision" in report
-    print("T18 [OK] run_report.json — 4 losses + decision + status_summary (C5)")
+    def t19():
+        ev2 = Evaluator(_MockConfig())
+        assert ev2._threshold        == 0.8
+        assert ev2._confidence_low   == 0.20
+        assert ev2._target_composite == 0.82
+        assert ev2._gap_max          == 0.10
+    _run(19, "Zéro valeur en dur — tout depuis config.get()", t19)
 
-    # T19 — end_parent_run
-    tracker.end_parent_run()
-    assert tracker._parent_run_id is None
-    print("T19 [OK] end_parent_run → parent_run_id=None")
+    def t20():
+        sc_nan = np.array([float('nan'), 0.9, 0.1])
+        lb_nan = np.array([1, 0, 1])
+        raised = False
+        try:
+            ev.evaluate(sc_nan, lb_nan, "bce")
+        except EvaluatorError as e:
+            raised = True
+            assert "NaN" in str(e)
+        assert raised, "EvaluatorError aurait dû être levée"
+    _run(20, "NaN guard → EvaluatorError levée proprement", t20)
 
-    print("\n" + "="*64)
-    print("  19/19 tests [OK] — tracker.py v1.1 VALIDÉ ✅")
-    print("="*64 + "\n")
+    print("\n" + "=" * 64)
+    if _all_ok:
+        print("  20/20 tests [OK] — core/evaluator.py v1.0 VALIDÉ ✅")
+    else:
+        print("  !! CERTAINS TESTS ONT ÉCHOUÉ — corriger avant Phase E")
+    print("=" * 64 + "\n")
