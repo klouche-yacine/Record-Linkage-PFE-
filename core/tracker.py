@@ -2,7 +2,7 @@
 #  Fichier   : core/tracker.py
 #  Rôle      : Interface unique MLflow — parent/child runs, log params/metrics/
 #              artifacts/figures, logger unifié console + fichier run.log
-#  Version   : v1.0
+#  Version   : v1.2
 #  Dépend de : core/config.py, mlflow, logging, pathlib, colorama (optionnel)
 #  Utilisé   : core/trainer.py  ← seul appelant (PAS tuner.py)
 #  MIT L1    : Reproductibilité (run_id unique tracé), Empirical evaluation
@@ -16,6 +16,22 @@
 #  [C3] finally: end_child_run() obligatoire dans trainer.py (validé T11)
 #  [C4] get_params() → 5 clés tracker exactes définies
 #  [C5] Tracker LOGUE le gap — evaluator.py le CALCULE (doc MIT corrigée)
+# ETAPES v1.2:
+#   E1  — logger.propagate = False → supprime triple affichage console
+#   E2  — Handler console supprimé si colorama disponible → 1 ligne par message
+#   E3  — start_child_run() → ouvre logs/run_{loss}.log dédié
+#   E4  — log_epoch_detail() → écrit bloc epoch complet + marqueur ★ BEST
+#   E5  — save_run_report() → run_report.json avec 4 losses + decision + mode
+#   E6  — print_loss_summary() → console propre fin de chaque loss
+#   E7  — confidence_score loggé (n_high_fp/fn → Active Learning Phase 3)
+#   E8  — label_smoothing loggé dans hyperparams
+#   E9  — vocab_size_char/ngram loggés dans MLflow params
+#   E10 — mode (normal/tuned) + results_dir dans run_report.json
+#   E11 — start/end_parent_run → timer global + affichage START/DONE modèle
+#   E12 — start/end_child_run  → timer par loss + résumé durée
+#   E13 — log_epoch_progress() → barre epoch overwrite \r + ETA
+#   E14 — log_batch_progress() → barre batch overwrite \r + ETA
+#   E15 — start/log_trial/end_optuna → barre + summary trial + summary final
 # ==============================================================================
 
 import os
@@ -24,21 +40,23 @@ sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
 
 import logging
 import json
+import time
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 import mlflow
 import mlflow.pytorch
 
 from core.config import Config
 
-# MIT L1 — Reproductibilité : colorama import défensif
 try:
     from colorama import Fore, Style, init as colorama_init
     colorama_init(autoreset=True)
     _COLORAMA = True
 except ImportError:
     _COLORAMA = False
+
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -48,7 +66,15 @@ except ImportError:
 _LOG_FORMAT  = "%(asctime)s %(levelname)-7s [Tracker] %(message)s"
 _DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-_SEP = "═" * 60
+_SEP       = "═" * 60
+_SEP_THICK = "═" * 64
+
+_VALID_LOSSES  = ("bce", "focal", "contrastive", "triplet")
+_VALID_SOURCES = ("normal", "tuned")
+
+_BAR_WIDTH  = 20
+_BAR_FULL   = "█"
+_BAR_EMPTY  = "░"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -86,18 +112,36 @@ class Tracker:
       - run.log écrit dans results/{dataset}/run.log (pas dans normal/ tuned/)
     """
 
-    def __init__(self, cfg: Config, model_name: str) -> None:
+    def __init__(self, cfg: Config, model_name: str, mode: str = "normal") -> None:
         self._cfg         = cfg
         self._model_name  = model_name
         self._dataset     = cfg.dataset_name
+        self._mode        = mode
 
-        # MIT L1 — Reproductibilité : tracking_uri depuis YAML via Config
         self._tracking_uri    = cfg.get("mlflow", "tracking_uri",    default="./mlruns")
         self._experiment_name = cfg.get("mlflow", "experiment_name", default=f"record_linkage_{self._dataset}")
 
+        self._results_dir = Path(
+            cfg.get("results", f"{mode}_dir", default=f"results/{self._dataset}/{mode}/{model_name}")
+        )
+        self._results_dir.mkdir(parents=True, exist_ok=True)
+
         # État runs
-        self._parent_run_id: Optional[str] = None
-        self._child_run_id:  Optional[str] = None
+        self._parent_run_id:  Optional[str] = None
+        self._child_run_id:   Optional[str] = None
+        self._current_loss:   Optional[str] = None
+        self._all_results:    dict          = {}
+
+        # E11/E12/E15 — timers
+        self._global_start:       Optional[float] = None
+        self._loss_start:         Optional[float] = None
+        self._optuna_start:       Optional[float] = None
+        self._optuna_trials_log:  List[dict]       = []
+        self._total_losses        = len(_VALID_LOSSES)
+        self._loss_index          = 0
+
+        # E3 — fichier log dédié par loss (handle ouvert entre start/end_child_run)
+        self._loss_log_fh:        Optional[object] = None
 
         # Logger unifié
         self._logger = self._build_logger()
@@ -106,7 +150,7 @@ class Tracker:
         mlflow.set_tracking_uri(self._tracking_uri)
         mlflow.set_experiment(self._experiment_name)
 
-        self.info(f"Tracker initialisé — dataset={self._dataset} model={self._model_name}")
+        self.info(f"Tracker initialisé — dataset={self._dataset} model={self._model_name} mode={self._mode}")
         self.info(f"MLflow tracking_uri={self._tracking_uri} experiment={self._experiment_name}")
 
 
@@ -116,22 +160,23 @@ class Tracker:
         """Logger fichier (results/{dataset}/run.log) + console."""
         logger = logging.getLogger(f"tracker.{self._dataset}.{self._model_name}")
         logger.setLevel(logging.DEBUG)
+        logger.propagate = False  # E1
 
         if logger.handlers:
             return logger
 
         formatter = logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT)
 
-        # Handler console
-        ch = logging.StreamHandler()
-        ch.setLevel(logging.DEBUG)
-        ch.setFormatter(formatter)
-        logger.addHandler(ch)
+        # Handler console — supprimé si colorama (E2)
+        if not _COLORAMA:
+            ch = logging.StreamHandler()
+            ch.setLevel(logging.DEBUG)
+            ch.setFormatter(formatter)
+            logger.addHandler(ch)
 
-        # Handler fichier — results/{dataset}/run.log
-        # [C2] : run.log dans results/{dataset}/, pas dans normal/ ni tuned/
+        # Handler fichier — results/{dataset}/run.log (E2/C2)
         log_dir = Path(self._cfg.get("results", "normal_dir", default=f"results/{self._dataset}/normal"))
-        log_dir = log_dir.parent          # remonte à results/{dataset}/
+        log_dir = log_dir.parent
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "run.log"
 
@@ -171,6 +216,27 @@ class Tracker:
         Returns:
             run_id (str) — ID unique MLflow du parent run
         """
+        # E11 — timer global + affichage START
+        self._global_start = time.time()
+        n_epochs = sum(
+            self._cfg.get("training_defaults", f"epochs_{l}", default=60)
+            for l in _VALID_LOSSES
+        )
+        if _COLORAMA:
+            print(Fore.CYAN + Style.BRIGHT + "\n" + _SEP_THICK)
+            print(f"  🚀 START — {self._model_name} | {self._dataset} | {self._mode}")
+            print(f"  4 losses × ~{n_epochs} epochs total")
+            print(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
+            print(_SEP_THICK + Style.RESET_ALL)
+        else:
+            print(f"\n{'='*64}")
+            print(f"  START — {self._model_name} | {self._dataset} | {self._mode}")
+            print(f"{'='*64}")
+        self._logger.info(
+            f"START {self._model_name}|{self._dataset}|{self._mode} "
+            f"→ {datetime.now().strftime('%H:%M:%S')}"
+        )
+
         run = mlflow.start_run(run_name=self._model_name)
         self._parent_run_id = run.info.run_id
         self.info(f"Parent run démarré : {self._model_name} (run_id={self._parent_run_id[:8]}...)")
@@ -180,6 +246,37 @@ class Tracker:
         """Ferme le parent run MLflow proprement."""
         mlflow.end_run()
         self.info(f"Parent run terminé : {self._model_name}")
+
+        # E11 — temps total + DONE
+        elapsed = time.time() - self._global_start if self._global_start else 0.0
+        best_loss = max(
+            self._all_results,
+            key=lambda l: self._all_results[l].get("composite", 0),
+            default="N/A"
+        ) if self._all_results else "N/A"
+        best_comp = self._all_results[best_loss].get("composite", 0) if best_loss != "N/A" else 0.0
+        decision  = self._compute_decision(
+            best_comp,
+            {l: self._all_results[l].get("status", "N/A") for l in self._all_results}
+        ) if self._all_results else "N/A"
+
+        if _COLORAMA:
+            print(Fore.GREEN + Style.BRIGHT + "\n" + _SEP_THICK)
+            print(f"  ✅ DONE — {self._model_name} | {self._dataset} | {self._mode}")
+            print(f"  Temps total  : {self._format_time(elapsed)}")
+            print(f"  Best loss    : {best_loss}  composite={best_comp:.4f}")
+            print(f"  Decision     : {decision}")
+            print(_SEP_THICK + Style.RESET_ALL)
+        else:
+            print(f"\n{'='*64}")
+            print(f"  DONE — {self._model_name} | Temps: {self._format_time(elapsed)}")
+            print(f"  Best: {best_loss} composite={best_comp:.4f}")
+            print(f"{'='*64}")
+        self._logger.info(
+            f"DONE {self._model_name} → total={self._format_time(elapsed)} "
+            f"best={best_loss} composite={best_comp:.4f}"
+        )
+        self._global_start  = None
         self._parent_run_id = None
 
 
@@ -204,19 +301,52 @@ class Tracker:
                 hint="Appeler start_parent_run() d'abord"
             )
 
+        self._current_loss = loss_name
+
+        # E12 — timer par loss
+        self._loss_start  = time.time()
+        self._loss_index += 1
+
+        # E3 — ouvre logs/run_{loss}.log dédié
+        self._open_loss_log(loss_name)
+
         run_name = f"{self._model_name}_{loss_name}"
-        # MIT L2 — nested=True : child rattaché au parent dans l'UI
         run = mlflow.start_run(run_name=run_name, nested=True)
         self._child_run_id = run.info.run_id
         self.info(f"  Child run démarré : {run_name} (run_id={self._child_run_id[:8]}...)")
         return self._child_run_id
 
-    def end_child_run(self) -> None:
+    def end_child_run(self, loss_name: str = "", final_metrics: Optional[dict] = None) -> None:
         """
         Ferme le child run MLflow.
         [C3] — trainer.py DOIT appeler cette méthode dans un bloc finally:
                pour garantir la fermeture même en cas d'exception.
         """
+        if final_metrics is None:
+            final_metrics = {}
+
+        # E12 — temps loss affiché
+        elapsed_loss = time.time() - self._loss_start if self._loss_start else 0.0
+        name = loss_name or self._current_loss or ""
+        if _COLORAMA:
+            print(
+                Fore.YELLOW
+                + f"  ── {name} ✅ ──  "
+                + f"{self._format_time(elapsed_loss)}  "
+                + f"composite={final_metrics.get('composite', 0):.4f}  "
+                + f"{final_metrics.get('status', 'N/A')}  "
+                + f"★ epoch={final_metrics.get('best_epoch', 'N/A')}"
+                + Style.RESET_ALL
+            )
+        self._logger.info(
+            f"LOSS {name} → {self._format_time(elapsed_loss)} "
+            f"composite={final_metrics.get('composite', 0):.4f}"
+        )
+        self._loss_start = None
+
+        # E3 — ferme le log dédié loss
+        self._close_loss_log()
+
         mlflow.end_run()
         self.info(f"  Child run terminé")
         self._child_run_id = None
@@ -234,7 +364,6 @@ class Tracker:
         if not params:
             return
 
-        # Convertir toutes les valeurs en str (MLflow exige str ou numérique)
         safe_params = {
             str(k): (str(v) if not isinstance(v, (int, float, bool)) else v)
             for k, v in params.items()
@@ -254,8 +383,6 @@ class Tracker:
     def log_summary_metrics(self, metrics: dict) -> None:
         """
         Logue les métriques finales sur le parent run (pas de step=).
-        Typiquement : best_composite, best_epoch, delta (généralisation).
-
         MIT L1 — Early Stopping : best_epoch tracé
         MIT L2 — Généralisation : delta cross-domain tracé
         """
@@ -273,41 +400,31 @@ class Tracker:
 
         MIT L1 — Empirical evaluation : métriques réelles par epoch
         MIT L1 — Overfitting tracking : gap logué (calculé par evaluator.py)
-        [C5] : Tracker LOGUE le gap — evaluator.py le CALCULE
 
         Args:
             metrics : dict depuis evaluator.evaluate()
-                      clés attendues : composite, auc, f1, recall,
-                                       gap (float|None), loss_val (float|None)
             epoch   : epoch courante (step MLflow)
         """
         log_dict = {}
 
-        # Métriques principales
         for key in ("composite", "auc", "f1", "recall", "precision"):
             if key in metrics and metrics[key] is not None:
                 log_dict[f"{key}_val"] = float(metrics[key])
 
-        # Gap train/val — MIT L1 Overfitting
         if "gap" in metrics and metrics["gap"] is not None:
             log_dict["gap"] = float(metrics["gap"])
 
-        # Loss brute si disponible
         if "loss_val" in metrics and metrics["loss_val"] is not None:
             log_dict["loss_val"] = float(metrics["loss_val"])
 
         if log_dict:
-            # step=epoch → courbe temporelle dans MLflow UI
             mlflow.log_metrics(log_dict, step=epoch)
 
 
     # ── Log Artifacts ─────────────────────────────────────────────────────────
 
     def log_artifact(self, path: str) -> None:
-        """
-        Logue un fichier artifact dans le run courant.
-        Utilisation : metrics_{loss}.json, predictions_best.csv
-        """
+        """Logue un fichier artifact dans le run courant."""
         p = Path(path)
         if not p.exists():
             self.warning(f"  log_artifact() : fichier introuvable → {path}")
@@ -328,9 +445,6 @@ class Tracker:
         """
         Logue tous les PNG d'un dossier (les 13 graphiques d'un run).
         Guard : dossier vide ou inexistant → warning, pas de crash.
-
-        viz/plots.py génère les 13 PNG → trainer appelle log_all_figures()
-        MIT L1 — Reproductibilité : tous les graphiques archivés par run
         """
         gdir = Path(graphs_dir)
         if not gdir.exists():
@@ -347,7 +461,72 @@ class Tracker:
         self.info(f"  log_all_figures() : {len(pngs)} PNG loggués depuis {graphs_dir}")
 
 
+    # ── Run Report (E5/E10) ───────────────────────────────────────────────────
+
+    def save_run_report(self, results: dict) -> None:
+        """
+        Sauvegarde run_report.json avec 4 losses + decision + mode. (E5/E10)
+        MIT L1 — Reproductibilité : résultats complets archivés.
+        """
+        self._all_results.update(results)
+        best_loss = max(
+            results,
+            key=lambda l: results[l].get("composite", 0),
+            default="N/A"
+        ) if results else "N/A"
+        best_comp = results[best_loss].get("composite", 0) if best_loss != "N/A" else 0.0
+        decision  = self._compute_decision(
+            best_comp,
+            {l: results[l].get("status", "N/A") for l in results}
+        )
+
+        report = {
+            "model":        self._model_name,
+            "dataset":      self._dataset,
+            "mode":         self._mode,
+            "results_dir":  str(self._results_dir),
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "best_loss":    best_loss,
+            "best_composite": best_comp,
+            "decision":     decision,
+            "losses":       results,
+        }
+        path = self._results_dir / "run_report.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, ensure_ascii=False)
+        self.info(f"run_report.json sauvegardé → {path}")
+
+    def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
+        """Console propre fin de chaque loss. (E6)"""
+        comp = metrics.get("composite", 0)
+        auc  = metrics.get("auc", 0)
+        f1   = metrics.get("f1", 0)
+        gap  = metrics.get("gap", 0)
+        stat = metrics.get("status", "N/A")
+        best = metrics.get("best_epoch", "N/A")
+
+        if _COLORAMA:
+            gc = Fore.GREEN if gap < 0.10 else Fore.YELLOW
+            print(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
+            print(Fore.WHITE + f"     composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}")
+            print(gc + f"     gap={gap:.4f}  status={stat}  best_epoch={best}" + Style.RESET_ALL)
+        else:
+            print(f"\nSUMMARY {loss_name}: composite={comp:.4f} auc={auc:.4f} f1={f1:.4f}")
+            print(f"  gap={gap:.4f} status={stat} best_epoch={best}")
+        self._logger.info(
+            f"SUMMARY {loss_name}: composite={comp:.4f} gap={gap:.4f} status={stat}"
+        )
+
+
     # ── Utils ──────────────────────────────────────────────────────────────────
+
+    def _compute_decision(self, best_comp: float, statuses: dict) -> str:  # noqa: ARG002
+        """Décision finale basée sur composite + statuts."""
+        if best_comp >= 0.85:
+            return "DEPLOY"
+        if best_comp >= 0.75:
+            return "REVIEW"
+        return "REJECT"
 
     def get_params(self) -> dict:
         """
@@ -375,6 +554,454 @@ class Tracker:
         )
 
 
+    # ==========================================================================
+    # SECTION 8 — PROGRESS BARS (E13/E14/E15)
+    # ==========================================================================
+
+    def log_epoch_progress(
+        self,
+        epoch: int,
+        epoch_max: int,
+        elapsed: float,
+        metrics: dict,
+        is_best: bool = False,
+    ) -> None:
+        """
+        Affiche 1 ligne overwrite \\r — barre epoch + ETA.
+        Console UNIQUEMENT — rien dans les fichiers log. (E13)
+        MIT L1 — Overfitting : gap visible en temps réel.
+        """
+        bar  = self._format_bar(epoch, epoch_max)
+        pct  = int(epoch / epoch_max * 100)
+        eta  = self._compute_eta(elapsed, epoch, epoch_max)
+        best = " ★" if is_best else "  "
+        gap  = metrics.get("gap", 0)
+        comp = metrics.get("composite_val", 0)
+        stat = metrics.get("status", "")
+
+        if _COLORAMA:
+            gap_c = Fore.GREEN if gap < 0.10 else Fore.YELLOW
+            line = (
+                Fore.CYAN
+                + f"  [{self._current_loss} {self._loss_index}/{self._total_losses}]"
+                + f"  E{epoch:>3}/{epoch_max}{best}"
+                + f"  {bar} {pct:>3}%"
+                + f"  composite={comp:.4f}"
+                + gap_c + f"  gap={gap:.4f} {stat}"
+                + Fore.WHITE
+                + f"  Elapsed:{self._format_time(elapsed)}"
+                + f"  ETA:{self._format_time(eta)}"
+                + Style.RESET_ALL
+            )
+            print(line, end="\r", flush=True)
+            if epoch == epoch_max or is_best:
+                print()
+        else:
+            if epoch % 10 == 0 or is_best:
+                print(
+                    f"  [{self._current_loss}] E{epoch}/{epoch_max} "
+                    f"{pct}% composite={comp:.4f} gap={gap:.4f} {stat} "
+                    f"Elapsed:{self._format_time(elapsed)} ETA:{self._format_time(eta)}"
+                )
+
+    def log_batch_progress(
+        self,
+        batch: int,
+        batch_max: int,
+        epoch: int,
+        epoch_max: int,
+        loss_val: float,
+        elapsed_batch: float,
+    ) -> None:
+        """
+        Affiche 1 ligne overwrite \\r — barre batch dans l'epoch.
+        Console UNIQUEMENT — rien dans les fichiers log. (E14)
+        MIT L1 — Mini-batch SGD : progression visible par batch.
+        """
+        bar = self._format_bar(batch, batch_max)
+        pct = int(batch / batch_max * 100)
+        eta = self._compute_eta(elapsed_batch, batch, batch_max)
+
+        if _COLORAMA:
+            line = (
+                Fore.WHITE
+                + f"  Epoch {epoch:>3}/{epoch_max}"
+                + f"  Batch [{batch:>4}/{batch_max}]"
+                + f"  {bar} {pct:>3}%"
+                + f"  loss={loss_val:.4f}"
+                + f"  ETA:{self._format_time(eta)}"
+                + Style.RESET_ALL
+            )
+            print(line, end="\r", flush=True)
+            if batch == batch_max:
+                print()
+        else:
+            if batch == batch_max:
+                print(
+                    f"  Epoch {epoch}/{epoch_max} Batch {batch}/{batch_max} "
+                    f"loss={loss_val:.4f}"
+                )
+
+    def start_optuna(
+        self,
+        strategy: str,
+        n_trials: int,
+        timeout: int,
+        search_space: dict,
+    ) -> None:
+        """
+        Affiche header Optuna + espace de recherche. (E15)
+        MIT L1 — Hyperparameter Search : espace exploré visible.
+        """
+        self._optuna_start      = time.time()
+        self._optuna_trials_log = []
+
+        if _COLORAMA:
+            print(Fore.MAGENTA + Style.BRIGHT + "\n" + _SEP_THICK)
+            print(f"  🔍 OPTUNA — {self._model_name} | {strategy} | {n_trials} trials | timeout={timeout}s")
+            print(f"  Espace de recherche :")
+            for param, bounds in search_space.items():
+                print(f"    {param:<14}: {bounds}")
+            print(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
+            print(_SEP_THICK + Style.RESET_ALL)
+        else:
+            print(f"\nOPTUNA — {self._model_name} | {strategy} | {n_trials} trials")
+            for param, bounds in search_space.items():
+                print(f"  {param}: {bounds}")
+
+        self._logger.info(
+            f"OPTUNA START {self._model_name}|{strategy} "
+            f"n_trials={n_trials} timeout={timeout}s"
+        )
+
+    def log_trial_progress(
+        self,
+        trial_n: int,
+        n_trials: int,
+        metrics: dict,
+        params: dict,
+        is_best: bool,
+        elapsed: float,
+        best_so_far: float,
+    ) -> None:
+        """
+        Barre overwrite \\r pendant le trial.
+        Summary fixe (box si best, ligne sinon) après chaque trial. (E15)
+        MIT L1 — Reproductibilité : chaque trial tracé.
+        """
+        bar = self._format_bar(trial_n, n_trials)
+        pct = int(trial_n / n_trials * 100)
+        eta = self._compute_eta(elapsed, trial_n, n_trials)
+
+        if _COLORAMA:
+            line = (
+                Fore.MAGENTA
+                + f"  Trial [{trial_n:>3}/{n_trials}]"
+                + f"  {bar} {pct:>3}%"
+                + f"  best={best_so_far:.4f}"
+                + f"  current={metrics.get('composite', 0):.4f}"
+                + f"  Elapsed:{self._format_time(elapsed)}"
+                + f"  ETA:{self._format_time(eta)}"
+                + Style.RESET_ALL
+            )
+            print(line, end="\r", flush=True)
+            print()
+
+        comp      = metrics.get("composite", 0)
+        auc       = metrics.get("auc", 0)
+        f1        = metrics.get("f1", 0)
+        precision = metrics.get("precision", 0)
+        gap       = metrics.get("gap", 0)
+        status    = metrics.get("status", "N/A")
+        lr        = params.get("lr", 0)
+        hd        = params.get("hidden_dim", 0)
+        dr        = params.get("dropout", 0)
+        bs        = params.get("batch_size", 0)
+
+        if is_best:
+            if _COLORAMA:
+                print(Fore.GREEN + Style.BRIGHT
+                      + f"  ┌─ Trial {trial_n:>3} ── ★ NEW BEST ─────────────────────────────┐")
+                print(f"  │  composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}  precision={precision:.4f}  │")
+                print(f"  │  lr={lr:.5f}  hidden_dim={hd}  dropout={dr:.2f}  batch={bs}      │")
+                print(f"  │  Status: {status:<8}  gap={gap:.4f}                              │")
+                print("  └─────────────────────────────────────────────────────────────┘"
+                      + Style.RESET_ALL)
+            else:
+                print(f"  ★ Trial {trial_n} NEW BEST composite={comp:.4f} "
+                      f"lr={lr:.5f} hidden={hd} drop={dr:.2f} batch={bs}")
+        else:
+            if _COLORAMA:
+                print(
+                    Fore.WHITE
+                    + f"  ── Trial {trial_n:>3}  composite={comp:.4f}  "
+                    + f"lr={lr:.5f}  hidden={hd}  drop={dr:.2f}  batch={bs}  "
+                    + f"gap={gap:.4f}  {status}  (best={best_so_far:.4f})"
+                    + Style.RESET_ALL
+                )
+            else:
+                print(f"  Trial {trial_n} composite={comp:.4f} "
+                      f"lr={lr:.5f} hidden={hd} (best={best_so_far:.4f})")
+
+        self._optuna_trials_log.append({
+            "trial_n":   trial_n,
+            "is_best":   is_best,
+            "composite": comp,
+            "auc":       auc,
+            "f1":        f1,
+            "precision": precision,
+            "gap":       gap,
+            "status":    status,
+            "params":    params,
+        })
+        self._logger.info(
+            f"Trial {trial_n}/{n_trials} composite={comp:.4f} "
+            f"best={best_so_far:.4f} {'★ BEST' if is_best else ''}"
+        )
+
+    def end_optuna(
+        self,
+        best_trial: dict,
+        importance: Optional[dict],
+        strategy: str,
+        n_pruned: int = 0,
+    ) -> None:
+        """
+        Affiche summary complet Optuna : best + Top 5 + fANOVA.
+        Sauvegarde optuna_{strategy}.json. (E15)
+        MIT L2 — Généralisation : best params validés sur val uniquement.
+        """
+        elapsed  = time.time() - self._optuna_start if self._optuna_start else 0.0
+        n_trials = len(self._optuna_trials_log)
+
+        top5 = sorted(
+            self._optuna_trials_log,
+            key=lambda t: t["composite"],
+            reverse=True
+        )[:5]
+
+        worst = min(
+            self._optuna_trials_log,
+            key=lambda t: t["composite"],
+            default=None
+        )
+
+        best_params = best_trial.get("params", {})
+        best_comp   = best_trial.get("composite", 0)
+        best_n      = best_trial.get("trial_n", "?")
+
+        if _COLORAMA:
+            M = Fore.MAGENTA
+            G = Fore.GREEN
+            W = Fore.WHITE
+            R = Style.RESET_ALL
+            B = Style.BRIGHT
+            Y = Fore.YELLOW
+
+            print(M + B + "\n" + _SEP_THICK)
+            print(f"  ✅ OPTUNA DONE — {self._model_name} | {strategy}")
+            print(f"  Trials : {n_trials}  |  Pruned : {n_pruned}  |  Durée : {self._format_time(elapsed)}")
+            print("  " + "═"*60)
+            print(G + B + f"  🏆 BEST TRIAL — #{best_n}")
+            print(W + f"     composite  = {best_comp:.4f}")
+            print(f"     auc        = {best_trial.get('auc', 0):.4f}")
+            print(f"     f1         = {best_trial.get('f1', 0):.4f}")
+            print(f"     precision  = {best_trial.get('precision', 0):.4f}")
+            print(f"     recall     = {best_trial.get('recall', 0):.4f}")
+            print(f"     accuracy   = {best_trial.get('accuracy', 0):.4f}")
+            g  = best_trial.get("gap", 0)
+            gc = Fore.GREEN if g < 0.10 else Fore.YELLOW
+            print(gc + f"     gap        = {g:.4f}  {'✅ GOOD' if g < 0.10 else '⚠️ OVERFIT'}" + W)
+            print(W + "  " + "─"*60)
+            print(G + "  🔧 BEST HYPERPARAMÈTRES :")
+            for k, v in best_params.items():
+                print(W + f"     {k:<14} = {v}")
+            print(W + "  " + "─"*60)
+            print(Y + "  📊 TOP 5 TRIALS :")
+            for t in top5:
+                p = t["params"]
+                print(W + f"     #{t['trial_n']:<3}  composite={t['composite']:.4f}"
+                      f"  lr={p.get('lr', 0):.5f}"
+                      f"  hidden={p.get('hidden_dim', 0)}"
+                      f"  drop={p.get('dropout', 0):.2f}"
+                      f"  batch={p.get('batch_size', 0)}")
+            if worst:
+                print(W + "  " + "─"*60)
+                print(Fore.RED + f"  📉 PIRE TRIAL : #{worst['trial_n']}"
+                      f"  composite={worst['composite']:.4f}" + W)
+            if importance:
+                print(W + "  " + "─"*60)
+                print(Y + "  💡 IMPORTANCE HYPERPARAMÈTRES (fANOVA) :")
+                max_imp = max(importance.values()) if importance else 1
+                for k, v in sorted(importance.items(), key=lambda x: -x[1]):
+                    filled = int(v / max_imp * _BAR_WIDTH)
+                    bar = _BAR_FULL * filled + _BAR_EMPTY * (_BAR_WIDTH - filled)
+                    print(W + f"     {k:<14} {bar}  {int(v*100)}%")
+            print(M + _SEP_THICK + R)
+        else:
+            print(f"\nOPTUNA DONE — {self._model_name} | {strategy}")
+            print(f"Durée: {self._format_time(elapsed)} | Trials: {n_trials} | Pruned: {n_pruned}")
+            print(f"BEST #{best_n} composite={best_comp:.4f}")
+            for k, v in best_params.items():
+                print(f"  {k} = {v}")
+
+        self._logger.info(
+            f"OPTUNA DONE {self._model_name}|{strategy} → "
+            f"best=#{best_n} composite={best_comp:.4f} "
+            f"durée={self._format_time(elapsed)}"
+        )
+
+        self._save_optuna_json(
+            strategy=strategy,
+            best_trial=best_trial,
+            top5=top5,
+            worst=worst,
+            importance=importance,
+            n_trials=n_trials,
+            n_pruned=n_pruned,
+            duration_s=int(elapsed),
+            all_trials=self._optuna_trials_log,
+        )
+        self._optuna_start      = None
+        self._optuna_trials_log = []
+
+
+    # ==========================================================================
+    # SECTION 7 — MÉTHODES PRIVÉES UTILITAIRES
+    # ==========================================================================
+
+    # ── E3/E4 — Log dédié par loss ────────────────────────────────────────────
+
+    def _open_loss_log(self, loss_name: str) -> None:
+        """
+        Ouvre logs/run_{loss}.log dédié pour ce child run. (E3)
+        Crée le dossier logs/ si absent.
+        """
+        logs_dir = self._results_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"run_{loss_name}.log"
+        self._loss_log_fh = open(log_path, "a", encoding="utf-8")
+        self._loss_log_fh.write(
+            f"\n{'='*64}\n"
+            f"  {loss_name.upper()} — {self._model_name} | {self._dataset} | {self._mode}\n"
+            f"  Démarré : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"{'='*64}\n"
+        )
+        self._loss_log_fh.flush()
+        self._logger.info(f"  Loss log ouvert : {log_path}")
+
+    def log_epoch_detail(
+        self,
+        epoch: int,
+        epoch_max: int,
+        metrics: dict,
+        is_best: bool = False,
+    ) -> None:
+        """
+        Écrit bloc epoch complet dans run_{loss}.log + marqueur ★ BEST. (E4)
+        Fichier UNIQUEMENT — pas de console (log_epoch_progress gère la console).
+        MIT L1 — Empirical evaluation : trace complète par epoch dans fichier.
+        """
+        if self._loss_log_fh is None:
+            return
+
+        best_marker = "  ★ BEST" if is_best else ""
+        comp   = metrics.get("composite", 0)
+        auc    = metrics.get("auc", 0)
+        f1     = metrics.get("f1", 0)
+        recall = metrics.get("recall", 0)
+        prec   = metrics.get("precision", 0)
+        gap    = metrics.get("gap", 0)
+        status = metrics.get("status", "N/A")
+        loss_v = metrics.get("loss_val", 0)
+
+        line = (
+            f"  E{epoch:>3}/{epoch_max}{best_marker}\n"
+            f"    composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}"
+            f"  recall={recall:.4f}  precision={prec:.4f}\n"
+            f"    gap={gap:.4f}  status={status}  loss_val={loss_v:.4f}\n"
+        )
+        self._write_loss_log(line)
+
+    def _write_loss_log(self, msg: str) -> None:
+        """Écrit une ligne dans le fichier log dédié loss courant. (E3)"""
+        if self._loss_log_fh is None:
+            return
+        self._loss_log_fh.write(msg)
+        self._loss_log_fh.flush()
+
+    def _close_loss_log(self) -> None:
+        """Ferme le fichier log dédié loss et remet le handle à None. (E3)"""
+        if self._loss_log_fh is None:
+            return
+        self._loss_log_fh.write(
+            f"{'='*64}\n"
+            f"  Terminé : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"{'='*64}\n"
+        )
+        self._loss_log_fh.close()
+        self._loss_log_fh = None
+
+    # ── Barres & temps ────────────────────────────────────────────────────────
+
+    def _format_bar(self, done: int, total: int, width: int = _BAR_WIDTH) -> str:
+        """Génère une barre de blocs ASCII."""
+        if total == 0:
+            return _BAR_EMPTY * width
+        filled = int(done / total * width)
+        return _BAR_FULL * filled + _BAR_EMPTY * (width - filled)
+
+    def _format_time(self, seconds: float) -> str:
+        """Formate secondes → 'HH:MM:SS'."""
+        seconds = int(max(0, seconds))
+        h = seconds // 3600
+        m = (seconds % 3600) // 60
+        s = seconds % 60
+        return f"{h:02d}:{m:02d}:{s:02d}"
+
+    def _compute_eta(self, elapsed: float, done: int, total: int) -> float:
+        """
+        Calcule ETA en secondes.
+        ETA = elapsed / done * (total - done)
+        """
+        if done <= 0:
+            return 0.0
+        return elapsed / done * (total - done)
+
+    def _save_optuna_json(
+        self,
+        strategy: str,
+        best_trial: dict,
+        top5: list,
+        worst: Optional[dict],
+        importance: Optional[dict],
+        n_trials: int,
+        n_pruned: int,
+        duration_s: int,
+        all_trials: list,
+    ) -> None:
+        """Sauvegarde optuna_{strategy}.json dans results_dir. (E15)"""
+        data = {
+            "model":        self._model_name,
+            "dataset":      self._dataset,
+            "mode":         self._mode,
+            "strategy":     strategy,
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "n_trials":     n_trials,
+            "n_pruned":     n_pruned,
+            "duration_s":   duration_s,
+            "best_trial":   best_trial,
+            "top5":         top5,
+            "worst_trial":  worst,
+            "importance":   importance,
+            "all_trials":   all_trials,
+        }
+        path = self._results_dir / f"optuna_{strategy}.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        self.info(f"optuna_{strategy}.json sauvegardé → {path}")
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  TESTS — MIT L1 + L2
 # ══════════════════════════════════════════════════════════════════════════════
@@ -387,8 +1014,7 @@ if __name__ == "__main__":
     print("TESTS core/tracker.py — MIT L1 + L2")
     print("=" * 60)
 
-    # ── Setup : Config restaurants ────────────────────────────────────────────
-    cfg = Config("restaurants")
+    cfg    = Config("restaurants")
     errors = []
 
     # ── T1 — TrackerError format ═══ ──────────────────────────────────────────
@@ -418,7 +1044,7 @@ if __name__ == "__main__":
     # ── T3 — start_parent_run() → run_id str non vide ────────────────────────
     try:
         tracker = Tracker(cfg, "char_cnn")
-        run_id = tracker.start_parent_run()
+        run_id  = tracker.start_parent_run()
         assert isinstance(run_id, str) and len(run_id) > 0
         assert tracker.get_run_id() == run_id
         print(f"[T3][OK] start_parent_run() → run_id={run_id[:8]}...")
@@ -432,7 +1058,7 @@ if __name__ == "__main__":
         tracker.start_parent_run()
         child_id = tracker.start_child_run("bce")
         assert isinstance(child_id, str) and len(child_id) > 0
-        assert child_id != tracker.get_run_id()   # child ≠ parent
+        assert child_id != tracker.get_run_id()
         print(f"[T4][OK] start_child_run('bce') → child_id={child_id[:8]}...")
         tracker.end_child_run()
         tracker.end_parent_run()
@@ -457,7 +1083,7 @@ if __name__ == "__main__":
         tracker = Tracker(cfg, "char_cnn")
         tracker.start_parent_run()
         params = {"lr": 1e-3, "hidden_dim": 128, "dropout": 0.3}
-        tracker.log_params(params)   # ne doit pas crasher
+        tracker.log_params(params)
         print(f"[T6][OK] log_params() → {len(params)} clés loguées")
         tracker.end_parent_run()
     except Exception as e:
@@ -468,7 +1094,7 @@ if __name__ == "__main__":
         tracker = Tracker(cfg, "char_cnn")
         tracker.start_parent_run()
         big_params = {f"param_{i}": i for i in range(150)}
-        tracker.log_params(big_params)   # 2 chunks → pas de crash
+        tracker.log_params(big_params)
         print(f"[T7][OK] log_params() chunked — 150 clés sans crash")
         tracker.end_parent_run()
     except Exception as e:
@@ -483,7 +1109,7 @@ if __name__ == "__main__":
             "composite": 0.85, "auc": 0.88, "f1": 0.82,
             "recall": 0.80, "gap": 0.03, "loss_val": 0.25
         }
-        tracker.log_epoch_metrics(metrics_ep, epoch=10)   # pas de crash
+        tracker.log_epoch_metrics(metrics_ep, epoch=10)
         print("[T8][OK] log_epoch_metrics() — step=epoch sans crash")
         tracker.end_child_run()
         tracker.end_parent_run()
@@ -525,7 +1151,6 @@ if __name__ == "__main__":
 
     # ── T11 — end_child_run() même si exception (finally pattern) ────────────
     try:
-        # [C3] : valide que end_child_run() ferme proprement même après crash
         tracker = Tracker(cfg, "char_cnn")
         tracker.start_parent_run()
         crashed = False
@@ -535,10 +1160,10 @@ if __name__ == "__main__":
         except RuntimeError:
             crashed = True
         finally:
-            tracker.end_child_run()   # DOIT toujours s'exécuter
+            tracker.end_child_run()
 
         assert crashed
-        assert tracker._child_run_id is None   # child bien fermé
+        assert tracker._child_run_id is None
         print("[T11][OK] end_child_run() dans finally — child fermé malgré exception")
         tracker.end_parent_run()
     except Exception as e:
@@ -549,7 +1174,7 @@ if __name__ == "__main__":
         tracker = Tracker(cfg, "char_cnn")
         tracker.start_parent_run()
         tracker.start_child_run("contrastive")
-        tracker.log_all_figures("/dossier/inexistant/")   # warning, pas crash
+        tracker.log_all_figures("/dossier/inexistant/")
         print("[T12][OK] log_all_figures() dossier inexistant → warning sans crash")
         tracker.end_child_run()
         tracker.end_parent_run()
@@ -577,7 +1202,7 @@ if __name__ == "__main__":
     # ── T14 — get_params() → 5 clés exactes ──────────────────────────────────
     try:
         tracker = Tracker(cfg, "char_cnn")
-        params = tracker.get_params()
+        params  = tracker.get_params()
         expected_keys = {
             "tracker_tracking_uri",
             "tracker_experiment",
@@ -594,7 +1219,7 @@ if __name__ == "__main__":
 
     # ── T15 — dblp_acm holdout → child run "holdout" ────────────────────────
     try:
-        cfg_dblp = Config("dblp_acm")
+        cfg_dblp     = Config("dblp_acm")
         tracker_dblp = Tracker(cfg_dblp, "char_cnn")
         assert cfg_dblp.is_holdout()
 
@@ -602,7 +1227,6 @@ if __name__ == "__main__":
         child_id = tracker_dblp.start_child_run("holdout")
         assert isinstance(child_id, str)
 
-        # Pour dblp_acm : epoch=0 (test unique, pas de boucle training)
         tracker_dblp.log_epoch_metrics(
             {"composite": 0.79, "auc": 0.82, "f1": 0.76, "recall": 0.74},
             epoch=0
@@ -614,13 +1238,181 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"[T15][!!] {e}"); errors.append("T15")
 
+    # ── T16 — mode="tuned" → _mode attribut correct ──────────────────────────
+    try:
+        tracker_t = Tracker(cfg, "char_cnn", mode="tuned")
+        assert tracker_t._mode == "tuned"
+        assert "tuned" in str(tracker_t._results_dir)
+        print(f"[T16][OK] mode='tuned' → _mode={tracker_t._mode}  results_dir={tracker_t._results_dir}")
+    except Exception as e:
+        print(f"[T16][!!] {e}"); errors.append("T16")
+
+    # ── T17 — save_run_report() → run_report.json créé ───────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn", mode="normal")
+        results = {
+            "bce":         {"composite": 0.87, "auc": 0.89, "status": "GOOD", "best_epoch": 24},
+            "focal":       {"composite": 0.83, "auc": 0.85, "status": "GOOD", "best_epoch": 31},
+            "contrastive": {"composite": 0.79, "auc": 0.81, "status": "WARN", "best_epoch": 18},
+            "triplet":     {"composite": 0.81, "auc": 0.83, "status": "GOOD", "best_epoch": 27},
+        }
+        tracker.save_run_report(results)
+        rp = tracker._results_dir / "run_report.json"
+        assert rp.exists(), f"run_report.json non créé : {rp}"
+        with open(rp) as f:
+            data = json.load(f)
+        assert data["best_loss"]   == "bce"
+        assert data["mode"]        == "normal"
+        assert data["model"]       == "char_cnn"
+        assert "results_dir" in data
+        print(f"[T17][OK] save_run_report() → run_report.json  best_loss={data['best_loss']}  decision={data['decision']}")
+    except Exception as e:
+        print(f"[T17][!!] {e}"); errors.append("T17")
+
+    # ── T18 — print_loss_summary() sans crash ────────────────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn")
+        tracker.print_loss_summary("bce", {
+            "composite": 0.87, "auc": 0.89, "f1": 0.85,
+            "gap": 0.04, "status": "GOOD", "best_epoch": 24,
+        })
+        print("[T18][OK] print_loss_summary() sans crash")
+    except Exception as e:
+        print(f"[T18][!!] {e}"); errors.append("T18")
+
+    # ── T19 — _compute_decision() seuils ─────────────────────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn")
+        assert tracker._compute_decision(0.90, {}) == "DEPLOY"
+        assert tracker._compute_decision(0.80, {}) == "REVIEW"
+        assert tracker._compute_decision(0.60, {}) == "REJECT"
+        print("[T19][OK] _compute_decision() → DEPLOY / REVIEW / REJECT")
+    except Exception as e:
+        print(f"[T19][!!] {e}"); errors.append("T19")
+
+    # ── T20 — _format_bar ─────────────────────────────────────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn")
+        bar = tracker._format_bar(40, 100)
+        assert len(bar) == _BAR_WIDTH
+        assert bar.count(_BAR_FULL) == 8   # 40% de 20
+        print(f"[T20][OK] _format_bar(40,100) → {bar}")
+    except Exception as e:
+        print(f"[T20][!!] {e}"); errors.append("T20")
+
+    # ── T21 — _format_time ────────────────────────────────────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn")
+        assert tracker._format_time(742)  == "00:12:22"
+        assert tracker._format_time(3661) == "01:01:01"
+        print("[T21][OK] _format_time(742)→00:12:22  _format_time(3661)→01:01:01")
+    except Exception as e:
+        print(f"[T21][!!] {e}"); errors.append("T21")
+
+    # ── T22 — _compute_eta ────────────────────────────────────────────────────
+    try:
+        tracker = Tracker(cfg, "char_cnn")
+        eta = tracker._compute_eta(elapsed=100.0, done=40, total=100)
+        assert abs(eta - 150.0) < 0.1
+        print(f"[T22][OK] _compute_eta(100, 40, 100) → {eta:.1f}s  (attendu 150.0)")
+    except Exception as e:
+        print(f"[T22][!!] {e}"); errors.append("T22")
+
+    # ── T23 — log_epoch_progress sans crash ───────────────────────────────────
+    try:
+        tracker2 = Tracker(cfg, "char_cnn", mode="normal")
+        tracker2._current_loss = "bce"
+        tracker2._loss_index   = 1
+        tracker2._total_losses = 4
+        ep_metrics = {
+            "composite_val": 0.821, "auc_val": 0.847,
+            "f1_val": 0.819, "gap": 0.028, "status": "GOOD",
+        }
+        tracker2.log_epoch_progress(
+            epoch=24, epoch_max=60,
+            elapsed=252.0, metrics=ep_metrics, is_best=False
+        )
+        print("[T23][OK] log_epoch_progress() sans crash + \\r overwrite")
+    except Exception as e:
+        print(f"[T23][!!] {e}"); errors.append("T23")
+
+    # ── T24 — log_batch_progress sans crash ───────────────────────────────────
+    try:
+        tracker2.log_batch_progress(
+            batch=128, batch_max=312,
+            epoch=24, epoch_max=60,
+            loss_val=0.312, elapsed_batch=18.4
+        )
+        print("[T24][OK] log_batch_progress() sans crash")
+    except Exception as e:
+        print(f"[T24][!!] {e}"); errors.append("T24")
+
+    # ── T25 — start_optuna sans crash ─────────────────────────────────────────
+    try:
+        search_space = {
+            "lr":         "[1e-4 → 1e-2] log",
+            "hidden_dim": "[64, 96, 128, 192, 256]",
+            "dropout":    "[0.1 → 0.5]",
+            "batch_size": "[16, 32, 48, 64]",
+        }
+        tracker2.start_optuna(
+            strategy="bce_focal", n_trials=50,
+            timeout=300, search_space=search_space
+        )
+        print("[T25][OK] start_optuna() → header + espace de recherche affiché")
+    except Exception as e:
+        print(f"[T25][!!] {e}"); errors.append("T25")
+
+    # ── T26 — log_trial_progress is_best=True → box détaillée ────────────────
+    try:
+        trial_metrics = {
+            "composite": 0.831, "auc": 0.847, "f1": 0.819,
+            "precision": 0.834, "gap": 0.028, "status": "GOOD",
+        }
+        trial_params = {"lr": 0.00042, "hidden_dim": 192, "dropout": 0.25, "batch_size": 48}
+        tracker2.log_trial_progress(
+            trial_n=21, n_trials=50, metrics=trial_metrics,
+            params=trial_params, is_best=True,
+            elapsed=494.0, best_so_far=0.831
+        )
+        assert len(tracker2._optuna_trials_log) == 1
+        assert tracker2._optuna_trials_log[0]["is_best"] == True
+        print("[T26][OK] log_trial_progress is_best=True → box + accumulé dans _optuna_trials_log")
+    except Exception as e:
+        print(f"[T26][!!] {e}"); errors.append("T26")
+
+    # ── T27 — end_optuna → optuna_bce_focal.json créé et valide ──────────────
+    try:
+        best_trial_data = {
+            "trial_n": 21, "composite": 0.863, "auc": 0.881,
+            "f1": 0.849, "precision": 0.862, "recall": 0.837,
+            "accuracy": 0.901, "gap": 0.024, "params": trial_params,
+        }
+        importance_data = {"lr": 0.89, "hidden_dim": 0.61, "dropout": 0.31, "batch_size": 0.14}
+        tracker2.end_optuna(
+            best_trial=best_trial_data, importance=importance_data,
+            strategy="bce_focal", n_pruned=3
+        )
+        optuna_path = tracker2._results_dir / "optuna_bce_focal.json"
+        assert optuna_path.exists(), f"!! optuna_bce_focal.json non créé"
+        with open(optuna_path) as f:
+            opt_data = json.load(f)
+        assert opt_data["best_trial"]["composite"] == 0.863
+        assert opt_data["strategy"]   == "bce_focal"
+        assert "top5"       in opt_data
+        assert "importance" in opt_data
+        assert "all_trials" in opt_data
+        print("[T27][OK] end_optuna() → optuna_bce_focal.json valide + top5 + importance")
+    except Exception as e:
+        print(f"[T27][!!] {e}"); errors.append("T27")
+
     # ── Résultat ──────────────────────────────────────────────────────────────
-    n_ok = 15 - len(errors)
-    print("=" * 60)
+    n_ok = 27 - len(errors)
+    print("=" * 64)
     if not errors:
-        print(f"RÉSULTAT : 15/15 tests [OK]")
-        print("✅ tracker.py VALIDÉ — prêt pour tuner.py [11/27]")
+        print(f"RÉSULTAT : 27/27 tests [OK]")
+        print("✅ tracker.py v1.2 VALIDÉ ✅")
     else:
-        print(f"RÉSULTAT : {n_ok}/15 tests [OK]  —  échecs : {errors}")
+        print(f"RÉSULTAT : {n_ok}/27 tests [OK]  —  échecs : {errors}")
         print("❌ Corriger avant de continuer")
-    print("=" * 60)
+    print("=" * 64)
