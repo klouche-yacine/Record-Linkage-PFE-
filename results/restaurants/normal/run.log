@@ -1,0 +1,20 @@
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Tracker initialisé — dataset=restaurants model=char_cnn mode=normal
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] test info
+2026-05-06 20:48:29 WARNING [tracker.restaurants.char_cnn] test warning
+2026-05-06 20:48:29 ERROR [tracker.restaurants.char_cnn] test error
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Parent run démarré → run_id=c3f5eaf1... params_source=yaml_normal
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run démarré — loss=bce run_id=d17a5a2e...
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] metrics_bce.json sauvegardé → results/restaurants/normal/char_cnn/metrics_bce.json
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run terminé — loss=bce composite=0.8720 status=GOOD
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] LOSS SUMMARY char_cnn|bce → composite=0.8720 status=GOOD
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run démarré — loss=focal run_id=bf0054c2...
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] metrics_focal.json sauvegardé → results/restaurants/normal/char_cnn/metrics_focal.json
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run terminé — loss=focal composite=0.8400 status=GOOD
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run démarré — loss=contrastive run_id=88f265e1...
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] metrics_contrastive.json sauvegardé → results/restaurants/normal/char_cnn/metrics_contrastive.json
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run terminé — loss=contrastive composite=0.8200 status=GOOD
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run démarré — loss=triplet run_id=77a88b39...
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] metrics_triplet.json sauvegardé → results/restaurants/normal/char_cnn/metrics_triplet.json
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Child run terminé — loss=triplet composite=0.8000 status=GOOD
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] run_report.json sauvegardé → results/restaurants/normal/char_cnn/run_report.json
+2026-05-06 20:48:29 INFO  [tracker.restaurants.char_cnn] Parent run terminé → run_id=c3f5eaf1...

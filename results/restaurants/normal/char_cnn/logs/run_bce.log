@@ -1,0 +1,29 @@
+================================================================
+  RUN START — model=char_cnn | loss=bce | dataset=restaurants | mode=normal
+  Date : 2026-05-06 20:48:29
+================================================================
+
+────────────────────────────────────────────────────────────────
+  EPOCH   1/60 ★ BEST
+  loss       train=0.6930  val=0.6890
+  composite  train=0.5120  val=0.4980
+  auc_val=0.5310  f1_val=0.4870  recall_val=0.4740
+  precision_val=0.5010  accuracy_val=0.6230
+  gap=0.0140  status=UNDERFIT  lr=0.001000
+  ★ NOUVEAU BEST EPOCH = 1
+
+────────────────────────────────────────────────────────────────
+  RUN END — loss=bce
+  Composite  : 0.8720
+  AUC        : 0.8930
+  F1         : 0.8510
+  Recall     : 0.8150
+  Precision  : 0.8890
+  Accuracy   : 0.9010
+  GAP        : 0.0310
+  Status     : GOOD
+  Best Epoch : 23
+  Confusion  : TP=142 TN=198 FP=17 FN=33
+  High-conf FP : 5 | FN : 8
+================================================================
+

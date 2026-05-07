@@ -1,0 +1,128 @@
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=bafac426...)
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=1957894d...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=aeba8909...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=2f3485cb...)
+2026-05-06 20:04:49 INFO    [Tracker]   log_params() : 3 clés loguées
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=e15d49cb...)
+2026-05-06 20:04:49 INFO    [Tracker]   log_params() : 150 clés loguées en 2 chunks
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=d06dda7f...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=51dd2aae...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=9654daf9...)
+2026-05-06 20:04:49 INFO    [Tracker]   log_summary_metrics() : ['best_composite', 'best_epoch', 'delta']
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=bd250070...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=ff764d15...)
+2026-05-06 20:04:49 INFO    [Tracker]   log_artifact() : tmpw0aspg97.json
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=2a3afb93...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_focal (run_id=4ea1bebb...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=1d41109f...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_contrastive (run_id=314f24e0...)
+2026-05-06 20:04:49 WARNING [Tracker]   log_all_figures() : dossier inexistant → /dossier/inexistant/
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:04:49 INFO    [Tracker] Parent run démarré : char_cnn (run_id=82d2c45d...)
+2026-05-06 20:04:49 INFO    [Tracker]   Child run démarré : char_cnn_triplet (run_id=f4cc4ceb...)
+2026-05-06 20:04:49 INFO    [Tracker]   log_all_figures() : 3 PNG loggués depuis /var/folders/0x/qrnpnhf51_79f312bcty8rz00000gn/T/tmp8a4i_2ey
+2026-05-06 20:04:49 INFO    [Tracker]   Child run terminé
+2026-05-06 20:04:49 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:04:49 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=33a3bacd...)
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=a70f754d...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=bb948ea3...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=67ebf2a4...)
+2026-05-06 20:05:36 INFO    [Tracker]   log_params() : 3 clés loguées
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=9042d644...)
+2026-05-06 20:05:36 INFO    [Tracker]   log_params() : 150 clés loguées en 2 chunks
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=767af67c...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=31201e1a...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=9efccc44...)
+2026-05-06 20:05:36 INFO    [Tracker]   log_summary_metrics() : ['best_composite', 'best_epoch', 'delta']
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=e8bde9c9...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_bce (run_id=6cc1255d...)
+2026-05-06 20:05:36 INFO    [Tracker]   log_artifact() : tmpmaeo7vyb.json
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=1e518bf8...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_focal (run_id=e16e92fb...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=31c58ee3...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_contrastive (run_id=6b595095...)
+2026-05-06 20:05:36 WARNING [Tracker]   log_all_figures() : dossier inexistant → /dossier/inexistant/
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
+2026-05-06 20:05:36 INFO    [Tracker] Parent run démarré : char_cnn (run_id=0e39a877...)
+2026-05-06 20:05:36 INFO    [Tracker]   Child run démarré : char_cnn_triplet (run_id=2d366f36...)
+2026-05-06 20:05:36 INFO    [Tracker]   log_all_figures() : 3 PNG loggués depuis /var/folders/0x/qrnpnhf51_79f312bcty8rz00000gn/T/tmpp0t3mo1h
+2026-05-06 20:05:36 INFO    [Tracker]   Child run terminé
+2026-05-06 20:05:36 INFO    [Tracker] Parent run terminé : char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] Tracker initialisé — dataset=restaurants model=char_cnn
+2026-05-06 20:05:36 INFO    [Tracker] MLflow tracking_uri=mlruns/ experiment=record_linkage_restaurants
