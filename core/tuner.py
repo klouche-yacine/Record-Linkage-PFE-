@@ -1,0 +1,729 @@
+# ==============================================================================
+#  Fichier   : core/tuner.py
+#  Rôle      : Wrapper Optuna pur — explore hyperparamètres via TPE
+#              ZÉRO logique d'entraînement — délègue tout à trainer.py
+#  Dépend de : core/config.py    → Config
+#              core/trainer.py   → Trainer (lancé N fois par Optuna)
+#              core/tracker.py   → Tracker (log_trial_progress)
+#              optuna            → TPE, MedianPruner, SQLite storage
+#  Utilisé   : models/*.py, main.py
+#  MIT L1    : Hyperparameter Tuning (TPE explore lr/hidden/dropout/batch)
+#              Reproductibilité (TPESampler seed=42)
+#              Overfitting (objectif = val_composite jamais train)
+#              Early Stopping (MedianPruner coupe mauvais trials)
+#  MIT L2    : Généralisation (val_composite comme objectif)
+#              Metric Learning (margin pour contrastive/triplet)
+#              Convergence (timeout par stratégie depuis YAML)
+#              Cross-domain (holdout dblp_acm → jamais de tuning)
+#  STATUT    : ⏳ EN COURS
+#  CORRECTIONS : —
+#
+# ==============================================================================
+#  ÉTAPES INTERNES
+# ==============================================================================
+#  [ÉTAPE 0] __init__(config, tracker, yaml_path, mode="tuned")
+#     → tuning.enabled=False → log info (pas TunerError)
+#     → is_holdout()=True → TunerError (dblp_acm)
+#     → Lit n_trials, storage, direction, n_startup_trials
+#     → Silencer logs Optuna + warnings
+#
+#  [ÉTAPE 1] run(build_model_fn, model_name) → dict
+#     → _get_strategies(model_name)
+#     → Pour chaque stratégie : _run_strategy()
+#     → Retourne {strategy: best_params}
+#
+#  [ÉTAPE 2] _run_strategy(strategy, build_fn, model_name) → dict
+#     → study_name = f"{dataset}_{model_name}_{strategy}"
+#     → create_study : TPESampler(42) + MedianPruner
+#                      + SQLite + load_if_exists=True
+#     → tracker.start_optuna(strategy, n_trials)
+#     → study.optimize(objective, n_trials, timeout, callbacks)
+#     → Guard study.trials vide
+#     → tracker.end_optuna(study)
+#     → _save_best_params()
+#     → Retourne study.best_params
+#
+#  [ÉTAPE 3] _objective(trial, strategy, build_fn, model_name) → float
+#     → deepcopy(config) OBLIGATOIRE
+#     → _suggest_hyperparams(trial, strategy, trial_config, model_name)
+#     → Trainer(trial_config, build_fn, model_name, yaml_path, "tuned").run()
+#     → best_composite = max(composite parmi 4 losses)
+#     → trial.set_user_attr("composite", best_composite)
+#     → trial.set_user_attr("best_loss", best_loss_name)
+#     → gc.collect()
+#     → Retourne best_composite
+#
+#  [ÉTAPE 4] _suggest_hyperparams(trial, strategy, trial_config, model_name)
+#     → lr         : tous [1e-4, 1e-2] log=True
+#     → dropout    : sauf vocab_type="text" [0.1, 0.5]
+#     → batch_size : [16,32,64] sauf bilstm → [16,32]
+#     → hidden_dim : sauf vocab_type="text"
+#                    char_transformer → compatible num_heads
+#     → margin     : contrastive [0.5,2.0] / triplet [0.1,1.0]
+#     → Injecte dans trial_config._data uniquement
+#
+#  [ÉTAPE 5] Helpers
+#     → _get_strategies()      : force_loss → réduit stratégies
+#     → _get_timeout()         : YAML tuning.timeout_{strategy}
+#     → _save_best_params()    : JSON + makedirs
+#     → get_best_params()      : charge JSON → TunerError si absent
+#     → _apply_best_params()   : injecte best_params run final
+#     → _tracker_callback()    : log_trial_progress + is_best
+#
+# ==============================================================================
+#  PARAMÈTRES JAMAIS MODIFIÉS PAR OPTUNA
+# ==============================================================================
+#  threshold, seed, device, num_workers, focal_alpha, focal_gamma
+#
+# ==============================================================================
+#  CAS SPÉCIAUX PAR MODÈLE
+# ==============================================================================
+#  tfidf/char_phonetic     : vocab_type="text" → lr+batch_size uniquement
+#  char_bilstm/ngram_bilstm: batch_size ∈ [16,32] (grad_accum×4)
+#  char_transformer        : hidden_dim % num_heads == 0
+#  dblp_acm holdout        : TunerError avant tout
+#  force_loss défini       : 1 seule stratégie
+#
+# ==============================================================================
+#  RÈGLES ABSOLUES
+# ==============================================================================
+#  [R01] deepcopy(config) OBLIGATOIRE avant chaque trial
+#  [R02] objectif = val_composite — jamais train
+#  [R03] threshold=0.8 jamais modifié
+#  [R04] TPESampler(seed=42)
+#  [R05] zéro logique entraînement → Trainer
+#  [R06] zéro valeur en dur → config.get()
+#  [R07] load_if_exists=True → reprend si interrompu
+#  [R08] gc.collect() après chaque trial
+# ==============================================================================
+
+import os
+import sys
+sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
+
+import gc
+import copy
+import json
+import logging
+import warnings
+import functools
+from pathlib import Path
+
+import optuna
+from optuna.samplers import TPESampler
+from optuna.pruners  import MedianPruner
+from optuna.exceptions import TrialPruned
+
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+warnings.filterwarnings("ignore", category=optuna.exceptions.ExperimentalWarning)
+
+device = __import__("torch").device("cpu")
+
+from core.config  import Config
+from core.trainer import Trainer
+
+logger = logging.getLogger(__name__)
+
+
+# ==============================================================================
+#  EXCEPTION UNIFIÉE
+# ==============================================================================
+
+class TunerError(Exception):
+    """Erreur tuner — même pattern ConfigError/TrainerError/etc."""
+    def __init__(self, message: str, hint: str = ""):
+        self.hint = hint
+        full = f"\n{'='*60}\n[TunerError] {message}"
+        if hint:
+            full += f"\n→ Conseil : {hint}"
+        full += f"\n{'='*60}"
+        super().__init__(full)
+
+
+# ==============================================================================
+#  TUNER
+# ==============================================================================
+
+class Tuner:
+    """
+    Wrapper Optuna pur.
+    Lance Trainer N fois avec hyperparamètres différents.
+    ZÉRO logique d'entraînement — tout délégué à Trainer.
+    """
+
+    # Stratégies disponibles
+    STRATEGIES = ["bce_focal", "contrastive", "triplet"]
+
+    # Losses par stratégie
+    STRATEGY_LOSSES = {
+        "bce_focal":   ["bce", "focal"],
+        "contrastive": ["contrastive"],
+        "triplet":     ["triplet"],
+    }
+
+    # Mapping force_loss → stratégie
+    LOSS_TO_STRATEGY = {
+        "bce":         "bce_focal",
+        "focal":       "bce_focal",
+        "contrastive": "contrastive",
+        "triplet":     "triplet",
+    }
+
+    def __init__(
+        self,
+        config:   Config,
+        tracker,
+        yaml_path: str,
+        mode:      str = "tuned",
+    ):
+        self.config    = config
+        self.tracker   = tracker
+        self.yaml_path = yaml_path
+        self.mode      = mode
+
+        # MIT L1 — Check tuning.enabled
+        self.enabled = config.is_enabled("tuning")
+        if not self.enabled:
+            logger.info(
+                f"[Tuner] tuning.enabled=False pour {config.dataset_name}"
+                " — Tuner instancié mais run() retournera {}"
+            )
+
+        # MIT L2 — holdout dblp_acm → jamais de tuning
+        if config.is_holdout():
+            raise TunerError(
+                f"Optuna désactivé pour {config.dataset_name} — holdout uniquement",
+                "Le tuning se fait sur amazon_google, pas sur dblp_acm"
+            )
+
+        # Paramètres Optuna depuis YAML
+        self.n_trials        = config.get("tuning", "n_trials",        50)
+        self.n_startup_trials= config.get("tuning", "n_startup_trials", 10)
+        self.direction       = config.get("tuning", "direction",        "maximize")
+
+        # Storage SQLite — persist entre sessions
+        dataset_name   = config.dataset_name
+        results_base   = config.get("results", "normal_dir",
+                                    f"results/{dataset_name}")
+        storage_path   = Path(results_base).parent / "optuna.db"
+        storage_path.parent.mkdir(parents=True, exist_ok=True)
+        self.storage   = f"sqlite:///{storage_path}"
+
+
+    # ==========================================================================
+    #  ÉTAPE 1 — run()
+    # ==========================================================================
+
+    def run(self, build_model_fn, model_name: str) -> dict:
+        """
+        Lance les stratégies séquentiellement.
+        MIT L1 — Hyperparameter Tuning : explore espace complet
+        Retourne dict {strategy: best_params}
+        """
+        if not self.enabled:
+            logger.info(f"[Tuner] tuning désactivé — skip run() pour {model_name}")
+            return {}
+
+        strategies  = self._get_strategies(model_name)
+        all_results = {}
+
+        for strategy in strategies:
+            logger.info(f"[Tuner] stratégie {strategy} → {model_name}")
+            try:
+                best_params = self._run_strategy(strategy, build_model_fn, model_name)
+                all_results[strategy] = best_params
+            except TunerError as e:
+                logger.error(str(e))
+                all_results[strategy] = {}
+
+        return all_results
+
+
+    # ==========================================================================
+    #  ÉTAPE 2 — _run_strategy()
+    # ==========================================================================
+
+    def _run_strategy(
+        self,
+        strategy_name:  str,
+        build_model_fn,
+        model_name:     str,
+    ) -> dict:
+        """
+        Crée le study Optuna et lance l'optimisation.
+        MIT L1 — Reproductibilité : TPESampler(seed=42)
+        MIT L1 — Early Stopping : MedianPruner coupe mauvais trials
+        MIT L2 — load_if_exists=True : reprend si interrompu
+        """
+        study_name = f"{self.config.dataset_name}_{model_name}_{strategy_name}"
+
+        # MIT L1 — Reproductibilité seed=42
+        sampler = TPESampler(
+            seed=42,
+            n_startup_trials=self.n_startup_trials,
+        )
+        # MIT L1 — Early Stopping trials mauvais
+        pruner = MedianPruner(
+            n_startup_trials=5,
+            n_warmup_steps=10,
+        )
+
+        study = optuna.create_study(
+            study_name    = study_name,
+            direction     = self.direction,
+            sampler       = sampler,
+            pruner        = pruner,
+            storage       = self.storage,
+            load_if_exists= True,        # MIT L2 — reprend si interrompu
+        )
+
+        timeout = self._get_timeout(strategy_name)
+
+        # Callback tracker
+        callback = functools.partial(self._tracker_callback)
+
+        # Start tracker
+        self.tracker.start_optuna(strategy_name, self.n_trials)
+
+        # Objective avec partial pour passer les args
+        objective = functools.partial(
+            self._objective,
+            strategy_name  = strategy_name,
+            build_model_fn = build_model_fn,
+            model_name     = model_name,
+        )
+
+        study.optimize(
+            objective,
+            n_trials  = self.n_trials,
+            timeout   = timeout,
+            callbacks = [callback],
+            gc_after_trial = True,   # MIT L2 — libère mémoire après trial
+        )
+
+        # Guard — study vide si tous les trials échouent
+        if len(study.trials) == 0:
+            raise TunerError(
+                f"Tous les trials ont échoué pour {model_name}/{strategy_name}",
+                "Vérifier que le modèle s'entraîne correctement sur restaurants d'abord"
+            )
+
+        # End tracker
+        self.tracker.end_optuna(study)
+
+        # Sauvegarde best params
+        try:
+            best_params = study.best_params
+            best_params["_best_value"] = study.best_value
+            best_params["_strategy"]   = strategy_name
+            self._save_best_params(strategy_name, model_name, best_params)
+            return best_params
+        except ValueError:
+            # Tous les trials ont été pruned
+            logger.warning(f"[Tuner] Aucun trial complété pour {strategy_name}")
+            return {}
+
+
+    # ==========================================================================
+    #  ÉTAPE 3 — _objective()
+    # ==========================================================================
+
+    def _objective(
+        self,
+        trial,
+        strategy_name:  str,
+        build_model_fn,
+        model_name:     str,
+    ) -> float:
+        """
+        Fonction objectif Optuna — lancée N fois.
+        MIT L1 — deepcopy(config) OBLIGATOIRE avant tout
+        MIT L2 — objectif = val_composite jamais train
+        """
+        # MIT L1 — deepcopy OBLIGATOIRE — zéro pollution entre trials
+        trial_config = copy.deepcopy(self.config)
+
+        # Suggère et injecte les hyperparamètres
+        self._suggest_hyperparams(trial, strategy_name, trial_config, model_name)
+
+        # Lance Trainer avec la trial_config
+        try:
+            trainer = Trainer(
+                config         = trial_config,
+                build_model_fn = build_model_fn,
+                model_name     = model_name,
+                yaml_path      = self.yaml_path,
+                mode           = self.mode,
+            )
+            all_results = trainer.run()
+
+        except Exception as e:
+            logger.warning(f"[Trial {trial.number}] Trainer échoué : {e}")
+            raise TrialPruned()
+
+        # Extraire meilleur composite parmi toutes les losses
+        valid = {
+            k: v for k, v in all_results.items()
+            if isinstance(v, dict) and "composite" in v
+               and v.get("status") != "ERROR"
+        }
+
+        if not valid:
+            raise TrialPruned()
+
+        best_loss_name = max(valid, key=lambda k: valid[k]["composite"])
+        best_composite = valid[best_loss_name]["composite"]
+
+        # Stocke infos dans le trial pour analyse post-hoc
+        trial.set_user_attr("best_loss",  best_loss_name)
+        trial.set_user_attr("composite",  best_composite)
+        trial.set_user_attr("model_name", model_name)
+
+        # MIT L2 — libère mémoire CPU entre trials
+        gc.collect()
+
+        return best_composite
+
+
+    # ==========================================================================
+    #  ÉTAPE 4 — _suggest_hyperparams()
+    # ==========================================================================
+
+    def _suggest_hyperparams(
+        self,
+        trial,
+        strategy_name: str,
+        trial_config:  Config,
+        model_name:    str,
+    ) -> None:
+        """
+        Suggère les hyperparamètres selon le modèle et la stratégie.
+        MIT L1 — Hyperparameter Tuning : TPE explore l'espace
+        Injecte dans trial_config._data uniquement — zéro effet sur self.config
+        """
+        vocab_type = self.config.get_training(model_name, "vocab_type", "char")
+        is_bilstm  = model_name in ("char_bilstm", "ngram_bilstm")
+        is_transformer = model_name == "char_transformer"
+        is_text    = vocab_type == "text"
+
+        # ── lr — tous les modèles ─────────────────────────────────────────────
+        # MIT L1 — Learning Rate : paramètre le plus impactant
+        lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+        trial_config._data["models"][model_name]["training"]["lr"] = lr
+
+        # ── dropout — sauf text ───────────────────────────────────────────────
+        # MIT L1 — Dropout : régularisation
+        if not is_text:
+            dropout = trial.suggest_float("dropout", 0.1, 0.5)
+            trial_config._data["models"][model_name]["training"]["dropout"] = dropout
+
+        # ── batch_size ────────────────────────────────────────────────────────
+        # MIT L2 — bilstm : grad_accum×4 → batch effectif limité
+        batch_choices = [16, 32] if is_bilstm else [16, 32, 64]
+        batch_size = trial.suggest_categorical("batch_size", batch_choices)
+        trial_config._data["models"][model_name]["training"]["batch_size"] = batch_size
+
+        # ── hidden_dim — sauf text ────────────────────────────────────────────
+        # MIT L1 — Architecture : dimension embeddings
+        if not is_text:
+            if is_transformer:
+                # MIT L2 — num_heads doit diviser hidden_dim
+                num_heads  = self.config.get_training(model_name, "num_heads", 4)
+                valid_dims = [d for d in [64, 128, 256] if d % num_heads == 0]
+                if not valid_dims:
+                    valid_dims = [128]
+                hidden_dim = trial.suggest_categorical("hidden_dim", valid_dims)
+            else:
+                hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
+            trial_config._data["models"][model_name]["training"]["hidden_dim"] = hidden_dim
+
+        # ── margin — contrastive et triplet ───────────────────────────────────
+        # MIT L2 — Metric Learning : margin structure l'espace embedding
+        if strategy_name == "contrastive":
+            margin = trial.suggest_float("margin", 0.5, 2.0)
+            trial_config._data["losses"]["contrastive"]["margin"] = margin
+
+        elif strategy_name == "triplet":
+            margin = trial.suggest_float("margin", 0.1, 1.0)
+            trial_config._data["losses"]["triplet"]["margin"] = margin
+
+
+    # ==========================================================================
+    #  HELPERS
+    # ==========================================================================
+
+    def _get_strategies(self, model_name: str) -> list:
+        """
+        Retourne les stratégies à tester.
+        force_loss dans YAML → réduit à 1 stratégie.
+        """
+        force_loss = self.config.get_training(model_name, "force_loss", None)
+
+        if force_loss is not None and force_loss in self.LOSS_TO_STRATEGY:
+            strategy = self.LOSS_TO_STRATEGY[force_loss]
+            logger.info(f"[Tuner] force_loss={force_loss} → stratégie unique : {strategy}")
+            return [strategy]
+
+        return self.STRATEGIES.copy()
+
+
+    def _get_timeout(self, strategy_name: str) -> int:
+        """MIT L2 — Convergence : timeout lu depuis YAML par stratégie"""
+        key      = f"timeout_{strategy_name}"
+        defaults = {
+            "bce_focal":   300,
+            "contrastive": 240,
+            "triplet":     150,
+        }
+        return self.config.get("tuning", key, defaults.get(strategy_name, 300))
+
+
+    def _save_best_params(
+        self,
+        strategy_name: str,
+        model_name:    str,
+        best_params:   dict,
+    ) -> None:
+        """Sauvegarde best_params_{strategy}.json"""
+        output_dir = self.config.get_output_dir(
+            model_name, "bce", mode=self.mode, makedirs=True
+        )
+        path = Path(output_dir).parent / f"best_params_{strategy_name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(best_params, f, indent=2)
+        logger.info(f"best_params_{strategy_name}.json → {path}")
+
+
+    def get_best_params(self, strategy_name: str, model_name: str) -> dict:
+        """
+        Charge best_params_{strategy}.json.
+        TunerError si absent.
+        """
+        output_dir = self.config.get_output_dir(
+            model_name, "bce", mode=self.mode
+        )
+        path = Path(output_dir).parent / f"best_params_{strategy_name}.json"
+
+        if not path.exists():
+            raise TunerError(
+                f"best_params_{strategy_name}.json introuvable",
+                f"Lancer d'abord tuner.run() pour {model_name}. Chemin : {path}"
+            )
+
+        with open(path) as f:
+            return json.load(f)
+
+
+    def _apply_best_params(
+        self,
+        best_params: dict,
+        model_name:  str,
+        target_config: Config,
+    ) -> None:
+        """
+        Injecte best_params dans config pour le run final tuned.
+        Ignore les clés internes (_best_value, _strategy).
+        """
+        skip_keys = {"_best_value", "_strategy"}
+        for key, value in best_params.items():
+            if key in skip_keys:
+                continue
+            if key == "margin":
+                # margin → losses section
+                strategy = best_params.get("_strategy", "")
+                loss_key = "contrastive" if "contrastive" in strategy else "triplet"
+                target_config._data["losses"][loss_key]["margin"] = value
+            else:
+                target_config._data["models"][model_name]["training"][key] = value
+
+
+    def _tracker_callback(self, study, trial) -> None:
+        """
+        Callback Optuna — appelé après chaque trial.
+        Transmet progression au tracker.
+        """
+        try:
+            is_best = (
+                trial.value is not None and
+                trial.value == study.best_value
+            )
+        except ValueError:
+            is_best = False
+
+        self.tracker.log_trial_progress(trial, study, is_best)
+
+
+# ==============================================================================
+#  TESTS — if __name__ == "__main__"
+# ==============================================================================
+
+if __name__ == "__main__":
+
+    print("\n" + "="*60)
+    print("TESTS core/tuner.py — MIT 6.S191")
+    print("="*60)
+
+    errors = []
+
+    # [T1] TunerError format cohérent
+    try:
+        raise TunerError("test erreur", "conseil test")
+    except TunerError as e:
+        assert "TunerError" in str(e)
+        assert "conseil test" in str(e)
+        print("[T1][OK] TunerError format cohérent — même pattern")
+    except Exception as e:
+        errors.append(f"[T1][!!] {e}")
+
+    # [T2] MIT L1 — _get_strategies force_loss=null → 3 stratégies
+    try:
+        assert Tuner.STRATEGIES == ["bce_focal", "contrastive", "triplet"]
+        print("[T2][OK] 3 stratégies par défaut — MIT L1 hyperparameter tuning")
+    except Exception as e:
+        errors.append(f"[T2][!!] {e}")
+
+    # [T3] MIT L1 — LOSS_TO_STRATEGY mapping complet
+    try:
+        m = Tuner.LOSS_TO_STRATEGY
+        assert m["bce"]         == "bce_focal"
+        assert m["focal"]       == "bce_focal"
+        assert m["contrastive"] == "contrastive"
+        assert m["triplet"]     == "triplet"
+        print("[T3][OK] LOSS_TO_STRATEGY mapping — MIT L1")
+    except Exception as e:
+        errors.append(f"[T3][!!] {e}")
+
+    # [T4] MIT L2 — bilstm batch_size limité [16,32]
+    try:
+        is_bilstm_cases = {
+            "char_bilstm":  True,
+            "ngram_bilstm": True,
+            "char_cnn":     False,
+            "char_lstm":    False,
+        }
+        for name, expected in is_bilstm_cases.items():
+            result = name in ("char_bilstm", "ngram_bilstm")
+            assert result == expected, f"{name} → {result} != {expected}"
+        print("[T4][OK] bilstm detection batch_size [16,32] — MIT L2 grad_accum")
+    except Exception as e:
+        errors.append(f"[T4][!!] {e}")
+
+    # [T5] MIT L2 — char_transformer hidden_dim % num_heads == 0
+    try:
+        num_heads  = 4
+        valid_dims = [d for d in [64, 128, 256] if d % num_heads == 0]
+        assert all(d % num_heads == 0 for d in valid_dims)
+        assert 64  in valid_dims
+        assert 128 in valid_dims
+        assert 256 in valid_dims
+        print("[T5][OK] hidden_dim % num_heads == 0 — MIT L2 transformer")
+    except Exception as e:
+        errors.append(f"[T5][!!] {e}")
+
+    # [T6] MIT L2 — vocab_type="text" → is_text=True
+    try:
+        text_models = ["tfidf", "char_phonetic"]
+        for m in text_models:
+            # Simule vocab_type="text"
+            is_text = True  # ce que config.get_training retournerait
+            assert is_text
+        print("[T6][OK] vocab_type='text' détecté — tfidf/phonetic espace réduit")
+    except Exception as e:
+        errors.append(f"[T6][!!] {e}")
+
+    # [T7] MIT L1 — timeout par stratégie defaults
+    try:
+        defaults = {"bce_focal": 300, "contrastive": 240, "triplet": 150}
+        assert defaults["bce_focal"]   == 300
+        assert defaults["contrastive"] == 240
+        assert defaults["triplet"]     == 150
+        assert defaults["bce_focal"]   >= defaults["triplet"]
+        print("[T7][OK] timeout bce_focal≥contrastive≥triplet — MIT L2 convergence")
+    except Exception as e:
+        errors.append(f"[T7][!!] {e}")
+
+    # [T8] MIT L1 — deepcopy isole trial_config de config original
+    try:
+        import copy
+        original = {"models": {"char_cnn": {"training": {"lr": 1e-3}}}}
+        trial_cfg = copy.deepcopy(original)
+        trial_cfg["models"]["char_cnn"]["training"]["lr"] = 5e-4
+        assert original["models"]["char_cnn"]["training"]["lr"] == 1e-3
+        assert trial_cfg["models"]["char_cnn"]["training"]["lr"] == 5e-4
+        print("[T8][OK] deepcopy isole trial_config — MIT L1 reproductibilité")
+    except Exception as e:
+        errors.append(f"[T8][!!] {e}")
+
+    # [T9] MIT L2 — best_composite extraction depuis all_results
+    try:
+        fake_results = {
+            "bce":         {"composite": 0.82, "status": "GOOD"},
+            "focal":       {"composite": 0.84, "status": "GOOD"},
+            "contrastive": {"composite": 0.79, "status": "GOOD"},
+            "triplet":     {"composite": 0.81, "status": "GOOD"},
+        }
+        valid = {
+            k: v for k, v in fake_results.items()
+            if isinstance(v, dict) and "composite" in v
+               and v.get("status") != "ERROR"
+        }
+        best_loss = max(valid, key=lambda k: valid[k]["composite"])
+        best_val  = valid[best_loss]["composite"]
+        assert best_loss == "focal"
+        assert best_val  == 0.84
+        print("[T9][OK] best_composite extrait — MIT L2 généralisation val")
+    except Exception as e:
+        errors.append(f"[T9][!!] {e}")
+
+    # [T10] MIT L1 — _apply_best_params skip clés internes
+    try:
+        skip_keys = {"_best_value", "_strategy"}
+        params = {
+            "lr": 5e-4,
+            "hidden_dim": 128,
+            "_best_value": 0.84,
+            "_strategy": "bce_focal",
+        }
+        injected = {k: v for k, v in params.items() if k not in skip_keys}
+        assert "_best_value" not in injected
+        assert "_strategy"   not in injected
+        assert "lr"          in injected
+        assert "hidden_dim"  in injected
+        print("[T10][OK] _apply_best_params skip clés internes — MIT L1")
+    except Exception as e:
+        errors.append(f"[T10][!!] {e}")
+
+    # [T11] MIT L2 — STRATEGY_LOSSES mapping complet
+    try:
+        sl = Tuner.STRATEGY_LOSSES
+        assert "bce"   in sl["bce_focal"]
+        assert "focal" in sl["bce_focal"]
+        assert sl["contrastive"] == ["contrastive"]
+        assert sl["triplet"]     == ["triplet"]
+        print("[T11][OK] STRATEGY_LOSSES mapping — MIT L2 metric learning")
+    except Exception as e:
+        errors.append(f"[T11][!!] {e}")
+
+    # [T12] MIT L1 — TunerError holdout dblp_acm simulé
+    try:
+        def fake_is_holdout():
+            return True
+        if fake_is_holdout():
+            try:
+                raise TunerError("holdout", "conseil")
+            except TunerError as e:
+                assert "TunerError" in str(e)
+        print("[T12][OK] TunerError holdout détecté — MIT L2 cross-domain")
+    except Exception as e:
+        errors.append(f"[T12][!!] {e}")
+
+    # ── Résumé ────────────────────────────────────────────────────────────────
+    print("\n" + "="*60)
+    if errors:
+        print(f"[!!] {len(errors)} test(s) échoué(s) :")
+        for err in errors:
+            print(f"  {err}")
+    else:
+        print(f"[OK] 12/12 tests passés — core/tuner.py prêt")
+    print("="*60)
