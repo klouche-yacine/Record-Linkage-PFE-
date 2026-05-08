@@ -47,17 +47,20 @@ dataset:
     field: category           # paires même catégorie = plus difficiles
 
 # ──────────────────────────────────────────────────────────────────────────────
-# SECTION 3 — PREPROCESSING
+# SECTION 3 — PREPROCESSOR
 # MIT L2 : PAD mask, tokenisation char/ngram, cache encodings
 # ──────────────────────────────────────────────────────────────────────────────
-preprocessing:
-  char:
-    max_len: 128
-    vocab_size: 100
-  ngram:
-    max_len: 64
-    vocab_size: 5000
-    ngram_range: [2, 3]
+preprocessor:
+  char_vocab_size:    100
+  max_len_char:       128
+  ngram_vocab_size:   5000
+  max_len_ngram:      64
+  ngram_range:        [2, 3]
+  tfidf_vocab_size:   10000
+  tfidf_analyzer:     char_wb
+  tfidf_ngram_range:  [2, 4]
+  tfidf_min_df:       2
+  tfidf_sublinear_tf: true
   special_tokens:
     PAD: 0                    # TOUS les modèles
     UNK: 1                    # TOUS les modèles
@@ -96,7 +99,7 @@ losses:
 # MIT L2 : Gradient Clipping, Warmup, CosineAnnealing
 # ──────────────────────────────────────────────────────────────────────────────
 training_defaults:
-  learning_rate: 1.0e-3
+  lr:            1.0e-3
   weight_decay:  1.0e-5
   dropout:       0.3
   patience_bce:         30
@@ -109,8 +112,8 @@ training_defaults:
   warmup_epochs:   5
   warmup_start_lr: 1.0e-6
   scheduler: cosine_warm_restarts
-  T0:     20
-  T_mult:  2
+  cosine_T0:    20
+  cosine_T_mult: 2
   min_delta:               1.0e-4
   nan_guard:               true
   empty_batch_skip:        true
@@ -161,44 +164,40 @@ results:
   tuned_dir:   results/restaurants/tuned/
 
 # ──────────────────────────────────────────────────────────────────────────────
-# SECTION 9 — VIZ
-# Les 13 graphiques générés par viz/plots.py
+# SECTION 9 — PLOTS
+# Les 15 graphiques générés par viz/plots.py — clés exactes de _skip_if_disabled()
 # ──────────────────────────────────────────────────────────────────────────────
-viz:
-  enabled: true
-  plots:
-    curves_train_val:      true
-    roc_curve:             true
-    pr_curve:              true
-    confusion_matrix:      true
-    score_distribution:    true
-    embedding_space:       true
-    threshold_sensitivity: true
-    composite_evolution:   true
-    lr_schedule:           true
-    error_analysis:        true
-    losses_radar:          true
-    optuna_trials:         true
-    optuna_importance:     true
-  output_format: png
-  dpi: 150
+plots:
+  loss_curves:           true
+  composite_curve:       true
+  roc_curve:             true
+  pr_curve:              true
+  confusion_matrix:      true
+  score_distribution:    true
+  threshold_analysis:    true
+  4losses_comparison:    true
+  convergence_speed:     true
+  near_misses:           true
+  confidence_analysis:   true
+  dataset_stats:         true
+  delta_generalization:  false   # restaurants n'est pas cross-domain
+  lr_curve:              true
+  gap_evolution:         true
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 10 — TUNING (Optuna)
 # Séparé de training → zéro écrasement — false pendant dev
 # ──────────────────────────────────────────────────────────────────────────────
 tuning:
-  enabled: false
-  n_trials:
-    bce_focal:   15
-    contrastive: 10
-    triplet:      5
-  timeout:
-    bce_focal:   300
-    contrastive: 240
-    triplet:     150
-  force_loss: bce
-  storage: null
+  enabled:          false
+  n_trials:         50
+  n_startup_trials: 10
+  direction:        maximize
+  storage:          sqlite:///results/restaurants/optuna.db
+  timeout_bce_focal:   300
+  timeout_contrastive: 240
+  timeout_triplet:     150
+  force_loss:       null
   immutable_params:
     - threshold
     - seed
@@ -221,12 +220,13 @@ validation:
   required_sections:
     - global
     - dataset
-    - preprocessing
+    - preprocessor
     - losses
+    - training_defaults
     - metric
     - mlflow
     - results
-    - viz
+    - plots
     - tuning
     - models
   required_models:
@@ -343,28 +343,28 @@ models:
   # MIT L1 : Perceptron, features manuelles, baseline non-neurale
   tfidf:
     training:
-      max_features: 10000
-      analyzer: char_wb
-      ngram_range: [2, 4]
-      hidden_dim: 256
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      vocab_type:   text
+      emb_dim:      0
+      hidden_dim:   256
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: null
-      warmup_epochs: 0
-      warmup_start_lr: 0.0
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          null
+      warmup_epochs:      0
+      warmup_start_lr:    0.0
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -374,29 +374,32 @@ models:
   # MIT L1+L2 : Conv1D, BatchNorm, MaxPool, mix_pool, use_residual
   char_cnn:
     training:
-      hidden_dim: 128
-      num_kernels: 64
+      vocab_type:   char
+      emb_dim:      64
+      hidden_dim:   128
+      num_kernels:  64
       kernel_sizes: [2, 3, 4, 5]
-      pool_type: mix_pool
+      pool_type:    mix_pool
       use_residual: true
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: null
-      warmup_epochs: 3
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          null
+      warmup_epochs:      3
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -406,29 +409,32 @@ models:
   # MIT L1+L2 : idem char_cnn + vocab n-gram
   ngram_cnn:
     training:
-      hidden_dim: 128
-      num_kernels: 64
+      vocab_type:   ngram
+      emb_dim:      128
+      hidden_dim:   128
+      num_kernels:  64
       kernel_sizes: [2, 3, 4, 5]
-      pool_type: mix_pool
+      pool_type:    mix_pool
       use_residual: true
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: null
-      warmup_epochs: 3
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          null
+      warmup_epochs:      3
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -438,29 +444,32 @@ models:
   # MIT L2 : BPTT, PAD mask, CosineAnnealing, Gradient Clipping
   char_lstm:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      pool_type: concat_mean_max
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      vocab_type:   char
+      emb_dim:      64
+      hidden_dim:   128
+      num_layers:   2
+      pool_type:    concat_mean_max
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -470,29 +479,32 @@ models:
   # MIT L2 : idem char_lstm + vocab n-gram
   ngram_lstm:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      pool_type: concat_mean_max
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      vocab_type:   ngram
+      emb_dim:      128
+      hidden_dim:   128
+      num_layers:   2
+      pool_type:    concat_mean_max
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -502,31 +514,34 @@ models:
   # MIT L2 : BiLSTM, R-Drop KL, Gradient Accumulation ×4
   char_bilstm:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      pool_type: concat_mean_max
-      dropout: 0.3
-      learning_rate: 5.0e-4
-      batch_size: 16
+      vocab_type:   char
+      emb_dim:      64
+      hidden_dim:   128
+      num_layers:   2
+      pool_type:    concat_mean_max
+      dropout:      0.3
+      lr:           5.0e-4
+      batch_size:   16
       gradient_accumulation: 4  # batch effectif = 16×4 = 64
-      rdrop_alpha: 0.1
+      rdrop_alpha:  0.1
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-7
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-7
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -536,31 +551,34 @@ models:
   # MIT L2 : idem char_bilstm + vocab n-gram
   ngram_bilstm:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      pool_type: concat_mean_max
-      dropout: 0.3
-      learning_rate: 5.0e-4
-      batch_size: 16
+      vocab_type:   ngram
+      emb_dim:      128
+      hidden_dim:   128
+      num_layers:   2
+      pool_type:    concat_mean_max
+      dropout:      0.3
+      lr:           5.0e-4
+      batch_size:   16
       gradient_accumulation: 4
-      rdrop_alpha: 0.1
+      rdrop_alpha:  0.1
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-7
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-7
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -570,29 +588,33 @@ models:
   # MIT L2 : GRU, variant léger LSTM, compromis efficacité/performance
   ngram_rnn:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      pool_type: concat_mean_max
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
+      vocab_type:   ngram
+      emb_dim:      128
+      hidden_dim:   128
+      num_layers:   2
+      rnn_type:     gru
+      pool_type:    concat_mean_max
+      dropout:      0.3
+      lr:           1.0e-3
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -602,31 +624,34 @@ models:
   # MIT L2 : BiLSTM + Self-Attention QKV, Hard Negative Mining activé
   rnn_attention:
     training:
-      hidden_dim: 128
-      num_layers: 2
-      num_heads: 4
-      pool_type: attention
-      dropout: 0.3
-      learning_rate: 5.0e-4
-      batch_size: 32
+      vocab_type:   char
+      emb_dim:      64
+      hidden_dim:   128
+      num_layers:   2
+      num_heads:    4
+      pool_type:    attention
+      dropout:      0.3
+      lr:           5.0e-4
+      batch_size:   32
       weight_decay: 1.0e-5
-      epochs_bce: 60
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 5
-      warmup_start_lr: 1.0e-6
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      5
+      warmup_start_lr:    1.0e-6
+      gradient_clip:      1.0
       hard_negative_mining: true
       mining_start_epoch: 10
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -636,33 +661,35 @@ models:
   # MIT L2 : Multi-Head Attention, Positional Encoding, BOS/EOS, Warmup long
   char_transformer:
     training:
-      hidden_dim: 128
-      num_heads: 4
-      num_layers: 2
+      vocab_type:      char
+      emb_dim:         128        # = hidden_dim pour TransformerEncoder
+      hidden_dim:      128
+      num_heads:       4          # 128 % 4 = 0 ✅
+      num_layers:      2
       dim_feedforward: 256
-      pool_type: cls_token
-      use_bos_eos: true
-      dropout: 0.3
-      learning_rate: 3.0e-4
-      batch_size: 16
-      weight_decay: 1.0e-4
-      epochs_bce: 60
+      pool_type:       cls_token
+      use_bos_eos:     true
+      dropout:         0.3
+      lr:              3.0e-4
+      batch_size:      16
+      weight_decay:    1.0e-4
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: cosine_warm_restarts
-      T0: 20
-      T_mult: 2
-      warmup_epochs: 10
-      warmup_start_lr: 1.0e-7
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          cosine_warm_restarts
+      cosine_T0:          20
+      cosine_T_mult:      2
+      warmup_epochs:      10
+      warmup_start_lr:    1.0e-7
+      gradient_clip:      1.0
       hard_negative_mining: true
-      mining_start_epoch: 10
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      mining_start_epoch:  10
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
     tuning_best:
       bce_focal:   {}
       contrastive: {}
@@ -672,26 +699,29 @@ models:
   # MIT L1 : Soundex/Metaphone, features symboliques vs neural
   char_phonetic:
     training:
+      vocab_type:       text
+      emb_dim:          0         # features symboliques, pas d'embedding
+      hidden_dim:       128
       phonetic_methods: [soundex, metaphone]
-      hidden_dim: 128
-      dropout: 0.3
-      learning_rate: 1.0e-3
-      batch_size: 32
-      weight_decay: 1.0e-5
-      epochs_bce: 60
+      dropout:          0.3
+      lr:               1.0e-3
+      batch_size:       32
+      weight_decay:     1.0e-5
+      epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet: 40
-      patience_bce: 30
+      epochs_triplet:     40
+      patience_bce:         30
       patience_contrastive: 20
-      patience_triplet: 10
-      scheduler: null
-      warmup_epochs: 0
-      warmup_start_lr: 0.0
-      gradient_clip: 1.0
+      patience_triplet:     10
+      scheduler:          null
+      warmup_epochs:      0
+      warmup_start_lr:    0.0
+      gradient_clip:      1.0
       hard_negative_mining: false
-      confidence_threshold: null    # ← score de certitude prédiction
-      nan_guard: true
-      empty_batch_skip: true
+      confidence_threshold: null
+      nan_guard:          true
+      empty_batch_skip:   true
+      use_bos_eos:        false
     tuning_best:
       bce_focal:   {}
       contrastive: {}
