@@ -1,0 +1,1233 @@
+# ==============================================================================
+#  Fichier    : models/tfidf.py
+#  Rôle       : Encodeur TF-IDF + MLP — Baseline Siamese [16/27]
+#               Premier encodeur — point de référence absolu.
+#               Tout autre modèle DOIT le battre.
+#  Dépend de  : models/base.py     — SiameseBase (forward hérité)
+#               core/config.py     — Config (lecture YAML)
+#               models/base.py     — ModelError
+#               core/trainer.py    — Trainer (boucle epoch + tracker)
+#               core/dataset.py    — DatasetLoader
+#               core/tracker.py    — MLflow + logs + progress bars
+#               core/evaluator.py  — métriques 30 clés
+#  Utilisé par: core/trainer.py, models/__init__.py, main.py
+#  MIT L1     : Feature Engineering TF-IDF char_wb ngram[2,4]
+#               MLP forward (Linear → BN → ReLU → Dropout → Linear)
+#               Backpropagation (loss.backward() via trainer)
+#               BatchNorm1d (normalise activations entre couches)
+#               Dropout 0.3 (régularisation)
+#               Early Stopping (patience par loss via trainer)
+#               Baseline référence (TF-IDF = calibration jury)
+#               Zéro data leakage (fit() sur train UNIQUEMENT)
+#               Reproductibilité seed=42 (reset_parameters)
+#               Stabilité NaN/Inf guard (encode)
+#  MIT L2     : F.normalize(p=2, dim=1) — metric learning L2 sphere
+#               Siamese poids partagés (forward hérité SiameseBase)
+#               Généralisation : tfidf_min_df=2 (ignore termes rares)
+#               Cross-domain : holdout dblp_acm, delta généralisation
+#  STATUT     : ⏳ Phase B — EN COURS
+#  Corrections: C1 — MLP construit lazy dans _build_mlp() après fit()
+#                    (real_vocab_size peut être < max_features)
+#               C2 — _run_holdout() chemin model.pt corrigé (M9 alignement)
+#                    recherche dynamique du meilleur loss via metrics.json
+# ==============================================================================
+
+import os
+import sys
+import pickle
+import logging
+import time
+
+sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from pathlib import Path
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+from models.base import SiameseBase, ModelError
+
+logger = logging.getLogger(__name__)
+
+# MIT L1 — Device : CPU direct, jamais de fonction intermédiaire
+device = torch.device("cpu")
+
+
+def _cfg_prep(config, key: str, default):
+    """Lit une clé preprocessor — compatible Config object et dict brut (tests)."""
+    try:
+        return config.get("preprocessor", key, default)
+    except TypeError:
+        return config.get("preprocessor", {}).get(key, default)
+
+
+def _cfg_train(config, model_name: str, key: str, default):
+    """Lit un hyperparamètre training modèle — compatible Config object et dict brut."""
+    try:
+        return config.get_training(model_name, key, default=default)
+    except (AttributeError, TypeError):
+        return (config.get("models", {})
+                      .get(model_name, {})
+                      .get("training", {})
+                      .get(key, default))
+
+
+# ==============================================================================
+#  CLASSE PRINCIPALE — TFIDFEncoder
+# ==============================================================================
+
+class TFIDFEncoder(SiameseBase):
+    """
+    Encodeur TF-IDF + MLP — Baseline Siamese Network.
+
+    Pipeline encode() :
+      text (str / list[str])
+        → TfidfVectorizer.transform()  [batch, tfidf_vocab_size]   MIT L1 Feature Eng.
+        → np.asarray(todense())        dense float32               stabilité
+        → FloatTensor                  [batch, tfidf_vocab_size]
+        → Linear(vocab → hidden)       réduction dimensionnelle    MIT L1 MLP
+        → BatchNorm1d(hidden)                                       MIT L1 BN
+        → ReLU()                                                    MIT L1 activation
+        → Dropout(dropout_rate)                                     MIT L1 régul.
+        → Linear(hidden → hidden)      projection finale           MIT L1 MLP
+        → F.normalize(p=2, dim=1)      sphère unité               MIT L2 metric
+
+    Le seul modèle avec needs_fit=True :
+      → trainer.py détecte needs_fit et appelle model.fit(train_texts)
+        AVANT la boucle d'entraînement — zéro leakage garanti.
+    """
+
+    def __init__(self, config: dict, model_name: str = "tfidf"):
+        nn.Module.__init__(self)
+
+        # ── Lecture YAML via config — MIT L1 : zéro valeur en dur ─────────
+        # helpers compatibles Config object (trainer réel) et dict brut (tests)
+        self.model_name   = model_name
+        self.vocab_size   = _cfg_prep(config, "tfidf_vocab_size",   10000)
+        self.analyzer     = _cfg_prep(config, "tfidf_analyzer",     "char_wb")
+        self.ngram_range  = tuple(_cfg_prep(config, "tfidf_ngram_range", [2, 4]))
+        self.min_df       = _cfg_prep(config, "tfidf_min_df",       2)
+        self.sublinear_tf = _cfg_prep(config, "tfidf_sublinear_tf", True)
+        self.hidden_dim   = _cfg_train(config, model_name, "hidden_dim",   128)
+        self.dropout_rate = _cfg_train(config, model_name, "dropout",      0.3)
+
+        # ── TfidfVectorizer sklearn — non fitté à l'init ───────────────────
+        # MIT L1 — Feature Engineering :
+        #   analyzer='char_wb'    → sous-chaînes de caractères (word boundary)
+        #   ngram_range=[2,4]     → bi/tri/quadri-grammes de caractères
+        #   min_df=2              → ignore les termes ultra-rares → généralisation
+        #   sublinear_tf=True     → tf = 1+log(tf), compresse les fréquences
+        self._vectorizer = TfidfVectorizer(
+            max_features = self.vocab_size,
+            analyzer     = self.analyzer,
+            ngram_range  = self.ngram_range,
+            min_df       = self.min_df,
+            sublinear_tf = self.sublinear_tf,
+        )
+        self._is_fitted   = False
+        self._real_vocab  = None  # taille réelle après fit() — inconnue à l'init
+
+        # Signal pour core/trainer.py → déclenche l'appel à model.fit()
+        self.needs_fit   = True
+
+        # ── MLP construit APRÈS fit() — taille réelle du vocab inconnue ───
+        # MIT L1 — Perceptron multicouche :
+        #   Linear(real_vocab → hidden) : réduction dimensionnelle TF-IDF → embedding
+        #   BatchNorm1d                  : normalise avant activation (stabilité)
+        #   ReLU                         : non-linéarité
+        #   Dropout                      : régularisation anti-overfit
+        #   Linear(hidden → hidden)      : projection dans l'espace embedding final
+        #
+        # POURQUOI LAZY : max_features=10000 mais le vectorizer sklearn
+        # peut créer MOINS de features si le corpus est petit.
+        # Le premier Linear doit utiliser len(vectorizer.vocabulary_) — la vraie
+        # taille — et non vocab_size (max demandé).
+        # → mlp est None à l'init, construit dans fit() après vectorizer.fit().
+        self.mlp = None  # → construit dans _build_mlp() appelé par fit()
+
+        self.to(device)
+
+    def _build_mlp(self, real_vocab_size: int) -> None:
+        """
+        Construit le MLP avec la vraie taille du vocabulaire TF-IDF.
+        Appelé par fit() après vectorizer.fit() — jamais à l'init.
+
+        MIT L1 — MLP forward pass : real_vocab → hidden_dim → hidden_dim
+        C1 : correction — real_vocab_size != max_features si corpus petit.
+        """
+        self._real_vocab = real_vocab_size
+        self.mlp = nn.Sequential(
+            nn.Linear(real_vocab_size, self.hidden_dim),  # MIT L1 perceptron
+            nn.BatchNorm1d(self.hidden_dim),               # MIT L1 BatchNorm
+            nn.ReLU(),                                     # MIT L1 activation
+            nn.Dropout(self.dropout_rate),                 # MIT L1 Dropout
+            nn.Linear(self.hidden_dim, self.hidden_dim),   # MIT L1 projection
+        ).to(device)
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  forward() — override pour tfidf (texte brut, pas ids)
+    # ──────────────────────────────────────────────────────────────────────────
+    def forward(self, text_a, text_b, *args, **kwargs) -> torch.FloatTensor:
+        """
+        Override forward() de SiameseBase pour accepter du texte brut.
+
+        MIT L2 — Siamese poids partagés :
+          Le même encodeur (self) traite text_a ET text_b
+          → les poids partagés apprennent une notion universelle de similarité
+
+        Retourne P(match) ∈ [0,1] via cosine_similarity + sigmoid.
+        """
+        # MIT L2 — Siamese : même encodeur θ appliqué aux deux entrées
+        emb_a = self.encode(text_a)   # [batch, hidden_dim]
+        emb_b = self.encode(text_b)   # [batch, hidden_dim]
+
+        # MIT L1 — Score : cosine similarity → sigmoid → P(match)
+        cosine = F.cosine_similarity(emb_a, emb_b, dim=1)   # [-1, 1]
+        score  = torch.sigmoid(cosine)                        # [0, 1]
+        return score
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  fit() — MIT L1 : zéro data leakage absolu
+    # ──────────────────────────────────────────────────────────────────────────
+    def fit(self, texts: list) -> None:
+        """
+        Entraîne le TfidfVectorizer sur la liste de textes bruts.
+
+        RÈGLE ABSOLUE R02 : appelé UNIQUEMENT sur les textes train.
+        Jamais sur val. Jamais sur test. Jamais sur dblp_acm.
+
+        MIT L1 — Zéro data leakage :
+          Même philosophie que preprocessor.build_vocab(df_train) :
+          le vocabulaire TF-IDF est construit exclusivement
+          depuis les données d'entraînement.
+
+        Appelé par core/trainer.py AVANT la boucle epoch
+        quand model.needs_fit is True.
+        """
+        if not texts:
+            raise ModelError(
+                "fit() reçoit une liste vide.",
+                hint="Vérifier que le DataLoader train contient des données."
+            )
+
+        # MIT L1 — Feature Engineering : construction du vocabulaire TF-IDF
+        self._vectorizer.fit(texts)
+
+        # C1 — MLP construit avec la VRAIE taille du vocab après fit()
+        # (peut être < max_features si le corpus est petit)
+        vocab_size_reel = len(self._vectorizer.vocabulary_)
+        self._build_mlp(vocab_size_reel)
+        self._is_fitted = True
+        logger.info(
+            f"[tfidf] fit() terminé — {len(texts)} textes — "
+            f"vocab réel : {vocab_size_reel} tokens "
+            f"(max_features={self.vocab_size})"
+        )
+        print(
+            f"  [tfidf] fit() — {len(texts)} textes — "
+            f"vocab : {vocab_size_reel} tokens"
+        )
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  encode() — pipeline complet texte → embedding
+    # ──────────────────────────────────────────────────────────────────────────
+    def encode(self, text, pad_mask=None) -> torch.FloatTensor:
+        """
+        Transforme texte brut en embedding dense L2-normalisé.
+
+        Args:
+            text     : str ou list[str] — texte(s) brut(s)
+            pad_mask : ignoré (TF-IDF opère sur texte, pas sur ids)
+
+        Returns:
+            FloatTensor [batch, hidden_dim] — L2-normalisé (norme ≈ 1.0)
+
+        MIT L1 — Feature Engineering → MLP forward pass
+        MIT L2 — F.normalize(p=2) → metric learning sur sphère unité
+        """
+        # Guard MIT L1 — fit() obligatoire avant encode()
+        if not self._is_fitted:
+            raise ModelError(
+                "encode() appelé avant fit().",
+                hint="Appeler model.fit(train_texts) avant encode(). "
+                     "Le Trainer le fait automatiquement (needs_fit=True)."
+            )
+
+        # Normalisation entrée : str → list[str]
+        if isinstance(text, str):
+            text = [text]
+
+        # MIT L1 — Feature Engineering : TF-IDF transform (matrice sparse)
+        sparse = self._vectorizer.transform(text)
+
+        # np.asarray(todense()) évite le warning numpy.matrix
+        # float32 explicite pour PyTorch
+        dense = np.asarray(sparse.todense(), dtype=np.float32)
+
+        # MIT L1 — Stabilité numérique : guard NaN/Inf
+        if np.isnan(dense).any() or np.isinf(dense).any():
+            raise ModelError(
+                "NaN/Inf détecté dans la sortie TF-IDF.",
+                hint="Vérifier les textes d'entrée (vides ou malformés)."
+            )
+
+        # [batch, vocab_size] → FloatTensor sur CPU
+        x = torch.FloatTensor(dense).to(device)
+
+        # MIT L1 — MLP forward pass (Linear→BN→ReLU→Dropout→Linear)
+        # BatchNorm1d : batch_size=1 en mode eval → pas de crash
+        x = self.mlp(x)   # [batch, hidden_dim]
+
+        # MIT L2 — Metric Learning : L2-normalisation obligatoire
+        # Projection sur la sphère unité → cosine_similarity bien défini
+        # Compatible avec Contrastive Loss et Triplet Loss
+        # norm(emb, p=2, dim=1) = 1.0 pour chaque embedding
+        x = F.normalize(x, p=2, dim=1)
+
+        return x   # [batch, hidden_dim]
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  Persistance du vectorizer sklearn (pickle)
+    # ──────────────────────────────────────────────────────────────────────────
+    def save_fitted_state(self, path: str) -> None:
+        """
+        Sauvegarde le vectorizer sklearn fitté via pickle.
+        torch.save() ne supporte pas les objets sklearn.
+        Les poids MLP entraînés sont dans best_model.pt (via trainer).
+          pkl = { 'vectorizer': ..., 'real_vocab': ..., 'hidden_dim': ... }
+        Utilisé par trainer.py après fit() pour persistance cross-session.
+        """
+        if not self._is_fitted:
+            raise ModelError(
+                "save_fitted_state() appelé avant fit().",
+                hint="Appeler fit() sur train_texts avant de sauvegarder."
+            )
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "vectorizer": self._vectorizer,
+            "real_vocab": self._real_vocab,
+            "hidden_dim": self.hidden_dim,
+        }
+        with open(path, "wb") as f:
+            pickle.dump(payload, f)
+        logger.info(f"[tfidf] vectorizer sauvegardé → {path}")
+        print(f"  [tfidf] vectorizer sauvegardé → {path}")
+
+    def load_fitted_state(self, path: str) -> None:
+        """
+        Charge le vectorizer depuis pkl et reconstruit le MLP (poids aléatoires).
+        Les poids entraînés sont chargés séparément depuis best_model.pt par trainer.
+        MIT L2 — Cross-domain : vocab amazon_google → encode dblp_acm.
+        """
+        path = Path(path)
+        if not path.exists():
+            raise ModelError(
+                f"Fichier vectorizer introuvable : {path}",
+                hint="Lancer d'abord l'entraînement amazon_google (option [3])."
+            )
+        with open(path, "rb") as f:
+            payload = pickle.load(f)
+
+        if isinstance(payload, dict):
+            self._vectorizer = payload["vectorizer"]
+            real_vocab       = payload["real_vocab"]
+        else:
+            # Ancien format : vectorizer seul
+            self._vectorizer = payload
+            real_vocab       = len(self._vectorizer.vocabulary_)
+
+        self._build_mlp(real_vocab)
+        self._is_fitted = True
+        logger.info(f"[tfidf] vectorizer chargé ← {path}")
+        print(f"  [tfidf] vectorizer chargé ← {path}")
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  reset_parameters() — MIT L1 : reproductibilité seed=42
+    # ──────────────────────────────────────────────────────────────────────────
+    def reset_parameters(self, seed: int = 42) -> None:
+        """
+        Réinitialise les poids MLP + recrée le vectorizer vierge.
+
+        MIT L1 — Reproductibilité :
+          même seed → mêmes poids initiaux → runs comparables.
+          Utilisé par Optuna (deepcopy + reset entre trials).
+
+        IMPORTANT : après reset, needs_fit=True → fit() requis à nouveau.
+        """
+        # MIT L1 — Seed pour reproductibilité totale
+        torch.manual_seed(seed)
+
+        # Réinitialise chaque layer du MLP qui supporte reset_parameters
+        if self.mlp is not None:
+            for layer in self.mlp:
+                if hasattr(layer, "reset_parameters"):
+                    layer.reset_parameters()
+
+        # Recrée un vectorizer vierge — doit être refitté
+        self._vectorizer = TfidfVectorizer(
+            max_features = self.vocab_size,
+            analyzer     = self.analyzer,
+            ngram_range  = self.ngram_range,
+            min_df       = self.min_df,
+            sublinear_tf = self.sublinear_tf,
+        )
+        self._is_fitted = False
+        # Si le vocab réel est connu, on reconstruit le MLP avec le seed
+        # (Optuna : deepcopy + reset → même poids initiaux reproductibles)
+        if self._real_vocab is not None:
+            self._build_mlp(self._real_vocab)
+        else:
+            self.mlp = None  # sera construit par fit() → _build_mlp()
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  get_model_info() — pour tracker.py / MLflow
+    # ──────────────────────────────────────────────────────────────────────────
+    def get_model_info(self) -> dict:
+        """
+        Retourne le dict d'information modèle pour MLflow et tracker.py.
+        Logué dans le Parent Run MLflow au démarrage de l'entraînement.
+        """
+        return {
+            "model_name":         self.model_name,
+            "needs_fit":          self.needs_fit,
+            "tfidf_vocab_size":   self.vocab_size,
+            "tfidf_vocab_reel":   self._real_vocab,  # C1 — taille réelle après fit()
+            "tfidf_analyzer":     self.analyzer,
+            "tfidf_ngram_range":  str(self.ngram_range),
+            "tfidf_min_df":       self.min_df,
+            "tfidf_sublinear_tf": self.sublinear_tf,
+            "hidden_dim":         self.hidden_dim,
+            "dropout_rate":       self.dropout_rate,
+            "n_params":           (sum(p.numel() for p in self.mlp.parameters())
+                                   if self.mlp is not None else 0),
+            "mit_l1": (
+                "TF-IDF char_wb ngram[2,4] + MLP(Linear→BN→ReLU→Drop→Linear)"
+                " + Zéro leakage + seed=42"
+            ),
+            "mit_l2": (
+                "F.normalize(p=2) L2 sphere + Siamese poids partagés"
+                " + min_df=2 généralisation"
+            ),
+        }
+
+    # ──────────────────────────────────────────────────────────────────────────
+    #  from_config() — factory classmethod
+    # ──────────────────────────────────────────────────────────────────────────
+    @classmethod
+    def from_config(cls, config: dict, model_name: str = "tfidf"):
+        """
+        Instancie TFIDFEncoder depuis le dict config YAML.
+        MIT L1 : zéro valeur en dur — tout depuis config.get().
+        Utilisé par build_model() et dans les tests.
+        """
+        return cls(config, model_name)
+
+
+# ==============================================================================
+#  FONCTIONS MODULE — interface trainer + main
+# ==============================================================================
+
+def build_model(config: dict) -> TFIDFEncoder:
+    """
+    Factory utilisée par core/trainer.py.
+    Signature standardisée : build_model(config) → nn.Module.
+    """
+    return TFIDFEncoder.from_config(config, "tfidf")
+
+
+def run_tfidf(config, yaml_path: str) -> dict:
+    """
+    Lance l'entraînement complet via core/trainer.py.
+
+    Le Trainer gère TOUT :
+      - model.fit(train_texts) si needs_fit=True       (MIT L1 zéro leakage)
+      - Boucle epoch train/val                          (MIT L1 backprop)
+      - tracker.start/end_parent_run()                  (MLflow Parent Run)
+      - tracker.start/end_child_run()  par loss         (MLflow Child Run)
+      - tracker.log_epoch_detail()     → logs/run_{loss}.log
+      - tracker.log_epoch_progress()   → barre \r console + ETA
+      - tracker.log_batch_progress()   → barre batch \r
+      - tracker.save_run_report()      → run_report.json agrégé
+      - tracker.print_loss_summary()   → tableau console fin loss
+      - evaluator.evaluate()           → dict 30 clés après chaque epoch
+      - model.save_fitted_state()      → pkl vectorizer après fit()
+      - torch.save(best_model.pt)      → meilleur modèle
+
+    Returns:
+        dict { loss_name → dict métriques (30 clés evaluator) }
+    """
+    from core.trainer import Trainer
+    trainer = Trainer(config, build_model, "tfidf", yaml_path)
+    return trainer.run()
+
+
+# ==============================================================================
+#  CLI — UTILITAIRES D'AFFICHAGE
+# ==============================================================================
+
+_W = 64  # largeur console
+
+def _sep(char="═"):
+    return char * _W
+
+def _print_header():
+    print()
+    print(_sep())
+    print("  models/tfidf.py [16/27] — TF-IDF Baseline Siamese")
+    print("  Record Linkage — Yacine Nobicho — Université d'Oran 1")
+    print(f"  {'─' * (_W - 2)}")
+    print("  MIT L1 : Feature Engineering TF-IDF + MLP + Zéro Leakage")
+    print("  MIT L2 : L2-normalize (p=2) + Siamese Network")
+    print(_sep())
+
+def _print_results_table(results: dict, dataset_name: str,
+                          targets: dict = None) -> None:
+    """
+    Tableau Composite/AUC/F1/Recall/Status par loss.
+    Compatible avec le dict retourné par trainer.run().
+    """
+    print()
+    print(_sep())
+    print(f"  RÉSULTATS tfidf — {dataset_name.upper()}")
+    print(_sep())
+
+    col = f"  {'Loss':<15} │ {'Composite':>9} │ {'AUC':>6} │ " \
+          f"{'F1':>6} │ {'Recall':>7} │ Status"
+    divider = f"  {'─'*15}─┼─{'─'*9}─┼─{'─'*6}─┼─" \
+              f"{'─'*6}─┼─{'─'*7}─┼─{'─'*9}"
+    print(col)
+    print(divider)
+
+    best_loss = None
+    best_comp = -1.0
+
+    for loss_name, metrics in results.items():
+        if not isinstance(metrics, dict):
+            continue
+        comp   = metrics.get("composite", 0.0)
+        auc    = metrics.get("auc",       0.0)
+        f1     = metrics.get("f1",        0.0)
+        recall = metrics.get("recall",    0.0)
+        status = metrics.get("status",    "—")
+        # Indicateur visuel ✅/⚠️
+        flag = "✅" if status == "GOOD" else ("❌" if status == "COLLAPSE" else "⚠️ ")
+        print(
+            f"  {loss_name:<15} │ {comp:>9.4f} │ {auc:>6.4f} │ "
+            f"{f1:>6.4f} │ {recall:>7.4f} │ {flag} {status}"
+        )
+        if comp > best_comp:
+            best_comp = comp
+            best_loss = loss_name
+
+    if targets:
+        print(divider)
+        t_c = targets.get("composite", "—")
+        t_a = targets.get("auc",       "—")
+        t_f = targets.get("f1",        "—")
+        t_r = targets.get("recall",    "—")
+        print(
+            f"  {'Seuil cible':<15} │ {f'≥{t_c}':>9} │ {f'≥{t_a}':>6} │ "
+            f"{f'≥{t_f}':>6} │ {f'≥{t_r}':>7} │"
+        )
+
+    print(_sep())
+    if best_loss:
+        print(f"  → Meilleure loss : {best_loss}  (composite = {best_comp:.4f})")
+    print(_sep())
+
+def _print_delta(composite_amazon: float, composite_dblp: float) -> None:
+    """
+    Delta de généralisation cross-domain — MIT L2 argument jury.
+    Thresholds définis dans ARCHITECTURE.md et Methode_travail.md.
+    """
+    delta = composite_dblp - composite_amazon
+    if delta > -0.05:
+        verdict = "✅ EXCELLENT    — modèle généralise très bien"
+    elif delta >= -0.15:
+        verdict = "⚠️  ACCEPTABLE   — légère perte cross-domain"
+    else:
+        verdict = "❌ SURAPPRENTISSAGE — perte trop forte sur amazon"
+
+    print()
+    print(_sep())
+    print("  DELTA GÉNÉRALISATION — MIT L2 Cross-Domain")
+    print(_sep())
+    print(f"  composite amazon_google : {composite_amazon:.4f}")
+    print(f"  composite dblp_acm      : {composite_dblp:.4f}")
+    print(f"  delta                   : {delta:+.4f}")
+    print(f"  verdict                 : {verdict}")
+    print(_sep('─'))
+    print("  Seuils (ARCHITECTURE.md) :")
+    print("    delta > -0.05          : excellent — généralise bien")
+    print("    delta ∈ [-0.15, -0.05] : acceptable")
+    print("    delta < -0.15          : sur-apprentissage domaine source")
+    print(_sep())
+
+def _print_logs_info(dataset_name: str) -> None:
+    """Indique où sont sauvegardés tous les logs du run."""
+    base = f"results/{dataset_name}/tfidf"
+    print()
+    print(_sep('─'))
+    print("  FICHIERS SAUVEGARDÉS par tracker.py :")
+    print(f"  logs/              → {base}/logs/run_bce.log")
+    print(f"                     → {base}/logs/run_focal.log")
+    print(f"                     → {base}/logs/run_contrastive.log")
+    print(f"                     → {base}/logs/run_triplet.log")
+    print(f"  métriques JSON     → {base}/metrics_{{loss}}.json")
+    print(f"  run report         → {base}/run_report.json")
+    print(f"  best model         → {base}/best_model.pt")
+    print(f"  vectorizer pkl     → results/{dataset_name}/cache/tfidf_vectorizer.pkl")
+    print(f"  graphiques         → {base}/plots/*.png  (via viz/plots.py)")
+    print(f"  MLflow             → http://localhost:5000  (experiment: record_linkage_{dataset_name})")
+    print(_sep('─'))
+
+
+# ==============================================================================
+#  CLI — 15 TESTS MIT (T1→T15)
+# ==============================================================================
+
+def _run_tests() -> bool:
+    """
+    15 tests MIT — validés avant tout entraînement.
+    Correspond à Phase C (exécution) de notre méthode de travail.
+
+    Retourne True si tous passent, False sinon.
+    Chaque test affiche [OK] ou [!!] — cohérent avec tous nos fichiers.
+    """
+    print()
+    print(_sep('─'))
+    print("  TESTS T01→T15 — MIT L1 + L2")
+    print(_sep('─'))
+
+    passed = 0
+    failed = 0
+
+    # ── Config minimale pour les tests ──────────────────────────────────────
+    # dropout_rate=0.0 pour rendre encode() déterministe en mode eval
+    cfg = {
+        "preprocessor": {
+            "tfidf_vocab_size":   500,
+            "tfidf_analyzer":     "char_wb",
+            "tfidf_ngram_range":  [2, 3],
+            "tfidf_min_df":       1,
+            "tfidf_sublinear_tf": True,
+        },
+        "models": {
+            "tfidf": {
+                "training": {
+                    "hidden_dim":    64,
+                    "dropout_rate":  0.0,
+                }
+            }
+        },
+    }
+
+    train_texts = [
+        "Pizza Roma via del corso centro",
+        "Burger King Times Square Manhattan",
+        "Sushi Bar Ginza Tokyo Japan",
+        "Le Petit Bistro Paris France",
+        "Tacos El Rey Mexico City",
+        "Indian Palace Curry House London",
+    ]
+    val_texts   = ["New restaurant downtown avenue", "Old spaghetti factory"]
+    test_texts  = ["Completely unseen restaurant text description"]
+
+    def ok(n, msg):
+        nonlocal passed
+        passed += 1
+        print(f"  [T{n:02d}][OK] {msg}")
+
+    def fail(n, msg, err):
+        nonlocal failed
+        failed += 1
+        print(f"  [T{n:02d}][!!] {msg}")
+        print(f"         Erreur : {err}")
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T01 — ModelError héritée correcte (message + hint)
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        err = ModelError("message test", hint="conseil test")
+        assert "message test" in str(err)
+        ok(1, "ModelError héritée — message + hint correct")
+    except Exception as e:
+        fail(1, "ModelError héritée", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T02 — needs_fit=True + _is_fitted=False après __init__
+    # MIT L1 — signal pour trainer.py
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        assert model.needs_fit is True,    "needs_fit devrait être True"
+        assert model._is_fitted is False,  "_is_fitted devrait être False"
+        ok(2, "needs_fit=True + _is_fitted=False après __init__ — MIT L1")
+    except Exception as e:
+        fail(2, "needs_fit initial", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T03 — encode() sans fit() → ModelError (guard MIT L1)
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        raised = False
+        try:
+            model.encode("test text sans fit")
+        except ModelError:
+            raised = True
+        assert raised, "ModelError non levée — guard manquant"
+        ok(3, "encode() sans fit() → ModelError — MIT L1 guard")
+    except Exception as e:
+        fail(3, "guard encode() sans fit()", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T04 — fit() → _is_fitted=True + vectorizer construit
+    # MIT L1 — Zéro leakage : fit sur train UNIQUEMENT
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        assert model._is_fitted is True
+        assert hasattr(model._vectorizer, "vocabulary_")
+        assert len(model._vectorizer.vocabulary_) > 0
+        n_tokens = len(model._vectorizer.vocabulary_)
+        ok(4, f"fit() → _is_fitted=True + {n_tokens} tokens — MIT L1 leakage")
+    except Exception as e:
+        fail(4, "fit() résultat", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T05 — encode() shape [batch, hidden_dim]
+    # MIT L1 — forward pass shape correcte
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            out = model.encode(train_texts[:3])
+        expected = (3, 64)
+        assert out.shape == expected, f"Shape {out.shape} ≠ {expected}"
+        ok(5, f"encode() → Tensor{list(out.shape)} [batch, hidden_dim] — MIT L1")
+    except Exception as e:
+        fail(5, "encode() shape", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T06 — encode() L2-normalisé → norme ≈ 1.0
+    # MIT L2 — Metric Learning : sphère unité obligatoire
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            out   = model.encode(train_texts[:4])
+            norms = torch.norm(out, p=2, dim=1)
+        assert torch.allclose(norms, torch.ones(4), atol=1e-5), \
+            f"Normes : {norms.tolist()}"
+        ok(6, f"L2-normalize → normes≈1.0 {[f'{n:.5f}' for n in norms.tolist()[:2]]} — MIT L2")
+    except Exception as e:
+        fail(6, "L2-normalize", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T07 — forward() score ∈ [0, 1]
+    # MIT L1 — sigmoid final
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            score = model(train_texts[:2], train_texts[2:4])
+        assert score.min() >= 0.0 and score.max() <= 1.0, \
+            f"Score hors [0,1] : {score.tolist()}"
+        ok(7, f"forward() score ∈ [0,1] → {score.tolist()} — MIT L1 sigmoid")
+    except Exception as e:
+        fail(7, "forward() score range", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T08 — texte identique → cosine ≈ 1.0 → sigmoid ≈ 0.731
+    # MIT L1 — Baseline : même texte → même embedding → cosine = 1.0
+    # NOTE : sigmoid(cosine=1.0) = 0.731 — pas > 0.90.
+    # On vérifie cosine ≈ 1.0 (le vrai critère de similarité parfaite).
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        txt = ["Pizza Roma via del corso centro"]
+        with torch.no_grad():
+            emb_a  = model.encode(txt)
+            emb_b  = model.encode(txt)
+            cosine = F.cosine_similarity(emb_a, emb_b).item()
+            score  = torch.sigmoid(torch.tensor(cosine)).item()
+        # Texte identique → embeddings identiques → cosine = 1.0
+        assert cosine > 0.999, f"Cosine identique : {cosine:.6f} ≠ 1.0"
+        assert score  > 0.70,  f"Sigmoid identique : {score:.4f} < 0.70"
+        ok(8, f"cosine identique={cosine:.5f}≈1.0 sigmoid={score:.4f} — MIT L1 baseline")
+    except Exception as e:
+        fail(8, "score texte identique", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T09 — score(identique) > score(différent)
+    # MIT L1 — pouvoir discriminant de l'encodeur
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            e_pizza_1 = model.encode(["Pizza Roma via del corso centro"])
+            e_pizza_2 = model.encode(["Pizza Roma via del corso centro"])
+            e_sushi   = model.encode(["Sushi Bar Ginza Tokyo Japan"])
+            s_same = torch.sigmoid(F.cosine_similarity(e_pizza_1, e_pizza_2)).item()
+            s_diff = torch.sigmoid(F.cosine_similarity(e_pizza_1, e_sushi)).item()
+        assert s_same > s_diff, \
+            f"same={s_same:.4f} ≤ diff={s_diff:.4f} — discriminant insuffisant"
+        ok(9, f"same={s_same:.4f} > diff={s_diff:.4f} — MIT L1 discriminant")
+    except Exception as e:
+        fail(9, "score discriminant", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T10 — reset_parameters(42) → _is_fitted=False
+    # MIT L1 — reproductibilité Optuna (deepcopy + reset)
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        assert model._is_fitted is True
+        model.reset_parameters(42)
+        assert model._is_fitted is False, "_is_fitted devrait être False après reset"
+        ok(10, "reset_parameters(42) → _is_fitted=False — MIT L1 reproductibilité")
+    except Exception as e:
+        fail(10, "reset_parameters → _is_fitted=False", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T11 — reset_parameters(42) × 2 → mêmes poids MLP
+    # MIT L1 — seed=42 → déterminisme total
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)        # MLP construit (vocab réel connu)
+        model.reset_parameters(42)
+        w1 = model.mlp[0].weight.data.clone()
+        model.reset_parameters(42)
+        w2 = model.mlp[0].weight.data.clone()
+        assert torch.allclose(w1, w2), \
+            "Poids différents après même seed — non reproductible"
+        ok(11, "seed=42 × 2 → poids MLP identiques — MIT L1 seed")
+    except Exception as e:
+        fail(11, "reproductibilité seed=42", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T12 — save_fitted_state() / load_fitted_state() → persistent
+    # MIT L1 — persistance vectorizer entre sessions
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        import tempfile
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkl_path = os.path.join(tmp, "cache", "tfidf_vectorizer.pkl")
+            model.save_fitted_state(pkl_path)
+            assert os.path.exists(pkl_path), "Fichier pkl non créé"
+
+            model2 = TFIDFEncoder.from_config(cfg)
+            model2.load_fitted_state(pkl_path)
+            assert model2._is_fitted is True
+
+            # pkl = vectorizer seul (P5) — MLP weights chargés séparément
+            # Simule ce que fait trainer : torch.load(best_model.pt)
+            model2.mlp.load_state_dict(model.mlp.state_dict())
+
+            model.eval(); model2.eval()
+            with torch.no_grad():
+                out1 = model.encode(val_texts)
+                out2 = model2.encode(val_texts)
+            assert torch.allclose(out1, out2, atol=1e-5), \
+                "Sorties différentes après reload pkl + MLP weights"
+        ok(12, "save/load_fitted_state() → vectorizer pkl + MLP reload → sorties ≡")
+    except Exception as e:
+        fail(12, "save/load_fitted_state()", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T13 — encode() strings vides → pas de crash, shape correcte
+    # MIT L1 — stabilité numérique (guard NaN)
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            out = model.encode(["", "   ", "x"])
+        assert out.shape == (3, 64), f"Shape {out.shape} ≠ (3, 64)"
+        assert not torch.isnan(out).any(),  "NaN détecté"
+        assert not torch.isinf(out).any(),  "Inf détecté"
+        ok(13, f"strings vides → shape{list(out.shape)}, zéro NaN/Inf — MIT L1 stabilité")
+    except Exception as e:
+        fail(13, "strings vides stabilité", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T14 — get_model_info() complet (needs_fit + MIT keys)
+    # MIT L1 — informations MLflow tracker
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        info  = model.get_model_info()
+        assert info["needs_fit"]   is True,    "needs_fit absent"
+        assert info["model_name"] == "tfidf",  "model_name incorrect"
+        assert "hidden_dim"   in info,          "hidden_dim absent"
+        assert "n_params"     in info,          "n_params absent"
+        assert "mit_l1"       in info,          "mit_l1 absent"
+        assert "mit_l2"       in info,          "mit_l2 absent"
+        ok(14, f"get_model_info() — {len(info)} clés — needs_fit=True — {info['n_params']} params")
+    except Exception as e:
+        fail(14, "get_model_info()", e)
+
+    # ──────────────────────────────────────────────────────────────────────
+    # T15 — fit(train) → encode(val/test) fonctionne sans crash
+    # MIT L1 — Zéro data leakage : le vectorizer n'a vu que train
+    # Le TF-IDF utilise UNK implicitement pour les tokens inconnus (idf=0)
+    # ──────────────────────────────────────────────────────────────────────
+    try:
+        model = TFIDFEncoder.from_config(cfg)
+        # MIT L1 — fit UNIQUEMENT sur train — règle absolue
+        model.fit(train_texts)
+        model.eval()
+        with torch.no_grad():
+            # Val et test contiennent des textes JAMAIS vus pendant fit()
+            out_val  = model.encode(val_texts)   # textes non vus
+            out_test = model.encode(test_texts)  # texte complètement nouveau
+        assert out_val.shape[1]  == 64, f"Shape val  : {out_val.shape}"
+        assert out_test.shape[1] == 64, f"Shape test : {out_test.shape}"
+        assert not torch.isnan(out_val).any(),  "NaN dans val"
+        assert not torch.isnan(out_test).any(), "NaN dans test"
+        ok(15, "fit(train) → encode(val/test) OK — MIT L1 zéro leakage absolu")
+    except Exception as e:
+        fail(15, "zéro leakage val/test", e)
+
+    # ── Bilan tests ────────────────────────────────────────────────────────
+    print(_sep('─'))
+    total = passed + failed
+    if failed == 0:
+        print(f"  ✅  {passed}/{total} tests passés — tfidf.py validé Phase B")
+        print(f"  → Tu peux lancer l'entraînement [2] restaurants")
+    else:
+        print(f"  ⚠️   {passed}/{total} passés — {failed} échec(s)")
+        print(f"  → Corriger les [!!] avant d'entraîner")
+    print(_sep('─'))
+
+    return failed == 0
+
+
+# ==============================================================================
+#  CLI — ENTRAÎNEMENT
+# ==============================================================================
+
+def _run_training(dataset_name: str) -> dict:
+    """
+    Lance l'entraînement complet via core/trainer.py.
+
+    Le Trainer gère TOUT le tracking (MLflow + logs + progress bars) :
+      tracker.start_parent_run()     → Parent Run MLflow + timer global
+      tracker.log(model_info)        → params dans MLflow
+      Pour chaque loss :
+        tracker.start_child_run()    → Child Run MLflow + timer loss
+        Pour chaque epoch :
+          tracker.log_epoch_progress() → barre \r console + ETA (E13)
+          Pour chaque batch :
+            tracker.log_batch_progress() → barre \r console (E14)
+          evaluator.evaluate()          → dict 30 clés
+          tracker.log_epoch_detail()    → logs/run_{loss}.log (E4)
+        tracker.print_loss_summary()   → tableau console fin loss
+        tracker.end_child_run()        → durée loss + résumé
+        tracker.save_artifacts()       → metrics_{loss}.json + pkl
+      tracker.save_run_report()      → run_report.json agrégé
+      tracker.end_parent_run()       → best loss + decision + durée totale
+
+    Phase C de notre méthode : exécution réelle → lecture résultats → décision.
+    """
+    from core.config import Config
+
+    yaml_map = {
+        "restaurants":   "config/restaurants.yaml",
+        "amazon_google": "config/amazon_google.yaml",
+    }
+
+    if dataset_name not in yaml_map:
+        print(f"  [!!] Dataset inconnu : {dataset_name}")
+        return {}
+
+    yaml_path = yaml_map[dataset_name]
+
+    print()
+    print(_sep())
+    print(f"  ENTRAÎNEMENT tfidf — {dataset_name.upper()}")
+    print(f"  Config    : {yaml_path}")
+    print(f"  MIT L1    : fit(train) → zéro leakage + MLP backprop")
+    print(f"  MIT L2    : L2-normalize + Siamese poids partagés")
+    print(f"  Tracker   : MLflow + logs/run_{{loss}}.log + run_report.json")
+    print(_sep())
+    print("  Démarrage Trainer...")
+
+    t0 = time.time()
+    try:
+        cfg     = Config(dataset_name)
+        results = run_tfidf(cfg, yaml_path)
+
+        elapsed = time.time() - t0
+        targets = {
+            "composite": cfg.get("metric", "targets.composite"),
+            "auc":       cfg.get("metric", "targets.auc"),
+            "f1":        cfg.get("metric", "targets.f1"),
+            "recall":    cfg.get("metric", "targets.recall"),
+        }
+
+        _print_results_table(results, dataset_name, targets)
+        _print_logs_info(dataset_name)
+        print(f"  Durée totale : {elapsed:.1f}s")
+
+        # ── Persistance composite pour delta holdout ───────────────────────
+        if dataset_name == "amazon_google":
+            best_comp = max(
+                (v.get("composite", 0.0) for v in results.values()
+                 if isinstance(v, dict)),
+                default=0.0
+            )
+            comp_cache = Path("results/amazon_google/cache/tfidf_best_composite.txt")
+            comp_cache.parent.mkdir(parents=True, exist_ok=True)
+            comp_cache.write_text(str(best_comp))
+            print(f"  → composite amazon_google sauvegardé : {best_comp:.4f}")
+            print(f"  → Lance [4] pour le holdout dblp_acm (delta MIT L2)")
+
+        return results
+
+    except FileNotFoundError as e:
+        print(f"\n  [!!] Fichier YAML introuvable : {e}")
+        print(f"  → Vérifier que {yaml_path} existe")
+        return {}
+    except Exception as e:
+        print(f"\n  [!!] Erreur entraînement : {e}")
+        import traceback
+        traceback.print_exc()
+        return {}
+
+
+# ==============================================================================
+#  CLI — HOLDOUT DBLP-ACM
+# ==============================================================================
+
+def _run_holdout() -> None:
+    """
+    Évaluation holdout dblp_acm — MIT L2 Généralisation Cross-Domain.
+
+    Principe MIT L2 Cross-Domain (ARCHITECTURE.md) :
+      Modèle entraîné sur restaurants + amazon_google.
+      Testé sur dblp_acm SANS jamais l'avoir vu.
+      → Mesure la vraie capacité de généralisation.
+      → Argument fort pour le jury.
+
+    Flow :
+      1. Vérifie existence pkl + best_model.pt amazon_google
+      2. Charge Config("dblp_acm") — mode holdout, zéro training
+      3. run_tfidf() → trainer détecte holdout → skip boucle epoch
+          → load vectorizer depuis pkl amazon_google
+          → load model weights depuis best_model.pt
+          → evaluate() sur test_loader dblp_acm
+          → tracker log results + delta_generalization
+      4. Affiche delta composite vs amazon_google
+    """
+    pkl_path  = Path("results/amazon_google/cache/tfidf_vectorizer.pkl")
+    comp_path = Path("results/amazon_google/cache/tfidf_best_composite.txt")
+
+    # C2 — recherche dynamique du meilleur loss (M9 : results/.../normal/tfidf/{loss}/model.pt)
+    best_loss = None
+    best_composite = -1.0
+    for loss_name in ["bce", "focal", "contrastive", "triplet"]:
+        metrics_path = Path(f"results/amazon_google/normal/tfidf/{loss_name}/metrics.json")
+        if metrics_path.exists():
+            try:
+                import json as _json
+                with open(metrics_path) as _f:
+                    _m = _json.load(_f)
+                if _m.get("composite", 0.0) > best_composite:
+                    best_composite = _m["composite"]
+                    best_loss = loss_name
+            except Exception:
+                pass
+    mdl_path = (
+        Path(f"results/amazon_google/normal/tfidf/{best_loss}/model.pt")
+        if best_loss else
+        Path("results/amazon_google/normal/tfidf/bce/model.pt")
+    )
+
+    print()
+    print(_sep())
+    print("  HOLDOUT dblp_acm — MIT L2 Cross-Domain Généralisation")
+    print("  Modèle     : entraîné sur amazon_google, jamais vu dblp_acm")
+    print("  Mesure     : delta = composite_dblp - composite_amazon")
+    print(_sep())
+
+    # ── Vérification prérequis ─────────────────────────────────────────────
+    missing = []
+    if not pkl_path.exists():
+        missing.append(str(pkl_path))
+    if not mdl_path.exists():
+        missing.append(str(mdl_path))
+
+    if missing:
+        print("  [!!] Fichiers manquants — lance d'abord option [3] :")
+        for m in missing:
+            print(f"       → {m}")
+        return
+
+    # ── Composite amazon_google pour le delta ─────────────────────────────
+    composite_amazon = 0.0
+    if comp_path.exists():
+        try:
+            composite_amazon = float(comp_path.read_text().strip())
+        except ValueError:
+            pass
+
+    t0 = time.time()
+    try:
+        from core.config import Config
+        cfg     = Config("dblp_acm")
+        results = run_tfidf(cfg, "config/dblp_acm.yaml")
+
+        elapsed = time.time() - t0
+
+        # Meilleur composite dblp_acm (souvent 1 seule "loss" = eval)
+        composite_dblp = max(
+            (v.get("composite", 0.0) for v in results.values()
+             if isinstance(v, dict)),
+            default=0.0
+        )
+
+        targets_holdout = {
+            "composite": 0.70,
+            "auc":       0.73,
+            "f1":        0.68,
+            "recall":    0.65,
+        }
+        _print_results_table(results, "dblp_acm", targets_holdout)
+        _print_delta(composite_amazon, composite_dblp)
+        _print_logs_info("dblp_acm")
+        print(f"  Durée évaluation : {elapsed:.1f}s")
+
+    except FileNotFoundError as e:
+        print(f"\n  [!!] Fichier YAML introuvable : {e}")
+    except Exception as e:
+        print(f"\n  [!!] Erreur holdout : {e}")
+        import traceback
+        traceback.print_exc()
+
+
+# ==============================================================================
+#  CLI — MENU PRINCIPAL
+# ==============================================================================
+
+def main_menu():
+    """
+    Menu interactif CLI — Phase C (exécution & analyse) de notre méthode.
+
+    Cycle Methode_travail.md :
+      Phase A (audit)   → fait ✅
+      Phase B (code)    → fait ✅
+      Phase C (exec)    → CE MENU — on lance, on lit les résultats
+      Phase D (décision)→ après lecture résultats dans ce menu
+      Phase E (commit)  → git commit + PROGRESSION.md + char_cnn.py [17/27]
+
+    Ordre recommandé :
+      [1] Tests → tous [OK] ?
+      [2] Restaurants → rapide, vérifie que ça tourne
+      [3] Amazon Google → entraînement principal, pkl + composite sauvegardés
+      [4] Holdout dblp_acm → delta généralisation MIT L2 → argument jury
+      [0] Quitter → git commit si tous OK
+    """
+    _print_header()
+
+    while True:
+        print()
+        print(_sep('─'))
+        print("  MENU — Que veux-tu faire ?")
+        print(_sep('─'))
+        print("  [1]  Lancer les 15 tests MIT (T01→T15)     ← commencer ici")
+        print("  [2]  Entraîner sur restaurants              (~900 rec, rapide)")
+        print("  [3]  Entraîner sur amazon_google            (~4589 rec, principal)")
+        print("  [4]  Holdout dblp_acm — delta MIT L2        (prérequis : [3])")
+        print("  [0]  Quitter → Phase D décision + git commit")
+        print(_sep('─'))
+        print("  Logs sauvegardés : results/{dataset}/tfidf/logs/run_{loss}.log")
+        print("  MLflow           : http://localhost:5000")
+        print(_sep('─'))
+
+        choice = input("  Choix [0-4] : ").strip()
+
+        if choice == "0":
+            print()
+            print(_sep())
+            print("  Phase D — Décision (Methode_travail.md) :")
+            print("  → Composite ≥ seuil cible ?  (restaurants ≥ 0.82, amazon ≥ 0.75)")
+            print("  → Status = GOOD sur toutes les losses ?")
+            print("  → Gap train/val < 0.10 ?")
+            print("  → Delta généralisation > -0.05 (excellent) ?")
+            print()
+            print("  Si tout OK → Phase E :")
+            print("  git add models/tfidf.py")
+            print('  git commit -m "feat models/tfidf.py [16/27] — TF-IDF baseline FINAL"')
+            print("  → Prochain : models/char_cnn.py [17/27]")
+            print(_sep())
+            break
+
+        elif choice == "1":
+            all_ok = _run_tests()
+            if all_ok:
+                print()
+                print("  → Phase B validée ✅")
+                print("  → Recommandation : lancer [2] restaurants d'abord")
+            else:
+                print()
+                print("  → Corriger les [!!] avant d'entraîner")
+                print("  → Ne pas passer au modèle suivant avec des tests en échec")
+
+        elif choice == "2":
+            results = _run_training("restaurants")
+            if results:
+                print()
+                print("  → Phase C (restaurants) terminée")
+                print("  → Analyser les résultats ci-dessus (Q1→Q10 Methode_travail.md)")
+                print("  → Composite ≥ 0.82 ? AUC ≥ 0.85 ? F1 ≥ 0.80 ?")
+                print("  → Lance [3] amazon_google si satisfait")
+
+        elif choice == "3":
+            results = _run_training("amazon_google")
+            if results:
+                print()
+                print("  → Phase C (amazon_google) terminée")
+                print("  → Composite ≥ 0.75 ? AUC ≥ 0.78 ? F1 ≥ 0.72 ?")
+                print("  → Vectorizer pkl + composite sauvegardés")
+                print("  → Lance [4] pour le holdout dblp_acm (MIT L2)")
+
+        elif choice == "4":
+            _run_holdout()
+            print()
+            print("  → Phase C (holdout) terminée")
+            print("  → Delta > -0.05 ? → excellent, le modèle généralise")
+            print("  → Delta ∈ [-0.15, -0.05] ? → acceptable")
+            print("  → Delta < -0.15 ? → sur-apprentissage du domaine amazon")
+
+        else:
+            print("  [!!] Choix invalide — entrer 0, 1, 2, 3 ou 4")
+
+
+# ==============================================================================
+#  ENTRY POINT
+# ==============================================================================
+
+if __name__ == "__main__":
+    main_menu()
