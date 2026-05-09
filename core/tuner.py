@@ -16,7 +16,7 @@
 #              Convergence (timeout par stratégie depuis YAML)
 #              Cross-domain (holdout dblp_acm → jamais de tuning)
 #  STATUT    : ⏳ EN COURS
-#  CORRECTIONS : —
+#  CORRECTIONS : C1 — _data → _cfg dans _suggest_hyperparams et _apply_best_params (Optuna hyperparams non injectés)
 #
 # ==============================================================================
 #  ÉTAPES INTERNES
@@ -399,7 +399,7 @@ class Tuner:
         """
         Suggère les hyperparamètres selon le modèle et la stratégie.
         MIT L1 — Hyperparameter Tuning : TPE explore l'espace
-        Injecte dans trial_config._data uniquement — zéro effet sur self.config
+        Injecte dans trial_config._cfg uniquement — zéro effet sur self.config
         """
         vocab_type = self.config.get_training(model_name, "vocab_type", "char")
         is_bilstm  = model_name in ("char_bilstm", "ngram_bilstm")
@@ -409,19 +409,19 @@ class Tuner:
         # ── lr — tous les modèles ─────────────────────────────────────────────
         # MIT L1 — Learning Rate : paramètre le plus impactant
         lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
-        trial_config._data["models"][model_name]["training"]["lr"] = lr
+        trial_config._cfg["models"][model_name]["training"]["lr"] = lr
 
         # ── dropout — sauf text ───────────────────────────────────────────────
         # MIT L1 — Dropout : régularisation
         if not is_text:
             dropout = trial.suggest_float("dropout", 0.1, 0.5)
-            trial_config._data["models"][model_name]["training"]["dropout"] = dropout
+            trial_config._cfg["models"][model_name]["training"]["dropout"] = dropout
 
         # ── batch_size ────────────────────────────────────────────────────────
         # MIT L2 — bilstm : grad_accum×4 → batch effectif limité
         batch_choices = [16, 32] if is_bilstm else [16, 32, 64]
         batch_size = trial.suggest_categorical("batch_size", batch_choices)
-        trial_config._data["models"][model_name]["training"]["batch_size"] = batch_size
+        trial_config._cfg["models"][model_name]["training"]["batch_size"] = batch_size
 
         # ── hidden_dim — sauf text ────────────────────────────────────────────
         # MIT L1 — Architecture : dimension embeddings
@@ -435,17 +435,17 @@ class Tuner:
                 hidden_dim = trial.suggest_categorical("hidden_dim", valid_dims)
             else:
                 hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
-            trial_config._data["models"][model_name]["training"]["hidden_dim"] = hidden_dim
+            trial_config._cfg["models"][model_name]["training"]["hidden_dim"] = hidden_dim
 
         # ── margin — contrastive et triplet ───────────────────────────────────
         # MIT L2 — Metric Learning : margin structure l'espace embedding
         if strategy_name == "contrastive":
             margin = trial.suggest_float("margin", 0.5, 2.0)
-            trial_config._data["losses"]["contrastive"]["margin"] = margin
+            trial_config._cfg["losses"]["contrastive"]["margin"] = margin
 
         elif strategy_name == "triplet":
             margin = trial.suggest_float("margin", 0.1, 1.0)
-            trial_config._data["losses"]["triplet"]["margin"] = margin
+            trial_config._cfg["losses"]["triplet"]["margin"] = margin
 
 
     # ==========================================================================
@@ -533,9 +533,9 @@ class Tuner:
                 # margin → losses section
                 strategy = best_params.get("_strategy", "")
                 loss_key = "contrastive" if "contrastive" in strategy else "triplet"
-                target_config._data["losses"][loss_key]["margin"] = value
+                target_config._cfg["losses"][loss_key]["margin"] = value
             else:
-                target_config._data["models"][model_name]["training"][key] = value
+                target_config._cfg["models"][model_name]["training"][key] = value
 
 
     def _tracker_callback(self, study, trial) -> None:
