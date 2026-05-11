@@ -267,11 +267,14 @@ class DatasetLoader:
 
         self._cache_enabled     = cfg.get("preprocessor", "cache.enabled", True)
         self._clear_on_start    = cfg.get("preprocessor", "cache.clear_on_start", False)
-        self._dedup_threshold   = cfg.get("dataset", "dedup.threshold", 0.95)
+        # [C-fix B6] clé YAML correcte : "dedup.jaccard_threshold" (pas "dedup.threshold")
+        self._dedup_threshold   = cfg.get("dataset", "dedup.jaccard_threshold", 0.95)
+        # [C-fix I11] clé "dedup.method" absente du YAML → défaut "jaccard" stable
         self._dedup_method      = cfg.get("dataset", "dedup.method", "jaccard")  # [C1]
         self._pos_neg_ratio     = cfg.get("dataset", "pos_neg_ratio")
         self._semi_hard_cfg     = cfg.get("dataset", "semi_hard_sampling", {})
-        self._num_workers       = cfg.get("training_defaults", "num_workers", 4)
+        # [C-fix B7] num_workers dans section "global" (pas "training_defaults")
+        self._num_workers       = cfg.get("global", "num_workers", 4)
         self._text_columns      = cfg.get("preprocessor", "text_columns", [])
         if not self._text_columns:
             import warnings

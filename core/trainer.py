@@ -178,9 +178,11 @@ class Trainer:
         self.vocab_type = config.get_training(model_name, "vocab_type", default="char")
 
         # Cas spéciaux bilstm
-        self.use_rdrop  = config.get_training(model_name, "use_rdrop",  default=False)
-        self.grad_accum = config.get_training(model_name, "grad_accum", default=1) or 1
-        self.rdrop_alpha= config.get_training(model_name, "rdrop_alpha",default=0.1)
+        # [C-fix B5] use_rdrop activé si rdrop_alpha > 0 (clé "use_rdrop" n'existe pas dans YAML)
+        self.rdrop_alpha= config.get_training(model_name, "rdrop_alpha", default=0.0)
+        self.use_rdrop  = self.rdrop_alpha > 0
+        # [C-fix B4] clé YAML correcte : "gradient_accumulation" (pas "grad_accum")
+        self.grad_accum = config.get_training(model_name, "gradient_accumulation", default=1) or 1
 
         # holdout dblp_acm
         self.is_holdout = config.is_holdout()
@@ -210,17 +212,26 @@ class Trainer:
         )
 
         # MIT L1 — Label smoothing
-        self.label_smooth = config.get(
-            "training_defaults", "label_smoothing", 0.005
-        )
+        # [C-fix I2] label_smoothing lu depuis losses.bce/focal (pas training_defaults)
+        self.label_smooth = config.get("losses", f"bce.label_smoothing",
+                            config.get("training_defaults", "label_smoothing", 0.005))
 
         # MIT L2 — Warmup
-        self.warmup_epochs   = config.get("training_defaults", "warmup_epochs",   5)
-        self.warmup_start_lr = config.get("training_defaults", "warmup_start_lr", 1e-6)
-        self.cosine_T0       = config.get("training_defaults", "cosine_T0",       20)
+        # [C-fix I6] get_training() → valeur par modèle, fallback training_defaults
+        self.warmup_epochs   = config.get_training(model_name, "warmup_epochs",
+                               config.get("training_defaults", "warmup_epochs",   5))
+        self.warmup_start_lr = config.get_training(model_name, "warmup_start_lr",
+                               config.get("training_defaults", "warmup_start_lr", 1e-6))
+        self.cosine_T0       = config.get_training(model_name, "cosine_T0",
+                               config.get("training_defaults", "cosine_T0",       20))
+        # [C-fix B10] cosine_T_mult lu depuis YAML par modèle (était T_mult=1 hardcodé)
+        self.cosine_T_mult   = config.get_training(model_name, "cosine_T_mult",
+                               config.get("training_defaults", "cosine_T_mult",    1))
 
         # MIT L1 — Gradient clipping
-        self.grad_clip = config.get("training_defaults", "grad_clip", 1.0)
+        # [C-fix I1] clé YAML correcte : "gradient_clip" → "gradient_clip" (était "grad_clip")
+        self.grad_clip = config.get_training(model_name, "gradient_clip",
+                         config.get("training_defaults", "gradient_clip", 1.0))
 
 
     # ==========================================================================
@@ -916,10 +927,11 @@ class Trainer:
 
     def _get_scheduler(self, optimizer, epochs_max: int):
         """MIT L2 — CosineAnnealingWarmRestarts après warmup"""
+        # [C-fix B10] T_mult lu depuis config (cosine_T_mult dans YAML, était hardcodé à 1)
         return torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
             optimizer,
             T_0=self.cosine_T0,
-            T_mult=1
+            T_mult=self.cosine_T_mult,
         )
 
 

@@ -71,10 +71,12 @@ from core.config import Config
 _VALID_LOSSES   = ["bce", "focal", "contrastive", "triplet"]
 _VALID_STATUSES = ["GOOD", "OVERFIT", "UNDERFIT", "COLLAPSE"]
 
-# TITLE MIT L1 — Composite = pondération fixe Architecture.md (jamais modifiable)
-_COMPOSITE_W_AUC = 0.40
-_COMPOSITE_W_F1  = 0.40
-_COMPOSITE_W_REC = 0.20
+# TITLE MIT L1 — Composite = pondération fixe Architecture.md
+# [C-fix I4] Constantes module-level conservées comme fallback uniquement.
+# Les poids réels sont lus depuis YAML metric.composite_weights dans __init__()
+_COMPOSITE_W_AUC = 0.40   # fallback si YAML absent
+_COMPOSITE_W_F1  = 0.40   # fallback si YAML absent
+_COMPOSITE_W_REC = 0.20   # fallback si YAML absent
 
 # TITLE MIT L2 — Convergence : seuils de détection vitesse (Methode_travail.md)
 _CONV_FAST      = 20    # best_epoch < 20  → convergence trop rapide (LR trop forte ?)
@@ -123,6 +125,16 @@ class Evaluator:
         self._target_auc:       float = self._cfg.get("metric", "targets.auc",       default=0.85)
         self._target_f1:        float = self._cfg.get("metric", "targets.f1",        default=0.80)
         self._target_recall:    float = self._cfg.get("metric", "targets.recall",    default=0.75)
+
+        # [C-fix I4] Poids composite lus depuis YAML metric.composite_weights
+        self._w_auc: float = self._cfg.get("metric", "composite_weights.auc",    default=_COMPOSITE_W_AUC)
+        self._w_f1:  float = self._cfg.get("metric", "composite_weights.f1",     default=_COMPOSITE_W_F1)
+        self._w_rec: float = self._cfg.get("metric", "composite_weights.recall", default=_COMPOSITE_W_REC)
+
+        # [C-fix I5] Seuils collapse lus depuis YAML metric.collapse_detection
+        self._collapse_f1_min:        float = self._cfg.get("metric", "collapse_detection.f1_min",        default=0.05)
+        self._collapse_auc_min:       float = self._cfg.get("metric", "collapse_detection.auc_min",       default=0.55)
+        self._collapse_composite_min: float = self._cfg.get("metric", "collapse_detection.composite_min", default=0.30)
 
         # Logger — propagate=False (même pattern que tracker.py)
         self._logger = logging.getLogger(f"evaluator.{self._cfg.dataset_name}")
@@ -290,10 +302,11 @@ class Evaluator:
         TITLE MIT L1 — Composite = 0.40×AUC + 0.40×F1 + 0.20×Recall
         Pondération fixe — Architecture.md — jamais modifiable.
         """
+        # [C-fix I4] utilise poids lus depuis YAML (self._w_*) pas les constantes globales
         return round(
-            _COMPOSITE_W_AUC * auc +
-            _COMPOSITE_W_F1  * f1  +
-            _COMPOSITE_W_REC * recall,
+            self._w_auc * auc +
+            self._w_f1  * f1  +
+            self._w_rec * recall,
             6
         )
 
@@ -321,7 +334,8 @@ class Evaluator:
         Note : gap=None si dblpacm holdout → OVERFIT non applicable
         """
         # COLLAPSE — priorité absolue
-        if f1 < 0.05 or auc < 0.55 or composite < 0.30:
+        # [C-fix I5] seuils lus depuis YAML collapse_detection (pas hardcodés)
+        if f1 < self._collapse_f1_min or auc < self._collapse_auc_min or composite < self._collapse_composite_min:
             return "COLLAPSE"
 
         # OVERFIT — gap_max depuis YAML (None si dblpacm = holdout)

@@ -110,6 +110,8 @@ import functools
 from pathlib import Path
 
 import optuna
+import optuna.importance
+import optuna.trial
 from optuna.samplers import TPESampler
 from optuna.pruners  import MedianPruner
 from optuna.exceptions import TrialPruned
@@ -282,8 +284,9 @@ class Tuner:
         # Callback tracker
         callback = functools.partial(self._tracker_callback)
 
-        # Start tracker
-        self.tracker.start_optuna(strategy_name, self.n_trials)
+        # [C-fix B1] start_optuna requiert 4 args : strategy, n_trials, timeout, search_space
+        search_space = self._build_search_space(strategy_name, model_name)
+        self.tracker.start_optuna(strategy_name, self.n_trials, timeout, search_space)
 
         # Objective avec partial pour passer les args
         objective = functools.partial(
@@ -308,8 +311,35 @@ class Tuner:
                 "Vérifier que le modèle s'entraîne correctement sur restaurants d'abord"
             )
 
-        # End tracker
-        self.tracker.end_optuna(study)
+        # [C-fix B2] end_optuna requiert (best_trial:dict, importance:dict, strategy:str, n_pruned:int)
+        # Extraire les infos depuis l'objet study Optuna
+        try:
+            best_trial_obj = study.best_trial
+            best_trial_data = {
+                "trial_n":   best_trial_obj.number,
+                "composite": best_trial_obj.value or 0.0,
+                "auc":       best_trial_obj.user_attrs.get("auc", 0.0),
+                "f1":        best_trial_obj.user_attrs.get("f1", 0.0),
+                "precision": best_trial_obj.user_attrs.get("precision", 0.0),
+                "recall":    best_trial_obj.user_attrs.get("recall", 0.0),
+                "accuracy":  best_trial_obj.user_attrs.get("accuracy", 0.0),
+                "gap":       best_trial_obj.user_attrs.get("gap", 0.0),
+                "params":    best_trial_obj.params,
+            }
+        except ValueError:
+            best_trial_data = {"trial_n": -1, "composite": 0.0, "params": {}}
+
+        n_pruned = sum(
+            1 for t in study.trials
+            if t.state == optuna.trial.TrialState.PRUNED
+        )
+        # importance via fANOVA (optionnel — peut échouer si peu de trials)
+        try:
+            importance = optuna.importance.get_param_importances(study)
+        except Exception:
+            importance = None
+
+        self.tracker.end_optuna(best_trial_data, importance, strategy_name, n_pruned)
 
         # Sauvegarde best params
         try:
@@ -457,7 +487,8 @@ class Tuner:
         Retourne les stratégies à tester.
         force_loss dans YAML → réduit à 1 stratégie.
         """
-        force_loss = self.config.get_training(model_name, "force_loss", None)
+        # [C-fix I7] force_loss dans section "tuning" du YAML (pas dans models.training)
+        force_loss = self.config.get("tuning", "force_loss", None)
 
         if force_loss is not None and force_loss in self.LOSS_TO_STRATEGY:
             strategy = self.LOSS_TO_STRATEGY[force_loss]
@@ -542,6 +573,7 @@ class Tuner:
         """
         Callback Optuna — appelé après chaque trial.
         Transmet progression au tracker.
+        [C-fix B3] log_trial_progress requiert 7 args extraits depuis trial/study
         """
         try:
             is_best = (
@@ -551,7 +583,58 @@ class Tuner:
         except ValueError:
             is_best = False
 
-        self.tracker.log_trial_progress(trial, study, is_best)
+        # Extraire les données depuis les objets Optuna
+        trial_n     = trial.number
+        n_trials    = self.n_trials
+        elapsed     = (
+            (trial.datetime_complete - trial.datetime_start).total_seconds()
+            if trial.datetime_complete and trial.datetime_start else 0.0
+        )
+        try:
+            best_so_far = study.best_value or 0.0
+        except ValueError:
+            best_so_far = 0.0
+
+        metrics = {
+            "composite": trial.value or 0.0,
+            "auc":       trial.user_attrs.get("auc", 0.0),
+            "f1":        trial.user_attrs.get("f1", 0.0),
+            "precision": trial.user_attrs.get("precision", 0.0),
+            "gap":       trial.user_attrs.get("gap", 0.0),
+            "status":    trial.user_attrs.get("status", "N/A"),
+        }
+        params = trial.params if trial.params else {}
+
+        self.tracker.log_trial_progress(
+            trial_n=trial_n,
+            n_trials=n_trials,
+            metrics=metrics,
+            params=params,
+            is_best=is_best,
+            elapsed=elapsed,
+            best_so_far=best_so_far,
+        )
+
+    def _build_search_space(self, strategy_name: str, model_name: str) -> dict:
+        """
+        Construit le dict espace de recherche pour l'affichage tracker.
+        Cohérent avec _suggest_hyperparams() — même paramètres.
+        """
+        vocab_type = self.config.get_training(model_name, "vocab_type", "char")
+        is_text    = vocab_type == "text"
+        is_bilstm  = model_name in ("char_bilstm", "ngram_bilstm")
+
+        space = {"lr": "[1e-4 → 1e-2] log"}
+        if not is_text:
+            space["dropout"]    = "[0.1 → 0.5]"
+            space["hidden_dim"] = "[64, 128, 256]"
+        batch_choices = "[16, 32]" if is_bilstm else "[16, 32, 64]"
+        space["batch_size"] = batch_choices
+        if strategy_name == "contrastive":
+            space["margin"] = "[0.5 → 2.0]"
+        elif strategy_name == "triplet":
+            space["margin"] = "[0.1 → 1.0]"
+        return space
 
 
 # ==============================================================================

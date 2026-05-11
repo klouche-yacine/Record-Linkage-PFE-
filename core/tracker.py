@@ -175,8 +175,11 @@ class Tracker:
             logger.addHandler(ch)
 
         # Handler fichier — results/{dataset}/run.log (E2/C2)
-        log_dir = Path(self._cfg.get("results", "normal_dir", default=f"results/{self._dataset}/normal"))
-        log_dir = log_dir.parent
+        # [C-fix I8] run.log toujours dans results/{dataset}/ (pas mode-specific)
+        # C'est le log global du dataset, pas du mode normal/tuned
+        log_dir = Path(self._cfg.get("results", f"{self._mode}_dir",
+                       default=f"results/{self._dataset}/{self._mode}"))
+        log_dir = log_dir.parent  # remonte de normal/ ou tuned/ vers results/{dataset}/
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "run.log"
 
@@ -217,9 +220,12 @@ class Tracker:
             run_id (str) — ID unique MLflow du parent run
         """
         # E11 — timer global + affichage START
+        # [C-fix I9] epochs_focal n'existe pas dans YAML → utiliser bce/contrastive/triplet
         self._global_start = time.time()
+        _epoch_keys = {"bce": "epochs_bce", "focal": "epochs_bce",
+                       "contrastive": "epochs_contrastive", "triplet": "epochs_triplet"}
         n_epochs = sum(
-            self._cfg.get("training_defaults", f"epochs_{l}", default=60)
+            self._cfg.get("training_defaults", _epoch_keys[l], default=60)
             for l in _VALID_LOSSES
         )
         if _COLORAMA:
