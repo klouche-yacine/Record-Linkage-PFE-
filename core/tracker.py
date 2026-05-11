@@ -498,10 +498,10 @@ class Tracker:
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
         """Console propre fin de chaque loss. (E6)"""
-        comp = metrics.get("composite", 0)
-        auc  = metrics.get("auc", 0)
-        f1   = metrics.get("f1", 0)
-        gap  = metrics.get("gap", 0)
+        comp = metrics.get("composite", 0) or 0
+        auc  = metrics.get("auc", 0) or 0
+        f1   = metrics.get("f1", 0) or 0
+        gap  = metrics.get("gap") or 0   # or 0 guard — None en holdout (pas de train)
         stat = metrics.get("status", "N/A")
         best = metrics.get("best_epoch", "N/A")
 
@@ -575,8 +575,8 @@ class Tracker:
         pct  = int(epoch / epoch_max * 100)
         eta  = self._compute_eta(elapsed, epoch, epoch_max)
         best = " ★" if is_best else "  "
-        gap  = metrics.get("gap", 0)
-        comp = metrics.get("composite_val", 0)
+        gap  = metrics.get("gap", 0) or 0
+        comp = metrics.get("composite_val", 0) or metrics.get("composite", 0) or 0
         stat = metrics.get("status", "")
 
         if _COLORAMA:
@@ -901,27 +901,55 @@ class Tracker:
         Écrit bloc epoch complet dans run_{loss}.log + marqueur ★ BEST. (E4)
         Fichier UNIQUEMENT — pas de console (log_epoch_progress gère la console).
         MIT L1 — Empirical evaluation : trace complète par epoch dans fichier.
+
+        C11 — Dual format :
+          1. Texte lisible (debug humain)
+          2. JSON line parseable par viz/plots.py _load_log()
         """
         if self._loss_log_fh is None:
             return
 
         best_marker = "  ★ BEST" if is_best else ""
-        comp   = metrics.get("composite", 0)
-        auc    = metrics.get("auc", 0)
-        f1     = metrics.get("f1", 0)
-        recall = metrics.get("recall", 0)
-        prec   = metrics.get("precision", 0)
-        gap    = metrics.get("gap", 0)
-        status = metrics.get("status", "N/A")
-        loss_v = metrics.get("loss_val", 0)
+        comp        = metrics.get("composite", 0) or 0
+        auc         = metrics.get("auc", 0) or 0
+        f1          = metrics.get("f1", 0) or 0
+        recall      = metrics.get("recall", 0) or 0
+        prec        = metrics.get("precision", 0) or 0
+        gap         = metrics.get("gap", 0) or 0
+        status      = metrics.get("status", "N/A") or "N/A"
+        loss_v      = metrics.get("loss_val",   0) or 0
+        loss_t      = metrics.get("loss_train", 0) or 0
+        lr_cur      = metrics.get("lr_current", 0) or 0
+        comp_train  = metrics.get("train_composite", comp) or comp   # proxy si absent
 
+        # ── 1. Bloc texte lisible ────────────────────────────────────────────
         line = (
             f"  E{epoch:>3}/{epoch_max}{best_marker}\n"
             f"    composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}"
             f"  recall={recall:.4f}  precision={prec:.4f}\n"
-            f"    gap={gap:.4f}  status={status}  loss_val={loss_v:.4f}\n"
+            f"    gap={gap:.4f}  status={status}"
+            f"  loss_train={loss_t:.4f}  loss_val={loss_v:.4f}  lr={lr_cur:.2e}\n"
         )
         self._write_loss_log(line)
+
+        # ── 2. JSON line (parseable par viz/plots.py _load_log()) ───────────
+        import json as _json
+        json_record = {
+            "epoch":           epoch,
+            "train_loss":      loss_t,
+            "val_loss":        loss_v,
+            "train_composite": comp_train,
+            "composite":       comp,
+            "auc":             auc,
+            "f1":              f1,
+            "recall":          recall,
+            "precision":       prec,
+            "gap":             gap,
+            "status":          status,
+            "lr":              lr_cur,
+            "is_best":         is_best,
+        }
+        self._write_loss_log(_json.dumps(json_record) + "\n")
 
     def _write_loss_log(self, msg: str) -> None:
         """Écrit une ligne dans le fichier log dédié loss courant. (E3)"""
@@ -929,6 +957,86 @@ class Tracker:
             return
         self._loss_log_fh.write(msg)
         self._loss_log_fh.flush()
+
+    def _write_holdout_log(
+        self,
+        loss_name: str,
+        metrics: dict,
+        model_path: str,
+        amazon_composite: float = None,
+        delta: float = None,
+    ) -> None:
+        """
+        C11 — Écrit un résumé détaillé dans run_{loss}.log pour le holdout.
+        Le holdout n'a pas de boucle epoch → le log serait vide sans ce bloc.
+        """
+        if self._loss_log_fh is None:
+            return
+
+        import json as _json
+
+        comp   = metrics.get("composite", 0) or 0
+        auc    = metrics.get("auc",       0) or 0
+        f1     = metrics.get("f1",        0) or 0
+        rec    = metrics.get("recall",    0) or 0
+        prec   = metrics.get("precision", 0) or 0
+        acc    = metrics.get("accuracy",  0) or 0
+        tp     = metrics.get("tp", 0)
+        tn     = metrics.get("tn", 0)
+        fp     = metrics.get("fp", 0)
+        fn     = metrics.get("fn", 0)
+        n_samp = metrics.get("n_samples", 0)
+        hcfp   = metrics.get("n_high_confidence_fp", 0)
+        hcfn   = metrics.get("n_high_confidence_fn", 0)
+        near   = metrics.get("near_miss_range", "n/a")
+        thr    = metrics.get("threshold", 0.8)
+
+        # ── Bloc texte lisible ───────────────────────────────────────────────
+        sep = "─" * 64
+        self._write_loss_log(
+            f"\n  HOLDOUT EVALUATION — {loss_name}\n"
+            f"  Modèle chargé  : {model_path}\n"
+            f"  {sep}\n"
+            f"  Métriques test ({n_samp} paires, threshold={thr})\n"
+            f"    composite = {comp:.4f}   AUC = {auc:.4f}   F1 = {f1:.4f}\n"
+            f"    recall    = {rec:.4f}   precision = {prec:.4f}   accuracy = {acc:.4f}\n"
+            f"  Matrice de confusion :\n"
+            f"    TP={tp}  TN={tn}  FP={fp}  FN={fn}\n"
+            f"  Erreurs haute confiance :\n"
+            f"    FP haute conf = {hcfp}  |  FN haute conf = {hcfn}\n"
+            f"    Near-misses : {near}\n"
+        )
+        if amazon_composite is not None and delta is not None:
+            verdict = (
+                "EXCELLENT (généralise très bien)"   if delta > -0.05  else
+                "ACCEPTABLE (légère dégradation)"    if delta > -0.15  else
+                "SURAPPRENTISSAGE domaine source"
+            )
+            self._write_loss_log(
+                f"  {sep}\n"
+                f"  DELTA MIT L2 — Généralisation cross-domain\n"
+                f"    composite amazon_google = {amazon_composite:.4f}\n"
+                f"    composite dblp_acm      = {comp:.4f}\n"
+                f"    delta                   = {delta:+.4f}  → {verdict}\n"
+            )
+        self._write_loss_log(f"  {sep}\n\n")
+
+        # ── JSON line pour viz/plots.py G13 ─────────────────────────────────
+        json_record = {
+            "holdout":         True,
+            "loss_name":       loss_name,
+            "composite":       comp,
+            "auc":             auc,
+            "f1":              f1,
+            "recall":          rec,
+            "precision":       prec,
+            "accuracy":        acc,
+            "tp": tp, "tn": tn, "fp": fp, "fn": fn,
+            "n_samples":       n_samp,
+            "delta":           delta,
+            "amazon_composite": amazon_composite,
+        }
+        self._write_loss_log(_json.dumps(json_record) + "\n")
 
     def _close_loss_log(self) -> None:
         """Ferme le fichier log dédié loss et remet le handle à None. (E3)"""

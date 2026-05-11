@@ -494,8 +494,14 @@ class Plotter:
             return
 
         metrics    = self._load_metrics(loss_name) or {}
-        best_info  = metrics.get("best_threshold_info", {})
-        best_t     = best_info.get("threshold", None) if best_info else None
+        best_info  = metrics.get("best_threshold_info", None)
+        # best_threshold_info peut être un float (evaluator v1) ou un dict
+        if isinstance(best_info, dict):
+            best_t = best_info.get("threshold", None)
+        elif isinstance(best_info, (int, float)):
+            best_t = float(best_info)
+        else:
+            best_t = None
 
         thresholds  = np.arange(0.0, 1.01, 0.01)
         f1_scores, precisions, recalls = [], [], []
@@ -998,11 +1004,14 @@ class Plotter:
     # ==========================================================================
 
     def _load_metrics(self, loss_name: str) -> dict | None:
-        """Charge metrics_{loss}.json — None si absent"""
+        """
+        Charge metrics.json — None si absent.
+        C11 — trainer sauvegarde metrics.json (pas metrics_{loss}.json)
+        """
         path = self.config.get_output_dir(
             self.model_name, loss_name, mode=self.mode
         )
-        json_path = Path(path) / f"metrics_{loss_name}.json"
+        json_path = Path(path) / "metrics.json"
         if not json_path.exists():
             logger.warning(f"[Plotter] {json_path} absent — skip")
             return None
@@ -1028,13 +1037,13 @@ class Plotter:
 
     def _load_log(self, loss_name: str) -> list:
         """
-        Charge run_{loss}.log → liste de dicts par epoch
-        Retourne [] si absent
+        Charge run_{loss}.log → liste de dicts par epoch (JSON Lines).
+        Le log est dans results/{dataset}/{mode}/logs/run_{loss}.log
+        (écrit par tracker._open_loss_log, format dual texte+JSON depuis C11).
+        Retourne [] si absent ou vide.
         """
-        path = self.config.get_output_dir(
-            self.model_name, loss_name, mode=self.mode
-        )
-        log_path = Path(path) / f"run_{loss_name}.log"
+        # C11 — chemin correct via get_logs_dir() (était get_output_dir → mauvais dir)
+        log_path = self.config.get_logs_dir(mode=self.mode) / f"run_{loss_name}.log"
         if not log_path.exists():
             logger.warning(f"[Plotter] {log_path} absent — skip")
             return []
@@ -1046,7 +1055,10 @@ class Plotter:
                 if not line:
                     continue
                 try:
-                    data.append(json.loads(line))
+                    d = json.loads(line)
+                    # Ne garder que les enregistrements epoch (pas les holdout JSON)
+                    if "epoch" in d and not d.get("holdout", False):
+                        data.append(d)
                 except json.JSONDecodeError:
                     continue
         return data

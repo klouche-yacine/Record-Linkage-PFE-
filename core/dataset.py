@@ -95,6 +95,7 @@
 #  STATUT    : ✅ COMPLET — v1.1
 #  Version   : 1.1
 #  Créé le   : 06 Mai 2026
+#  CORRECTIONS: C7 — UserWarning si preprocessor.text_columns absent du YAML
 # ==============================================================================
 
 import os
@@ -264,14 +265,23 @@ class DatasetLoader:
         np.random.seed(cfg.seed)
         torch.manual_seed(cfg.seed)
 
-        self._cache_enabled     = cfg.get("preprocessing", "cache.enabled", True)
-        self._clear_on_start    = cfg.get("preprocessing", "cache.clear_on_start", False)
+        self._cache_enabled     = cfg.get("preprocessor", "cache.enabled", True)
+        self._clear_on_start    = cfg.get("preprocessor", "cache.clear_on_start", False)
         self._dedup_threshold   = cfg.get("dataset", "dedup.threshold", 0.95)
         self._dedup_method      = cfg.get("dataset", "dedup.method", "jaccard")  # [C1]
         self._pos_neg_ratio     = cfg.get("dataset", "pos_neg_ratio")
         self._semi_hard_cfg     = cfg.get("dataset", "semi_hard_sampling", {})
         self._num_workers       = cfg.get("training_defaults", "num_workers", 4)
-        self._text_columns      = cfg.get("preprocessing", "text_columns", [])
+        self._text_columns      = cfg.get("preprocessor", "text_columns", [])
+        if not self._text_columns:
+            import warnings
+            warnings.warn(
+                f"[DatasetLoader] 'preprocessor.text_columns' absent du YAML "
+                f"→ fallback sur toutes les colonnes non-internes. "
+                f"Vérifier {cfg.dataset_name}.yaml",
+                UserWarning,
+                stacklevel=2,
+            )
 
         # Compteurs pour get_stats()
         self._n_train_pairs  = 0
@@ -479,8 +489,21 @@ class DatasetLoader:
         clusters    = df[cluster_col].values
 
         # StratifiedShuffleSplit train vs rest
-        sss1 = StratifiedShuffleSplit(n_splits=1, test_size=(1 - train_ratio), random_state=self._cfg.seed)
-        train_idx, rest_idx = next(sss1.split(df, clusters))
+        # Fallback simple shuffle si clusters singletons (restaurants)
+        try:
+            sss1 = StratifiedShuffleSplit(n_splits=1, test_size=(1 - train_ratio), random_state=self._cfg.seed)
+            train_idx, rest_idx = next(sss1.split(df, clusters))
+        except ValueError:
+            # Trop de classes singletons → split simple avec seed
+            rng = np.random.default_rng(self._cfg.seed)
+            idx = rng.permutation(len(df)).tolist()
+            n_train = int(len(df) * train_ratio)
+            train_idx = idx[:n_train]
+            rest_idx  = idx[n_train:]
+            logger.warning(
+                f"[{self._cfg.dataset_name}] StratifiedShuffleSplit impossible "
+                f"(clusters singletons) → shuffle simple seed={self._cfg.seed}"
+            )
 
         df_train = df.iloc[train_idx].reset_index(drop=True)
         df_rest  = df.iloc[rest_idx].reset_index(drop=True)
@@ -1116,9 +1139,9 @@ if __name__ == "__main__":
         seed         = 42
         def get(self, section, key=None, default=None):
             defaults = {
-                ("preprocessing","cache.enabled"):       True,
-                ("preprocessing","cache.clear_on_start"):False,
-                ("preprocessing","text_columns"):        ["name","address","city","phone","category"],
+                ("preprocessor","cache.enabled"):       True,
+                ("preprocessor","cache.clear_on_start"):False,
+                ("preprocessor","text_columns"):        ["name","address","city","phone","category"],
                 ("dataset","dedup.threshold"):           0.95,
                 ("dataset","dedup.method"):              "jaccard",
                 ("dataset","pos_neg_ratio"):             1.0,

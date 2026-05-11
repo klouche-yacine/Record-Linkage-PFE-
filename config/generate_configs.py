@@ -8,6 +8,7 @@
 #  Usage      : python config/generate_configs.py
 #               python config/generate_configs.py --fix   ← mode verbose
 #  STATUT     : ✅ COMPLET
+#  CORRECTIONS: C4 — REQUIRED_TRAINING_KEYS : "learning_rate" → "lr" (clé YAML réelle)
 # ==============================================================================
 
 import yaml
@@ -59,7 +60,7 @@ CROSS_YAML_IDENTICAL = [
 
 # Clés obligatoires dans chaque bloc training
 REQUIRED_TRAINING_KEYS = [
-    "dropout", "learning_rate", "batch_size", "weight_decay",
+    "dropout", "lr", "batch_size", "weight_decay",
     "epochs_bce", "epochs_contrastive", "epochs_triplet",
     "patience_bce", "patience_contrastive", "patience_triplet",
     "gradient_clip", "warmup_epochs", "warmup_start_lr",

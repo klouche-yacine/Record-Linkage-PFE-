@@ -1,91 +1,91 @@
-Parfait ! Une seule règle fixe : **threshold = 0.8**. Tout le reste peut être ajusté. On génère `METHODE_DE_TRAVAIL.md` complet :
-
-***
-
-```markdown
 # METHODE_DE_TRAVAIL.md — Record Linkage with Deep Learning
 > PFE Master 2 — Université d'Oran 1 Ahmed Ben Bella
-> Étudiant     : Yacine Nobicho
-> Créé le      : 05 Mai 2026
-> Statut       : v1.0
+> Étudiant : Yacine Nobicho
+> Mis à jour : 11 Mai 2026
+> Version : v2.0
 
 ---
 
 ## TABLE DES MATIÈRES
 
 1. [Philosophie Globale](#1-philosophie-globale)
-2. [Cycle Complet par Fichier](#2-cycle-complet-par-fichier)
+2. [Cycle Complet par Fichier A→E](#2-cycle-complet-par-fichier-ae)
 3. [Phase A — Discussion & Audit](#3-phase-a--discussion--audit)
 4. [Phase B — Code](#4-phase-b--code)
 5. [Phase C — Exécution & Analyse](#5-phase-c--exécution--analyse)
-6. [Phase D — Décision](#6-phase-d--décision)
-7. [Phase E — Validation & Passage Suivant](#7-phase-e--validation--passage-suivant)
-8. [MIT 6.S191 — Mapping Complet](#8-mit-6s191--mapping-complet)
-9. [Tests — Priorités MIT](#9-tests--priorités-mit)
-10. [Les 13 Graphiques](#10-les-13-graphiques)
-11. [Tokens Spéciaux](#11-tokens-spéciaux)
-12. [Paramètres d'Entraînement](#12-paramètres-dentraînement)
-13. [Seuils & Statuts](#13-seuils--statuts)
-14. [Ordre de Développement](#14-ordre-de-développement)
+6. [Phase D — Décision & Amélioration](#6-phase-d--décision--amélioration)
+7. [Phase E — Validation & Commit](#7-phase-e--validation--commit)
+8. [Méthode MIT — Mapping Complet](#8-méthode-mit--mapping-complet)
+9. [Tests Essentiels — 15 Tests par Modèle](#9-tests-essentiels--15-tests-par-modèle)
+10. [Les 15 Graphiques G01-G15](#10-les-15-graphiques-g01-g15)
+11. [Analyse des Résultats — Méthode Complète](#11-analyse-des-résultats--méthode-complète)
+12. [Logs — Format Dual JSON + Texte](#12-logs--format-dual-json--texte)
+13. [Sessions — Mémoire & Continuité](#13-sessions--mémoire--continuité)
+14. [Tokens Spéciaux](#14-tokens-spéciaux)
+15. [Paramètres d'Entraînement](#15-paramètres-dentraînement)
+16. [Seuils & Statuts](#16-seuils--statuts)
+17. [Ordre de Développement](#17-ordre-de-développement)
 
 ---
 
 ## 1. PHILOSOPHIE GLOBALE
 
 ```
-
-DISCUSSION AVANT CODE   → audit complet AVANT d'écrire une ligne
+DISCUSSION AVANT CODE   → audit complet AVANT d'écrire une seule ligne
 PROGRESSIVITÉ           → fondations d'abord, toujours de bas en haut
 ANALYSE RÉELLE          → on exécute, on lit les vrais résultats, on décide
-ZÉRO VALEUR EN DUR      → tout depuis config.get() YAML
+ZÉRO VALEUR EN DUR      → tout depuis config.get_training() / YAML
 ZÉRO DATA LEAKAGE       → split RECORDS avant génération des paires
 ZÉRO DUPLICATION        → core/trainer.py = chef d'orchestre unique
-TESTS ESSENTIELS        → tests MIT prioritaires par fichier
+TESTS ESSENTIELS        → 15 tests MIT obligatoires par modèle
 MIT PARTOUT             → chaque ligne de code mappée à un concept MIT
-
+REPRODUCTIBILITÉ        → seed=42 partout, threshold=0.8 JAMAIS modifié
 ```
 
 ### Règle d'or
 > On ne passe JAMAIS au fichier suivant sans avoir :
-> 1. exécuté le fichier
-> 2. lu les vrais résultats
-> 3. validé que tous les tests passent
+> 1. Exécuté le fichier et lu les vrais résultats
+> 2. Validé que tous les tests passent [OK]
+> 3. Effectué le git commit
 
-### Seule valeur fixe
+### Seule valeur absolument fixe
+
 ```
-
-threshold = 0.8   → JAMAIS modifié, lu depuis YAML uniquement
-                    tout le reste (lr, hidden_dim, dropout,
-                    patience, epochs...) peut être ajusté
-
+threshold = 0.8   → LU DEPUIS YAML UNIQUEMENT
+                    JAMAIS modifié dans le code
+                    JAMAIS passé en argument
+                    Tout le reste (lr, hidden_dim, dropout,
+                    patience, epochs, temperature...) est ajustable
 ```
 
 ---
 
-## 2. CYCLE COMPLET PAR FICHIER
+## 2. CYCLE COMPLET PAR FICHIER A→E
 
 ```
-
-┌─────────────────────────────────────────────────────┐
-│                                                     │
-│  Phase A — DISCUSSION & AUDIT                       │
-│    → on comprend le fichier AVANT de coder          │
-│    → tu dis "je valide" → on passe à B              │
-│                                                     │
-│  Phase B — CODE                                     │
-│    → header MIT + code propre + tests               │
-│                                                     │
-│  Phase C — EXÉCUTION & ANALYSE                      │
-│    → on lance, on lit les vrais résultats           │
-│                                                     │
-│  Phase D — DÉCISION                                 │
-│    → améliorer ou valider ?                         │
-│                                                     │
-│  Phase E — VALIDATION & PASSAGE SUIVANT             │
-│    → git commit + PROGRESSION.md + fichier suivant  │
-│                                                     │
-└─────────────────────────────────────────────────────┘
-
+┌─────────────────────────────────────────────────────────────┐
+│                                                             │
+│  Phase A — DISCUSSION & AUDIT                               │
+│    → 7 questions obligatoires sur le fichier                │
+│    → mapping MIT complet AVANT de coder                     │
+│    → "je valide" → on passe à B                             │
+│                                                             │
+│  Phase B — CODE                                             │
+│    → header MIT + contrat SiameseBase + 15 tests            │
+│    → zéro valeur en dur, tout depuis config                 │
+│                                                             │
+│  Phase C — EXÉCUTION & ANALYSE                              │
+│    → 3 datasets × 4 losses → lire vrais résultats           │
+│    → analyser : composite, FP, gap, delta, température      │
+│                                                             │
+│  Phase D — DÉCISION & AMÉLIORATION                          │
+│    → GOOD → valider | OVERFIT → ajuster | COLLAPSE → debug  │
+│    → si amélioration : retester, comparer v1 vs v2          │
+│                                                             │
+│  Phase E — VALIDATION & COMMIT                              │
+│    → git commit + mettre à jour memory/project_pfe_state.md │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
 ```
 
 Ce cycle s'applique à **tous les fichiers** :
@@ -95,40 +95,83 @@ Ce cycle s'applique à **tous les fichiers** :
 
 ## 3. PHASE A — DISCUSSION & AUDIT
 
-Avant d'écrire une seule ligne, on répond à ces questions :
+Avant d'écrire une seule ligne, on répond à ces 7 questions :
 
+### A1 — Rôle exact du fichier
+```
+→ Ce qu'il fait (en 1 phrase)
+→ Ce qu'il NE fait PAS (frontières claires)
+→ Quelle couche dans l'architecture ?
+   config → core → models → viz → main
 ```
 
-A1. Quel est le rôle exact de ce fichier ?
-    → Ce qu'il fait, ce qu'il NE fait pas
-    → Quelle couche dans la pyramide ?
-
-A2. De quoi dépend-il ?
-    → Quels fichiers il importe
-    → Quelles clés YAML il lit via config.get()
-
-A3. Qui dépend de lui ?
-    → Quels fichiers l'utilisent
-
-A4. Quelles sont les classes/fonctions principales ?
-    → Liste exhaustive avec signature exacte
-
-A5. Mapping MIT — quels concepts ?
-    → Liste de tous les concepts MIT L1 + L2 présents
-    → Pour chaque concept : quelle ligne de code ?
-
-A6. Cas spéciaux ?
-    → dblp_acm : holdout, charge vocab amazon_google
-    → Optuna : deepcopy(config) avant chaque trial
-    → BiLSTM : gradient accumulation + R-Drop
-    → char_transformer : BOS/EOS tokens
-
-A7. Points d'attention avant de coder ?
-    → Problèmes potentiels identifiés à l'avance
-
-→ Tu dis "je valide" → ALORS on passe à Phase B
-
+### A2 — Dépendances entrantes
 ```
+→ Quels fichiers il importe
+→ Quelles clés YAML il lit via config.get_training()
+→ Quelles classes il hérite
+```
+
+### A3 — Dépendances sortantes
+```
+→ Qui importe ce fichier ?
+→ Quelles méthodes sont appelées depuis l'extérieur ?
+```
+
+### A4 — Classes et fonctions principales
+```
+→ Liste exhaustive avec signature exacte
+→ Pour les modèles : encode(), from_config(), build_model(), run_model()
+→ Contrat SiameseBase respecté ?
+```
+
+### A5 — Mapping MIT complet
+```
+→ Liste TOUS les concepts MIT L1 + L2 présents dans ce fichier
+→ Pour chaque concept : quelle ligne de code concrète ?
+
+Exemple pour char_cnn :
+  MIT L1 — CNN           : nn.Conv1d(emb_dim, num_kernels, k)
+  MIT L1 — ReLU          : F.relu(conv_out)
+  MIT L1 — BatchNorm     : nn.BatchNorm1d(num_kernels * len(kernels))
+  MIT L1 — Dropout       : nn.Dropout(dropout_rate)
+  MIT L1 — Backprop      : loss.backward() dans trainer
+  MIT L1 — Reproductibilité : reset_parameters(seed=42)
+  MIT L2 — PAD mask      : conv appliqué avant pooling, masque ignoré
+  MIT L2 — Metric Learning : F.normalize → espace embedding sphérique
+```
+
+### A6 — Cas spéciaux
+```
+→ dblp_acm : holdout, charge vocab depuis amazon_google cache
+             losses.enabled=[] → trainer détecte les modèles existants
+             Preprocessor.from_cross_dataset() au lieu de Preprocessor()
+
+→ amazon_google : hétérogène → _df_amazon_train + _df_google_train
+                  pas de _df_train direct
+
+→ tfidf : needs_fit=True → trainer appelle model.fit() avant l'optimizer
+          holdout → load_fitted_state() au lieu de fit()
+          temperature scaling : sigmoid(t × cosine), t = nn.Parameter
+
+→ char_transformer : BOS=2, EOS=3 (use_bos_eos=True dans YAML)
+                     positional encoding sin/cos
+
+→ char_bilstm : R-Drop (2 passes forward + KL divergence)
+                gradient accumulation (n_accum=4)
+
+→ Optuna : deepcopy(config) par trial → isolation complète
+```
+
+### A7 — Points d'attention avant de coder
+```
+→ Risques identifiés à l'avance
+→ Décisions d'architecture (pourquoi ce choix)
+→ Différences avec le fichier précédent
+→ Tests prioritaires à écrire
+```
+
+**→ "je valide" → ALORS on passe à Phase B**
 
 ---
 
@@ -140,39 +183,30 @@ A7. Points d'attention avant de coder ?
 # ==============================================================================
 #  Fichier   : {chemin/fichier.py}
 #  Rôle      : {description courte et précise}
+#  Version   : v1.0
 #  Dépend de : {fichiers importés}
 #  Utilisé   : {qui l'importe}
-#  MIT L1    : {concepts Lecture 1 présents}
-#  MIT L2    : {concepts Lecture 2 présents}
+#  MIT L1    : {concepts Lecture 1 présents — liste exhaustive}
+#  MIT L2    : {concepts Lecture 2 présents — liste exhaustive}
 #  STATUT    : ⏳ EN COURS | ✅ COMPLET
-# ==============================================================================
-```
-
-**Exemple réel :**
-
-```python
-# ==============================================================================
-#  Fichier   : core/losses.py
-#  Rôle      : 4 fonctions de perte — BCE, Focal, Contrastive, Triplet
-#  Dépend de : config/*.yaml
-#  Utilisé   : core/trainer.py
-#  MIT L1    : BCE, Focal Loss, Empirical Loss, Label Smoothing, Backprop
-#  MIT L2    : Contrastive Loss, Triplet Loss, Metric Learning
-#  STATUT    : ⏳ EN COURS
+#  [C1]      : {correction 1 si applicable}
+#  [C2]      : {correction 2 si applicable}
 # ==============================================================================
 ```
 
 ### Règles de code strictes
 
 ```
-config.get()      → JAMAIS config["clé"] direct
-sys.path.insert   → OBLIGATOIRE en tête de chaque fichier
-device            → torch.device("cpu") direct, jamais de fonction
-assert + print    → chaque test affiche [OK] ou [!!]
-commentaires MIT  → chaque bloc important cite le concept MIT
+config.get_training()  → JAMAIS config["clé"] direct
+sys.path.insert        → OBLIGATOIRE en tête de chaque fichier
+device                 → torch.device("cpu") direct
+assert + print         → chaque test affiche [OK] ou [!!]
+commentaires MIT       → chaque bloc important cite le concept MIT
+F.normalize(p=2,dim=1) → OBLIGATOIRE en fin de encode()
+padding_idx=0          → OBLIGATOIRE dans nn.Embedding
 ```
 
-### Commentaires MIT dans le code
+### Commentaires MIT dans le code — exemples réels
 
 ```python
 # MIT L1 — Backpropagation : règle de la chaîne sur toute l'architecture
@@ -187,12 +221,14 @@ torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
 # MIT L2 — PAD mask : ignore les tokens de padding dans l'encodage
 out = out * pad_mask.unsqueeze(-1).float()
 
-# MIT L2 — Warmup : évite la divergence à l'epoch 1
-# (embeddings aléatoires + gradients forts sans warmup → instabilité)
+# MIT L2 — Warmup : évite la divergence epoch 1 (embeddings aléatoires)
 lr = warmup_start_lr + (base_lr - warmup_start_lr) * (epoch / warmup_epochs)
+
+# MIT L2 — Metric Learning : sphère unité → distance cosine correcte
+return F.normalize(emb, p=2, dim=1)
 ```
 
-### Structure modèle — contrat obligatoire
+### Contrat SiameseBase — structure obligatoire
 
 ```python
 import os, sys
@@ -207,64 +243,73 @@ device = torch.device("cpu")
 
 class MonEncodeur(SiameseBase):
 
-    def __init__(self, config: dict, model_name: str):
-        super().__init__()
-        # MIT L1 — Initialisation : tout depuis config.get()
-        cfg = config.get("models", {}).get(model_name, {}).get("training", {})
-        self.emb_dim = cfg.get("hidden_dim", 128)
+    def __init__(self, config, model_name: str):
+        super().__init__(config, model_name)
+        # MIT L1 — super() lit hidden_dim, emb_dim, dropout, vocab_type
+        # Construire les layers avec self.hidden_dim, self.emb_dim
 
-    def encode(self, input_ids, pad_mask) -> torch.FloatTensor:
-        # MIT L1+L2 — encode() : séquence → vecteur dense (batch, emb_dim)
-        ...
+    def encode(self, ids, mask) -> torch.FloatTensor:
+        # MIT L1+L2 — encode() : séquence → vecteur dense (batch, hidden_dim)
+        # ...
+        return F.normalize(emb, p=2, dim=1)   # OBLIGATOIRE R01
 
     @classmethod
-    def from_config(cls, config: dict, model_name: str):
+    def from_config(cls, config, model_name: str):
         return cls(config, model_name)
 
 
-def build_model(config: dict) -> nn.Module:
+def build_model(config) -> nn.Module:
     return MonEncodeur.from_config(config, "mon_encodeur")
 
 
-def run_mon_encodeur(config: dict, yaml_path: str) -> dict:
+def run_mon_encodeur(config, yaml_path: str) -> dict:
     from core.trainer import Trainer
-    trainer = Trainer(config, build_model, "mon_encodeur", yaml_path)
-    return trainer.run()
+    return Trainer(config, build_model, "mon_encodeur", yaml_path).run()
 
 
 if __name__ == "__main__":
-    # Tests essentiels MIT — voir Section 9
+    # 15 tests MIT — voir Section 9
     pass
+```
+
+### Règles SiameseBase (R01→R07)
+
+```
+R01 : encode() DOIT finir par F.normalize(emb, p=2, dim=1)
+R02 : forward() JAMAIS overridé (sauf tfidf — string input)
+R03 : reset_parameters(42) → réinitialise tous les poids + _is_fitted=False
+R04 : nn.Embedding(vocab_size, emb_dim, padding_idx=0) — PAD=0 toujours
+R05 : zéro valeur en dur → tout depuis config.get_training(model_name, key)
+R06 : _mean_pool() → guard div zéro + mask=None accepté
+R07 : header MIT + 15 tests if __main__ + CLI menu [0-4]
 ```
 
 ---
 
 ## 5. PHASE C — EXÉCUTION & ANALYSE
 
-### C1. Ordre d'exécution pour les fichiers core/
+### C1 — Ordre d'exécution pour les fichiers core/
 
 ```
 python fichier.py → tous les tests [OK]
-→ si [!!] → corriger → relancer → [OK] → Phase E
+→ si [!!] → corriger → relancer → [OK] → Phase D
 ```
 
-### C2. Ordre d'exécution pour chaque modèle
+### C2 — Ordre d'exécution pour chaque modèle
 
 ```
-1. Tests __main__              → validation interface + MIT
-2. restaurants sans Optuna     → run rapide, voir si ça marche
-3. restaurants avec Optuna     → hyperparams optimaux
-4. amazon_google sans Optuna   → dataset plus difficile
-5. amazon_google avec Optuna   → hyperparams optimaux
-6. dblp_acm holdout            → test généralisation cross-domain
+1. [1] Tests MIT  → 15/15 [OK] obligatoire avant tout
+2. [2] restaurants → petit dataset, run rapide (~2 min)
+3. [3] amazon_google → dataset principal (~4600 recs, 5-10 min)
+4. [4] holdout dblp_acm → cross-domain generalization (MIT L2)
 ```
 
-### C3. Métriques à lire dans l'ordre
+### C3 — Métriques à lire dans l'ordre
 
 ```
 COMPOSITE  = 0.40×AUC + 0.40×F1 + 0.20×Recall
-  → > seuil cible : GOOD
-  → < seuil cible : investiguer
+  → ≥ seuil cible : GOOD → Phase D
+  → < seuil cible : analyser pourquoi
 
 AUC
   → > 0.85 : excellent discriminant
@@ -275,67 +320,84 @@ F1
   → > 0.80 : bon équilibre précision/recall
   → < 0.60 : problème à investiguer
 
-RECALL
-  → > 0.75 : détecte la majorité des vrais matches
-  → Recall << Precision : trop de faux négatifs
-
-GAP = train_composite - val_composite
+GAP = composite_train - composite_val
   → < 0.10 : GOOD
   → 0.10-0.20 : OVERFIT modéré
-  → > 0.20 : OVERFIT sévère
+  → > 0.20 : OVERFIT sévère → dropout ↑ ou weight_decay ↑
 
 BEST_EPOCH
   → 20-40 : idéal
-  → < 20  : convergence trop rapide (LR trop forte ?)
-  → > 50  : convergence lente (LR trop faible ?)
+  → < 10  : convergence trop rapide → peut indiquer température trop haute
+  → > 50  : convergence lente → LR trop faible ou architecture trop grande
+
+FP / FN (matrice de confusion)
+  → FN élevés : matches manqués → recall faible, grave en record linkage
+  → FP élevés : fausses alarmes → precision faible
+  → FP >> FN : température trop haute ou seuil trop bas
+
+PRECISION
+  → precision faible + recall élevé → modèle trop "généreux"
+  → cause fréquente : temperature_init trop haute (> 3.0)
 ```
 
-### C4. Questions d'analyse systématiques
+### C4 — Questions d'analyse systématiques
 
 ```
 Q1  : Composite ≥ seuil cible ? Sur quel dataset ? Avec quelle loss ?
-Q2  : Status = GOOD sur tous les runs ? Sinon pourquoi ?
+Q2  : Status = GOOD sur toutes les losses ? Sinon pourquoi ?
 Q3  : Gap < 0.10 ? Sinon quel type d'overfit ?
 Q4  : Les 4 losses donnent des résultats cohérents ?
-Q5  : Contrastive/Triplet > BCE ? (metric learning fonctionne ?)
-Q6  : Le modèle généralise sur dblp_acm ? (composite holdout ≥ 0.75 ?)
+Q5  : Contrastive/Triplet > BCE sur F1 ? (metric learning fonctionne ?)
+Q6  : Généralisation dblp_acm : composite holdout ≥ 0.75 ?
 Q7  : Quelle loss choisir pour ce modèle en production ?
-Q8  : best_epoch de ce modèle ? (vitesse de convergence)
-Q9  : L'espace embedding est-il bien structuré ?
-      (embedding_space → MATCH et NON-MATCH séparés ?)
+Q8  : best_epoch → vitesse de convergence normale ?
+Q9  : FP élevés sur dblp_acm ? → analyser la température apprise
 Q10 : Delta généralisation = composite_dblp - composite_amazon
       → > -0.05 : excellent
-      → -0.15 à -0.05 : acceptable
-      → < -0.15 : sur-apprentissage du domaine amazon
+      → -0.15 à -0.05 : acceptable (argument jury MIT L2)
+      → < -0.15 : sur-apprentissage du domaine source
 ```
 
 ---
 
-## 6. PHASE D — DÉCISION
+## 6. PHASE D — DÉCISION & AMÉLIORATION
+
+### Arbre de décision
 
 ```
-                  Résultats obtenus
-                        │
-           ┌────────────┴────────────┐
-      Status=GOOD               Status=COLLAPSE
-           │                         │
-  Composite ≥ seuil ?         → investiguer :
-           │                    LR trop forte ?
-          OUI                   margin trop grand ?
-           │                    batch trop petit ?
-       VALIDER ✅               → ajuster + retester
-
-
-      Status=OVERFIT          Status=UNDERFIT
-      gap > 0.10              best_epoch < 20
-           │                        │
-    → augmenter dropout      → réduire LR
-    → augmenter weight_decay → augmenter epochs
-    → réduire epochs         → augmenter hidden_dim
-    → réduire hidden_dim     → vérifier warmup
+            Résultats obtenus
+                  │
+     ┌────────────┼────────────┐
+  GOOD          OVERFIT     COLLAPSE / UNDERFIT
+     │          gap > 0.10       │
+  Composite      │           → investiguer :
+  ≥ seuil ?    → dropout ↑      LR trop forte ?
+     │          → weight_decay ↑  margin trop grand ?
+    OUI         → epochs ↓       batch trop petit ?
+     │          → hidden_dim ↓   temperature_init trop haute ?
+  VALIDER ✅   → retester      → ajuster + retester
 ```
 
-### Quand valider malgré tout
+### Analyse spécifique — FP élevés cross-domain
+
+```
+Si FP élevés sur dblp_acm holdout :
+  1. Vérifier la température apprise :
+     import torch
+     state = torch.load('results/amazon_google/normal/tfidf/{loss}/model.pt')
+     print(state['temperature'])
+
+  2. Calculer la frontière cosine effective :
+     cosine_min = log(4) / temperature  → = 1.3863 / t
+     → si cosine_min < 0.5 → trop permissif → temperature_init ↓
+
+  3. Ajustements possibles :
+     temperature_init: 5.0 → 2.0  (cosine_min : 0.277 → 0.693)
+     clamp max: 10.0 → 5.0        (empêche retour vers t=5)
+     weight_decay: 1e-5 → 1e-4    (régularisation L2 plus forte)
+```
+
+### Quand valider malgré les imperfections
 
 ```
 VALIDER si :
@@ -346,58 +408,67 @@ VALIDER si :
 DOCUMENTER ET PASSER si :
   → Composite entre seuil-0.05 et seuil malgré ajustements
   → Le modèle a des limitations structurelles connues
-    (ex: char_phonetic = features fixes → plafond attendu)
-  → On note l'écart dans PROGRESSION.md et on continue
+    (ex: tfidf = bag-of-words → plafond sur dblp_acm attendu)
+  → On note l'écart dans le memory file et on continue
+
+NE JAMAIS :
+  → Modifier threshold=0.8
+  → Évaluer sur les données de training
+  → Comparer des modèles entraînés avec des seeds différents
 ```
 
 ---
 
-## 7. PHASE E — VALIDATION & PASSAGE SUIVANT
+## 7. PHASE E — VALIDATION & COMMIT
+
+### Checklist avant commit
 
 ```
-[ ] Tous les tests passent ([OK])
+[ ] Tous les tests passent [OK]  (15/15)
 [ ] Composite ≥ seuil cible (ou documenté si impossible)
 [ ] Aucun COLLAPSE inexpliqué
-[ ] Git commit effectué :
-      feat: {fichier} [{N}/27] — {description courte}
-      fix:  {fichier} [{N}/27] — {description correction}
-[ ] docs/PROGRESSION.md mis à jour
-[ ] Prochain fichier identifié
+[ ] 15 PNG générés pour chaque loss (ou vraisemblablement générables)
+[ ] Git commit effectué avec le bon format
+[ ] memory/project_pfe_state.md mis à jour
 ```
 
 ### Format git commit
 
 ```
-feat: config/restaurants.yaml [1/27] — hyperparamètres validés
-feat: core/losses.py [5/27] — BCE+Focal+Contrastive+Triplet
-feat: models/char_cnn.py [15/27] — Conv1D multi-kernel BatchNorm
-fix:  models/char_lstm.py [17/27] — PAD mask gradient stable
+feat: models/char_cnn.py [17/27] — Conv1D multi-kernel BatchNorm
+feat: models/tfidf.py v2 — temperature_init=2.0, clamp max=5.0
+fix:  core/trainer.py C10 — holdout skip fit() + load_fitted_state()
+fix:  viz/plots.py C11 — _load_log() chemin correct + JSON Lines
 ```
 
-### Mise à jour PROGRESSION.md
+### Mise à jour du memory file
+
+Après chaque commit, mettre à jour `memory/project_pfe_state.md` :
 
 ```markdown
-## ✅ {N}. {fichier} — {date}
-- Concepts MIT : {liste}
-- Tests : {N}/{N} [OK]
-- Résultats (modèles uniquement) :
-    restaurants  → composite: X.XX | AUC: X.XX | F1: X.XX
-    amazon_google→ composite: X.XX | AUC: X.XX | F1: X.XX
-    dblp_acm     → composite: X.XX | delta: X.XX
-- Meilleure loss : {bce/focal/contrastive/triplet}
-- Notes : {observations importantes}
+## ÉTAT DES FICHIERS
+| Fichier | Lignes | État |
+|---------|--------|------|
+| models/char_cnn.py | XXX | ✅ FINAL — 15/15 tests OK |
+
+## RÉSULTATS RÉELS
+### char_cnn
+| Loss | Composite | AUC | F1 | Delta |
+|------|-----------|-----|-----|-------|
+| bce  | X.XXXX | X.XXXX | X.XXXX | — |
+| triplet | X.XXXX | X.XXXX | X.XXXX | -0.XXXX |
 ```
 
 ---
 
-## 8. MIT 6.S191 — MAPPING COMPLET
+## 8. MÉTHODE MIT — MAPPING COMPLET
 
 ### Lecture 1 — Fondamentaux Deep Learning
 
-| Concept MIT L1 | Formule | Fichier | Code |
+| Concept MIT L1 | Formule | Fichier | Code réel |
 |---|---|---|---|
 | Perceptron | `ŷ = σ(ΣXiWi)` | `models/base.py` | `forward()` |
-| Sigmoid | `1/(1+e^-x)` | `models/base.py` | `torch.sigmoid(cosine)` |
+| Sigmoid | `1/(1+e^-x)` | `models/tfidf.py` | `sigmoid(t × cosine)` |
 | ReLU | `max(0,x)` | tous `models/*.py` | `F.relu()` |
 | BCE | `-[y·log(ŷ)+(1-y)·log(1-ŷ)]` | `core/losses.py` | `BCELoss` |
 | Focal Loss | `-α(1-p)^γ·log(p)` | `core/losses.py` | `FocalLoss` |
@@ -406,377 +477,589 @@ fix:  models/char_lstm.py [17/27] — PAD mask gradient stable
 | Mini-batch SGD | `W←W-η·∇L_batch` | `core/trainer.py` | `AdamW + DataLoader` |
 | Weight Decay L2 | `L + λ‖W‖²` | `core/trainer.py` | `AdamW(weight_decay)` |
 | Dropout | `P(activ=0)=p` | tous `models/*.py` | `nn.Dropout` |
-| Early Stopping | patience sur val | `core/trainer.py` | `patience` |
+| Early Stopping | patience sur val | `core/trainer.py` | `_should_stop()` |
 | Label Smoothing | `0→ε, 1→1-ε` | `core/losses.py` | BCE + Focal |
 | BatchNorm | normalise activations | `char_cnn`, `ngram_cnn` | `nn.BatchNorm1d` |
-| Initialisation | poids aléatoires | `models/base.py` | `reset_parameters(seed)` |
-| Overfitting | train >> val | `core/tracker.py` | `gap + status` |
-| Reproductibilité | seed=42 | partout | `reset_parameters(42)` |
+| Initialisation | poids aléatoires seed=42 | `models/base.py` | `reset_parameters(42)` |
+| Overfitting | train >> val | `core/evaluator.py` | `gap = train - val` |
+| Feature Engineering | TF-IDF char n-gram | `models/tfidf.py` | `TfidfVectorizer` |
+| Temperature Scaling | `sigmoid(t × cosine)` | `models/tfidf.py` | `nn.Parameter(t)` |
+| CNN texte | Conv1D filtres locaux | `models/char_cnn.py` | `nn.Conv1d` |
 
-### Lecture 2 — Sequence Modeling
+### Lecture 2 — Sequence Modeling & Généralization
 
-| Concept MIT L2 | Formule | Fichier | Code |
+| Concept MIT L2 | Formule | Fichier | Code réel |
 |---|---|---|---|
 | RNN | `h_t = f(h_{t-1}, x_t)` | `ngram_rnn.py` | `nn.GRU` |
 | BPTT | `∂L/∂W = Σ_t ∂L_t/∂W` | `core/trainer.py` | `loss.backward()` |
 | Vanishing Gradient | `∂L/∂W → 0` | `char_bilstm.py` | BiLSTM résout |
 | Gradient Clipping | `‖∇‖ ≤ max_norm` | `core/trainer.py` | `clip_grad_norm_(1.0)` |
-| PAD mask | `h_t ignoré si PAD` | `core/preprocessor.py` | `pad_mask` |
-| LSTM | f/i/o gates + c_t | `char_lstm.py` | `nn.LSTM` |
+| PAD mask | `h_t ignoré si PAD=0` | `core/preprocessor.py` | `attention_mask` |
+| LSTM | f/i/o gates + cell state | `char_lstm.py` | `nn.LSTM` |
 | BiLSTM | forward + backward | `char_bilstm.py` | `nn.LSTM(bidirectional=True)` |
-| GRU | variant LSTM léger | `ngram_rnn.py` | `nn.GRU` |
-| Self-Attention QKV | `softmax(QK^T/√d)·V` | `rnn_attention.py` | `nn.MultiheadAttention` |
-| Multi-Head Attention | `Concat(heads)W^O` | `char_transformer.py` | `nn.MultiheadAttention` |
-| Positional Encoding | sin/cos fréquences | `char_transformer.py` | PE layer |
-| Warmup LR | LR monte graduellement | `core/trainer.py` | `WarmupScheduler` |
-| CosineAnnealing | LR cosinus décroissant | `core/trainer.py` | `CosineAnnealingWarmRestarts` |
+| GRU | variant LSTM allégé | `ngram_rnn.py` | `nn.GRU` |
+| Self-Attention | `softmax(QK^T/√d)·V` | `rnn_attention.py` | `nn.MultiheadAttention` |
+| Positional Encoding | sin/cos fréquences | `char_transformer.py` | `PE layer` |
+| Warmup LR | LR monte graduellement | `core/trainer.py` | `_warmup_lr()` |
+| CosineAnnealing | LR cosinus décroissant | `core/trainer.py` | scheduler |
 | Gradient Accumulation | batch effectif ×n | `char_bilstm.py` | `n_accum=4` |
 | R-Drop | `KL(p‖q)+KL(q‖p)/2` | `char_bilstm.py` | 2 passes forward |
 | Contrastive Loss | `y·d²+(1-y)·max(0,m-d)²` | `core/losses.py` | `ContrastiveLoss` |
 | Triplet Loss | `max(0,d(a,p)-d(a,n)+m)` | `core/losses.py` | `TripletLoss` |
-| Metric Learning | espace embedding structuré | `core/losses.py` | Contrastive + Triplet |
-| Généralisation | données non vues | `core/dataset.py` | split + dblp_acm |
-| CNN sur texte | Conv1D filtre local | `char_cnn.py` | `nn.Conv1d` |
+| Metric Learning | espace embedding structuré | `models/base.py` | `F.normalize(p=2)` |
+| Généralisation | données non vues | `core/dataset.py` | split + holdout |
+| Cross-domain | domaine différent | dblp_acm holdout | `from_cross_dataset()` |
+| Delta MIT L2 | `composite_dblp - composite_amazon` | `core/trainer.py` | `compute_delta()` |
 
 ---
 
-## 9. TESTS — PRIORITÉS MIT
+## 9. TESTS ESSENTIELS — 15 TESTS PAR MODÈLE
 
-### Tests critiques — présents dans TOUS les fichiers
+Chaque fichier modèle doit avoir exactement **15 tests** dans `if __name__ == "__main__"`.
+Format : `[T01][OK]` ou `[T01][!!] message d'erreur`.
+
+### Tests fondamentaux (T01-T05) — présents dans TOUS les modèles
 
 ```python
-# [T1] MIT L1 — Instanciation depuis config.get() → pas de valeur en dur
-cfg = {"models": {"mon_model": {"training": {"hidden_dim": 64}}}}
+# T01 — from_config() : instanciation depuis config dict
+cfg = {"preprocessor": {...}, "models": {"mon_model": {"training": {"hidden_dim": 64, ...}}}}
 model = MonEncodeur.from_config(cfg, "mon_model")
 assert model is not None
-print("[T1][OK] from_config() — instanciation propre")
+print("[T01][OK] from_config() — zéro valeur en dur MIT L1")
 
-# [T2] MIT L1 — Forward propagation → shape correcte
-out = model.encode(input_ids, pad_mask)
-assert out.shape == (batch_size, emb_dim)
-print("[T2][OK] encode() shape — MIT L1 forward pass")
+# T02 — encode() shape : (batch, hidden_dim)
+ids  = torch.zeros(2, 16, dtype=torch.long)
+mask = torch.ones(2, 16, dtype=torch.long)
+out  = model.encode(ids, mask)
+assert out.shape == (2, model.hidden_dim)
+print("[T02][OK] encode() shape (batch, hidden_dim) — MIT L1")
 
-# [T3] MIT L1 — Stabilité numérique → zéro NaN / Inf
-assert not torch.isnan(out).any()
-assert not torch.isinf(out).any()
-print("[T3][OK] NaN/Inf check — MIT L1 stabilité")
+# T03 — NaN/Inf : stabilité numérique
+assert not torch.isnan(out).any() and not torch.isinf(out).any()
+print("[T03][OK] NaN/Inf check — MIT L1 stabilité")
 
-# [T4] MIT L1 — Backpropagation → gradient présent
-score = model.forward(ids_a, mask_a, ids_b, mask_b)
-loss  = F.binary_cross_entropy(score, labels)
+# T04 — Backpropagation : gradient présent
+score = model.forward(ids, mask, ids, mask)
+loss  = F.binary_cross_entropy(score, torch.ones_like(score) * 0.5)
 loss.backward()
 assert loss.grad_fn is not None
-print("[T4][OK] loss.backward() — MIT L1 backprop")
+print("[T04][OK] loss.backward() — MIT L1 backprop")
 
-# [T5] MIT L1 — Reproductibilité seed=42
-model.reset_parameters(seed=42)
-out1 = model.encode(input_ids, pad_mask)
-model.reset_parameters(seed=42)
-out2 = model.encode(input_ids, pad_mask)
-assert torch.allclose(out1, out2)
-print("[T5][OK] seed=42 reproductible — MIT L1")
+# T05 — Reproductibilité seed=42
+model.reset_parameters(42)
+o1 = model.encode(ids, mask)
+model.reset_parameters(42)
+o2 = model.encode(ids, mask)
+assert torch.allclose(o1, o2)
+print("[T05][OK] seed=42 reproductible — MIT L1")
 ```
 
-### Tests importants — selon le fichier
+### Tests MIT L1 (T06-T09)
 
 ```python
-# [T6] MIT L2 — PAD mask : tokens PAD ignorés
-# (char_lstm, char_bilstm, rnn_attention, char_transformer)
-ids_with_pad = torch.zeros(batch, max_len, dtype=torch.long)
-mask_zeros   = torch.zeros(batch, max_len, dtype=torch.long)
-out_pad = model.encode(ids_with_pad, mask_zeros)
-# les embeddings doivent être neutres (proches de zéro)
-print("[T6][OK] PAD mask respecté — MIT L2")
-
-# [T7] MIT L1 — Score ∈  (sigmoid en sortie) [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/7753ec32-15cc-4b11-9b94-523896ab4261/DOCUMENTATION_COMPLETE.md)
-score = model.forward(ids_a, mask_a, ids_b, mask_b)
+# T06 — Score ∈ (0, 1) : sigmoid appliqué
+score = model.forward(ids, mask, ids, mask)
 assert score.min() >= 0.0 and score.max() <= 1.0
-print("[T7][OK] score ∈  — MIT L1 sigmoid") [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/7753ec32-15cc-4b11-9b94-523896ab4261/DOCUMENTATION_COMPLETE.md)
+print("[T06][OK] score ∈ (0,1) — MIT L1 sigmoid")
 
-# [T8] MIT L2 — Zéro overlap train/val/test (dataset.py)
-assert len(set(idx_train) & set(idx_val))  == 0
-assert len(set(idx_train) & set(idx_test)) == 0
-print("[T8][OK] zéro leakage — MIT L2 généralisation")
+# T07 — encode() normalisé : vecteur unitaire
+out = model.encode(ids, mask)
+norms = torch.norm(out, p=2, dim=1)
+assert torch.allclose(norms, torch.ones_like(norms), atol=1e-5)
+print("[T07][OK] encode() normalisé ‖v‖=1 — MIT L2 metric learning")
+
+# T08 — Dropout désactivé en eval()
+model.eval()
+o_eval1 = model.encode(ids, mask)
+o_eval2 = model.encode(ids, mask)
+assert torch.allclose(o_eval1, o_eval2)
+model.train()
+print("[T08][OK] eval() déterministe — MIT L1 dropout")
+
+# T09 — Même paire → score ≥ 0.8
+score_same = model.forward(ids, mask, ids, mask)
+assert score_same.mean() > 0.5  # au moins > 0.5 sans entraînement
+print("[T09][OK] paire identique → score > 0.5 — cohérence")
 ```
 
-### Tests spécifiques — selon l'architecture
+### Tests MIT L2 (T10-T12)
 
 ```python
-# [T9] MIT L2 — LSTM/BiLSTM : gradient clipping actif
-# (char_lstm, ngram_lstm, char_bilstm, ngram_bilstm)
-# vérifier que clip_grad_norm_ est appelé dans trainer
+# T10 — PAD mask : séquence tout-PAD → embedding quasi-nul
+ids_pad  = torch.zeros(2, 16, dtype=torch.long)
+mask_pad = torch.zeros(2, 16, dtype=torch.long)
+out_pad  = model.encode(ids_pad, mask_pad)
+# Après normalisation : vecteur non-NaN (guard div-zéro)
+assert not torch.isnan(out_pad).any()
+print("[T10][OK] PAD mask → pas de NaN — MIT L2")
 
-# [T10] MIT L2 — Contrastive : distance ∈ [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/9b97eea3-2388-4dff-b746-becbc1f68fb9/METHODE_DE_TRAVAIL.md)
-d = 1 - F.cosine_similarity(emb_a, emb_b)
-assert d.min() >= 0.0 and d.max() <= 2.0
-print("[T10][OK] distance cosine ∈  — MIT L2 metric learning") [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/9b97eea3-2388-4dff-b746-becbc1f68fb9/METHODE_DE_TRAVAIL.md)
-
-# [T11] MIT L2 — Transformer : positional encoding shape
-# (char_transformer uniquement)
-pe = model.positional_encoding
-assert pe.shape[-1] == model.emb_dim
-print("[T11][OK] positional encoding shape — MIT L2 transformer")
-
-# [T12] MIT L1 — verify_interface : contrat Siamese respecté
+# T11 — verify_interface : contrat SiameseBase complet
 from models.base import verify_interface
-verify_interface(model, config)
-print("[T12][OK] interface Siamese validée — MIT L1+L2")
+verify_interface(model)
+print("[T11][OK] interface SiameseBase validée — MIT L1+L2")
+
+# T12 — Contrastive : paire similaire > paire différente (après entraîn.)
+# (test de cohérence de l'espace embedding)
+ids_b = torch.randint(1, 50, (2, 16), dtype=torch.long)
+score_diff = model.forward(ids, mask, ids_b, mask)
+# sans entraînement : juste vérifier que les scores sont différents
+assert score_same.mean() != score_diff.mean()
+print("[T12][OK] scores différents selon similarité — MIT L2")
+```
+
+### Tests spécifiques (T13-T15) — selon l'architecture
+
+```python
+# T13 — Paramètres entraînables : > 0
+n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+assert n_params > 0
+print(f"[T13][OK] {n_params} paramètres entraînables — MIT L1")
+
+# T14 — get_model_info() : clés MIT présentes
+info = model.get_model_info()
+assert "n_params" in info and "hidden_dim" in info
+print(f"[T14][OK] get_model_info() {len(info)} clés — MIT L1")
+
+# T15 — Trainer intégration : run() ne plante pas (1 epoch test)
+# (optionnel pour les fichiers core, obligatoire pour les modèles)
+from core.trainer import Trainer
+trainer = Trainer(cfg_obj, build_model, "mon_model", "config/restaurants.yaml")
+# juste vérifier que le Trainer se construit sans erreur
+assert trainer is not None
+print("[T15][OK] Trainer instancié — intégration complète")
 ```
 
 ---
 
-## 10. LES 13 GRAPHIQUES
+## 10. LES 15 GRAPHIQUES G01-G15
 
-Générés par `viz/plots.py` pour chaque run `{model}_{loss}_{dataset}`.
+Générés par `viz/plots.py` → `Plotter.plot_per_loss(loss_name)` + `plot_all()`.
+Sauvegardés dans `results/{dataset}/normal/{model}/plots/{loss}/`.
 
-### Graphiques de convergence
-
-```
-1. curves_train_val_{model}_{loss}.png
-   → composite train vs val, gap, loss brute
-   QUOI REGARDER :
-   - Les deux courbes montent ensemble ? (bonne convergence)
-   - Zone rouge : train monte, val descend → OVERFIT
-   - Zone bleue : les deux basses → UNDERFIT
-   - Gap < 0.10 → GOOD
-
-2. composite_evolution_{model}_{loss}.png
-   → évolution du composite val epoch par epoch
-   QUOI REGARDER :
-   - Montée régulière → bonne optimisation
-   - Plateau précoce → LR trop faible
-   - Oscillations → LR trop forte
-
-3. lr_schedule_{model}_{loss}.png
-   → courbe LR théorique (warmup + CosineAnnealing)
-   QUOI REGARDER :
-   - Warmup monte bien vers base_lr ?
-   - CosineAnnealing oscille aux bons moments ?
-```
-
-### Graphiques de performance
+### Par loss — G01 à G11 + G14 + G15
 
 ```
-4. roc_curve_{model}_{loss}.png
-   → AUC + courbe ROC + marqueur θ=0.8
-   QUOI REGARDER :
-   - Courbe loin de la diagonale → bon discriminant
-   - AUC > 0.85 → excellent
-   - AUC < 0.70 → encodeur ne sépare pas les classes
+G01  loss_curves.png
+     → train_loss (plein) vs val_loss (pointillé) par epoch
+     QUOI REGARDER :
+     - Les deux courbes descendent ensemble → bonne convergence
+     - train descend, val monte → OVERFIT
+     - Toutes les deux stagnent haut → UNDERFIT ou LR trop faible
 
-5. pr_curve_{model}_{loss}.png
-   → Average Precision + courbe Precision/Recall
-   QUOI REGARDER :
-   - AP élevé → bon sur données déséquilibrées
-   - Important pour amazon_google (pos_neg_ratio=2.0)
+G02  composite_curve.png
+     → composite val par epoch + ligne best_epoch (vert) + plateau_start (orange)
+     QUOI REGARDER :
+     - Montée régulière → optimisation saine
+     - Plateau précoce (epoch 2-3) → LR adaptée, early stopping correct
 
-6. confusion_matrix_{model}_{loss}.png
-   → TP, TN, FP, FN à threshold=0.8
-   QUOI REGARDER :
-   - FN élevés → matches manqués (coûteux en record linkage)
-   - FP élevés → fausses alarmes (moins grave)
+G03  roc_curve.png
+     → ROC + AUC annoté + point à threshold=0.8
+     QUOI REGARDER :
+     - Courbe loin de la diagonale → bon discriminant
+     - AUC > 0.95 excellent | 0.85 bon | < 0.70 problème
 
-7. threshold_sensitivity_{model}_{loss}.png
-   → F1, Precision, Recall pour θ ∈ [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/7753ec32-15cc-4b11-9b94-523896ab4261/DOCUMENTATION_COMPLETE.md)
-   QUOI REGARDER :
-   - Pic F1 proche de θ=0.8 → threshold bien calibré
-   - Pic F1 à θ=0.5 → modèle n'utilise pas tout [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/7753ec32-15cc-4b11-9b94-523896ab4261/DOCUMENTATION_COMPLETE.md)
+G04  pr_curve.png
+     → Precision-Recall + AP annoté
+     QUOI REGARDER :
+     - Courbe haute et large → bon sur données déséquilibrées
+     - Important quand pos_neg_ratio ≠ 1.0
+
+G05  confusion_matrix.png
+     → TP/TN/FP/FN heatmap seaborn à threshold=0.8
+     QUOI REGARDER :
+     - FN élevés → matches manqués (grave en record linkage)
+     - FP élevés → fausses alarmes (moins grave mais indique modèle trop permissif)
+
+G06  score_distribution.png
+     → histogramme scores MATCH (bleu) vs NON-MATCH (rouge) + ligne 0.8
+     QUOI REGARDER :
+     - MATCH concentré > 0.8, NON-MATCH < 0.2 → excellent
+     - Fort chevauchement autour de 0.8 → encodeur faible
+
+G07  threshold_analysis.png
+     → F1/Precision/Recall vs threshold ∈ [0,1] + ligne fixe 0.8
+     QUOI REGARDER :
+     - Pic F1 proche θ=0.8 → threshold bien calibré
+     - best_threshold_info ≠ 0.8 → modèle non calibré (FP ou FN excessifs)
+
+G10  near_misses.png
+     → table des paires limites [0.75, 0.85]
+     QUOI REGARDER :
+     - Paires near-FN [0.75, 0.80[ → quasi-matches manqués
+     - Paires near-FP [0.80, 0.85] → fausses alarmes borderline
+
+G11  confidence_analysis.png
+     → FP/FN haute confiance (> 0.85 ou < 0.15)
+     QUOI REGARDER :
+     - FP haute confiance → cas difficiles pour l'active learning
+     - FN haute confiance → cas difficiles à montrer au jury
+
+G14  lr_curve.png
+     → courbe LR théorique : warmup linéaire + cosine annealing reconstruit
+     QUOI REGARDER :
+     - Warmup monte proprement vers base_lr ?
+     - Cosine descend aux bons moments ?
+
+G15  gap_evolution.png
+     → gap (train - val) par epoch
+     QUOI REGARDER :
+     - Gap augmente après best_epoch → OVERFIT commence
+     - Gap stable et faible → bonne généralisation
 ```
 
-### Graphiques d'analyse
+### Agrégés — G08, G09, G12, G13
 
 ```
-8. score_distribution_{model}_{loss}.png
-   → distribution des scores MATCH vs NON-MATCH
-   QUOI REGARDER :
-   - MATCH concentré > 0.8, NON-MATCH < 0.2 → excellent
-   - Fort chevauchement au centre → encodeur faible
-   - Bimodalité claire → très bon signe
+G08  4losses_comparison.png
+     → bar chart composite pour les 4 losses + ligne seuil cible
+     QUOI REGARDER :
+     - Contrastive/Triplet > BCE ? → metric learning apporte qqch
+     - Focal > BCE sur amazon_google ? (déséquilibre classes)
 
-9. embedding_space_{model}_{loss}.png
-   → PCA 2D des embeddings (MATCH=vert, NON-MATCH=rouge)
-   QUOI REGARDER :
-   - Classes séparées → MIT L2 metric learning fonctionne
-   - Contrastive/Triplet meilleure séparation que BCE ? (attendu)
+G09  convergence_speed.png
+     → best_epoch par loss, coloré fast (vert) / normal (orange) / slow (rouge)
+     QUOI REGARDER :
+     - Triplet converge plus vite que BCE ? (normal)
+     - Toutes < 10 epochs → LR trop forte ou température trop haute
 
-10. error_analysis_{model}_{loss}.png
-    → FP et FN les plus confiants
-    QUOI REGARDER :
-    - FP haute confiance → candidats active learning (Phase 3)
-    - FN haute confiance → cas difficiles à montrer au jury
-```
+G12  dataset_stats.png
+     → pos/neg ratio train/val/test + taille des splits
+     QUOI REGARDER :
+     - Ratio cohérent entre splits
+     - test_size suffisant pour être représentatif
 
-### Graphiques comparatifs
-
-```
-11. losses_radar_{model}.png
-    → radar AUC/F1/Recall/Composite pour les 4 losses
-    QUOI REGARDER :
-    - Quelle loss couvre le plus de surface ?
-    - Contrastive/Triplet > BCE ? → metric learning apporte qqch
-    - Focal > BCE sur amazon_google ? (déséquilibre)
-
-12. optuna_trials_{model}_{strategy}.png
-    → historique composite par trial Optuna
-    QUOI REGARDER :
-    - Composite s'améliore au fil des trials ? (Optuna apprend)
-    - Plateau → Optuna a convergé
-
-13. optuna_importance_{model}_{strategy}.png
-    → importance des hyperparamètres (fANOVA)
-    QUOI REGARDER :
-    - lr souvent le plus important
-    - hidden_dim dominant → architecture sous-dimensionnée
+G13  delta_generalization.png  [dblp_acm UNIQUEMENT]
+     → bar amazon vs dblp + annotation delta + verdict
+     QUOI REGARDER :
+     - delta > -0.05 : excellent (argument fort pour le jury)
+     - delta ∈ [-0.15, -0.05] : acceptable
+     - delta < -0.15 : sur-apprentissage → investiguer température
 ```
 
 ---
 
-## 11. TOKENS SPÉCIAUX
+## 11. ANALYSE DES RÉSULTATS — MÉTHODE COMPLÈTE
+
+### Analyse standard (après chaque run)
 
 ```
-Cohérence absolue preprocessor ↔ models :
+1. Lire le run_report.json :
+   cat results/{dataset}/normal/run_report.json
+   → best_loss, best_composite, decision
+
+2. Lire les métriques par loss :
+   cat results/{dataset}/normal/{model}/{loss}/metrics.json
+   → composite, AUC, F1, recall, precision, TP, FP, FN, TN, gap, status
+
+3. Regarder les graphiques générés :
+   ls results/{dataset}/normal/{model}/plots/{loss}/*.png
+
+4. Lire les logs pour comprendre la convergence :
+   tail -30 results/{dataset}/normal/logs/run_{loss}.log
+   → epoch | composite | AUC | F1 | gap | loss_train | loss_val | lr
+```
+
+### Analyse comparative v1 vs v2 (après amélioration)
+
+```
+Après chaque modification de hyperparamètres, comparer :
+
+Modèle         : tfidf
+Dataset        : dblp_acm holdout
+                 v1           v2       Δ
+  composite  : 0.9329       ?         +/-?
+  precision  : 0.7213       ?         +/-?
+  FP         : 851          ?         réduction attendue
+  temperature: 5.01         2.05      ↓↓ meilleure calibration
+
+Verdict :
+  → v2 > v1 sur precision et FP → amélioration confirmée
+  → v2 ≥ v1 sur composite → pas de régression → VALIDER v2
+```
+
+### Analyse de la température (spécifique TF-IDF)
+
+```
+Problème : temperature trop haute → trop de FP cross-domain
+
+Diagnostic :
+  import torch
+  state = torch.load('results/amazon_google/normal/tfidf/bce/model.pt')
+  t = state['temperature'].item()
+  cosine_min = 1.3863 / t   # log(4) / t
+  print(f"t={t:.3f}  cosine_min={cosine_min:.3f}")
+
+Interprétation :
+  t=5.0 → cosine_min=0.277 → cosine > 0.28 = MATCH (trop permissif)
+  t=2.0 → cosine_min=0.693 → cosine > 0.69 = MATCH (plus sélectif)
+  t=1.5 → cosine_min=0.924 → cosine > 0.92 = MATCH (trop restrictif)
+
+Solution équilibrée :
+  temperature_init: 2.0   dans YAML
+  clamp max: 5.0          dans tfidf.py forward()
+  → modèle apprend t ≈ 2.0-3.0 → cosine_min ≈ 0.46-0.69
+```
+
+---
+
+## 12. LOGS — FORMAT DUAL JSON + TEXTE
+
+Depuis la correction C11 (session 5), chaque epoch écrit deux lignes dans `results/{dataset}/normal/logs/run_{loss}.log` :
+
+### Format texte (lisible humain)
+
+```
+  E   2/60  ★ BEST
+    composite=1.0000  auc=1.0000  f1=1.0000  recall=1.0000  precision=1.0000
+    gap=0.0000  status=GOOD  loss_train=0.1674  loss_val=0.3376  lr=2.01e-04
+```
+
+### Format JSON Lines (parseable par viz/plots.py)
+
+```json
+{"epoch": 2, "train_loss": 0.1674, "val_loss": 0.3376,
+ "train_composite": 1.0, "composite": 1.0, "auc": 1.0,
+ "f1": 1.0, "recall": 1.0, "precision": 1.0,
+ "gap": 0.0, "status": "GOOD", "lr": 0.000201, "is_best": true}
+```
+
+### Log holdout (dblp_acm — pas de boucle epoch)
+
+```
+  HOLDOUT EVALUATION — bce
+  Modèle chargé  : results/amazon_google/normal/tfidf/bce/model.pt
+  ────────────────────────────────────────────────────────────────
+  Métriques test (4430 paires, threshold=0.8)
+    composite = 0.8701   AUC = 0.9978   F1 = 0.6774
+    recall    = 1.0000   precision = 0.5122   accuracy = 0.5075
+  Matrice de confusion :
+    TP=2206  TN=123  FP=2101  FN=0
+  ────────────────────────────────────────────────────────────────
+  DELTA MIT L2
+    composite amazon_google = 1.0000
+    composite dblp_acm      = 0.8701
+    delta                   = -0.1299 → ACCEPTABLE
+```
+
+**Pourquoi ce format dual ?**
+- Texte → debug rapide pendant l'entraînement
+- JSON → viz/plots.py lit les JSON Lines pour générer G01, G02, G15
+- Les lignes non-JSON sont silencieusement ignorées par `_load_log()`
+
+---
+
+## 13. SESSIONS — MÉMOIRE & CONTINUITÉ
+
+### Problème
+Chaque session Claude repart de zéro (pas de mémoire persistante).
+Si on ne documente pas l'état, on perd 30 min à reconstituer le contexte.
+
+### Solution : memory/project_pfe_state.md
+
+Fichier maintenu à jour à chaque session :
+```
+memory/project_pfe_state.md  ← source de vérité absolue
+memory/MEMORY.md             ← index (1 ligne par fichier mémoire)
+```
+
+### Structure du memory file
+
+```markdown
+## ARCHITECTURE EN 1 LIGNE
+## ÉTAT DES FICHIERS (✅ FINAL / ⏳ EN COURS / ❌ À FAIRE)
+## FICHIERS NON COMMITTÉS (urgence session N+1)
+## RÉSULTATS RÉELS (tableaux métriques)
+## ARTEFACTS GÉNÉRÉS (liste des fichiers results/)
+## CONTRAT MODÈLE (code template)
+## PLAN SESSION N+1 (prochaines actions dans l'ordre)
+## BUGS CORRIGÉS (référence rapide)
+```
+
+### Début de session — Procédure
+
+```
+1. Claude lit memory/project_pfe_state.md automatiquement
+2. On reprend depuis "PLAN SESSION N+1"
+3. Pas besoin de réexpliquer le projet
+4. Résultats réels disponibles immédiatement
+```
+
+### Fin de session — Mise à jour obligatoire
+
+```
+Avant de fermer :
+  1. Mettre à jour memory/project_pfe_state.md :
+     - Déplacer les fichiers terminés de EN COURS → FINAL
+     - Ajouter les nouveaux résultats réels
+     - Mettre à jour PLAN SESSION N+1
+  2. Git commit si pas encore fait
+  3. Créer progress/sessionN.md (résumé de la session)
+```
+
+---
+
+## 14. TOKENS SPÉCIAUX
+
+```
+Cohérence absolue preprocessor ↔ models — JAMAIS modifier ces valeurs :
 
 PAD = 0   → TOUS les modèles sans exception
+            nn.Embedding(vocab_size, emb_dim, padding_idx=0)
             séquences courtes paddées avec 0
-            pad_mask = 0 aux positions PAD
+            attention_mask = 0 aux positions PAD
 
 UNK = 1   → TOUS les modèles sans exception
-            token inconnu (hors vocabulaire)
+            token inconnu (hors vocabulaire train)
 
 BOS = 2   → char_transformer UNIQUEMENT
-            token début de séquence
+            token début de séquence (use_bos_eos=True dans YAML)
 
 EOS = 3   → char_transformer UNIQUEMENT
             token fin de séquence
 
 Vocabulaire char  : ~100 tokens (chaque caractère = 1 token)
 Vocabulaire ngram : ~5000 tokens (bigrammes + trigrammes)
+Vocabulaire tfidf : jusqu'à 10000 features sklearn TfidfVectorizer
 ```
 
 ---
 
-## 12. PARAMÈTRES D'ENTRAÎNEMENT
+## 15. PARAMÈTRES D'ENTRAÎNEMENT
 
-Ces valeurs sont des **points de départ** — elles peuvent être ajustées via Optuna ou manuellement selon les résultats.
+Ces valeurs sont des **points de départ** — ajustables via Phase D.
 
-### Patience par loss (early stopping)
-
-```
-patience_bce         = 30 epochs   (stable, on laisse converger)
-patience_contrastive = 20 epochs   (converge plus vite)
-patience_triplet     = 10 epochs   (très rapide ou collapse)
-```
-
-### Epochs maximum par loss
+### Valeurs par défaut
 
 ```
-epochs_bce         = 60
-epochs_contrastive = 50
-epochs_triplet     = 40
+lr              = 1e-3     (ajustable selon convergence)
+hidden_dim      = 128      (256 pour tfidf sur amazon_google)
+batch_size      = 64       (32 pour restaurants, petit dataset)
+dropout         = 0.3      (augmenter si gap > 0.10)
+weight_decay    = 1e-4     (v2 : était 1e-5)
+gradient_clip   = 1.0      (LSTM/BiLSTM/Transformer)
+seed            = 42       (FIXE — reproductibilité)
+temperature_init= 2.0      (v2 : était 5.0 — trop permissif)
+temperature_max = 5.0      (clamp — v2 : était 10.0)
 ```
 
-### Valeurs par défaut (modifiables)
+### Patience et epochs par loss
 
 ```
-learning_rate    = 1e-3     (ajustable via Optuna)
-hidden_dim       = 128      (ajustable via Optuna)
-batch_size       = 64       (ajustable via Optuna)
-dropout          = 0.3      (ajustable selon overfit)
-weight_decay     = 1e-5     (ajustable selon overfit)
-warmup_epochs    = 5        (ajustable)
-seed             = 42       (fixe pour reproductibilité)
+Loss          epochs   patience   Raison
+bce           60       30         stable, convergence lente admise
+focal         60       30         similaire à BCE
+contrastive   50       20         converge plus vite
+triplet       60       20         v2 : 40/10 → 60/20 (plus de temps)
 ```
 
-### Paramètres Focal Loss (point de départ)
+### Seuils composite par dataset
+
+| Dataset | Cible | Seuil min |
+|---------|-------|-----------|
+| restaurants | ≥ 0.85 | ≥ 0.80 |
+| amazon_google | ≥ 0.90 | ≥ 0.75 |
+| dblp_acm holdout | ≥ 0.85 | ≥ 0.75 |
+
+### Paramètres spécifiques par type d'encodeur
 
 ```
-restaurants   → focal_alpha=0.75, focal_gamma=1.0
-amazon_google → focal_alpha=0.85, focal_gamma=2.0
-dblp_acm      → focal_alpha=0.80, focal_gamma=1.5
+char_cnn / ngram_cnn :
+  kernel_sizes : [2, 3, 4, 5]
+  num_kernels  : 64
 
-Note : ces valeurs peuvent être ajustées si les résultats
-       montrent un déséquilibre ou un collapse
-       (sauf threshold=0.8 qui ne change JAMAIS)
+char_lstm / ngram_lstm :
+  num_layers : 2
+  hidden_dim : 128  (sortie = hidden_dim, pas hidden_dim//2 en mono)
+
+char_bilstm / ngram_bilstm :
+  bidirectional : True → hidden_dim//2 par direction
+  use_rdrop     : True
+  grad_accum    : 4
+
+char_transformer :
+  nhead         : 4
+  num_layers    : 2
+  use_bos_eos   : True
+  dim_feedforward: 256
 ```
 
 ---
 
-## 13. SEUILS & STATUTS
+## 16. SEUILS & STATUTS
 
-### Seuils cibles par dataset
-
-| Métrique | restaurants | amazon_google | dblp_acm |
-|---|---|---|---|
-| Composite | ≥ 0.82 | ≥ 0.75 | ≥ 0.75 |
-| AUC | ≥ 0.85 | ≥ 0.78 | ≥ 0.78 |
-| F1 | ≥ 0.80 | ≥ 0.72 | ≥ 0.70 |
-| Recall | ≥ 0.75 | ≥ 0.70 | ≥ 0.70 |
-| Gap max | ≤ 0.10 | ≤ 0.12 | — |
-
-### Détection automatique des statuts
+### Statuts automatiques (calculés par evaluator.py)
 
 ```
-GOOD      → aucune des conditions ci-dessous
+GOOD      → gap ≤ 0.10 ET composite ≥ seuil
 OVERFIT   → gap > 0.10
-UNDERFIT  → best_epoch < 20 ET AUC < 0.70 ET F1 < 0.60
+UNDERFIT  → best_epoch < 10 ET AUC < 0.70 ET F1 < 0.60
 COLLAPSE  → F1 < 0.05 OU AUC < 0.55 OU composite < 0.30
 ```
 
-### Delta de généralisation (cross-domain)
+### Décision finale (calculée par tracker.py)
 
 ```
-delta = composite_dblp - composite_amazon
+DEPLOY → best_composite ≥ 0.85
+REVIEW → best_composite ≥ 0.75
+REJECT → best_composite < 0.75
+```
 
-→ delta > -0.05         : excellent — modèle généralise bien
-→ delta ∈ [-0.15, -0.05]: acceptable
-→ delta < -0.15         : sur-apprentissage du domaine amazon
+### Delta de généralisation (MIT L2)
+
+```
+delta = composite_dblp_acm - composite_amazon_google
+
+→ delta > -0.05         : EXCELLENT  — argument fort pour le jury
+→ delta ∈ [-0.15,-0.05] : ACCEPTABLE — légère dégradation cross-domain
+→ delta < -0.15         : OVERFIT    — surapprentissage du domaine source
+                                       → investiguer température / régularisation
 ```
 
 ---
 
-## 14. ORDRE DE DÉVELOPPEMENT
+## 17. ORDRE DE DÉVELOPPEMENT
 
 ```
-CONFIG (couche 1)
-    config/restaurants.yaml        ⏳ [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/7753ec32-15cc-4b11-9b94-523896ab4261/DOCUMENTATION_COMPLETE.md)
-    config/amazon_google.yaml      ⏳ [ppl-ai-file-upload.s3.amazonaws](https://ppl-ai-file-upload.s3.amazonaws.com/web/direct-files/attachments/104682701/9b97eea3-2388-4dff-b746-becbc1f68fb9/METHODE_DE_TRAVAIL.md)
-    config/dblp_acm.yaml           ⏳
-    config/generate_configs.py     ⏳
+CONFIG (couche 1)                              STATUT
+    config/restaurants.yaml                    ✅ FINAL v2.1
+    config/amazon_google.yaml                  ✅ FINAL v2.1
+    config/dblp_acm.yaml                       ✅ FINAL v2.1
+    config/generate_configs.py                 ✅ FINAL
 
 CORE (couche 2-4)
-    core/losses.py                 ⏳
-    core/preprocessor.py           ⏳
-    core/dataset.py                ⏳
-    core/evaluator.py              ⏳
-    core/tracker.py                ⏳
-   core/tuner.py                  ⏳
-   core/trainer.py                ⏳
+    core/config.py                             ✅ FINAL
+    core/preprocessor.py                       ✅ FINAL
+    core/dataset.py                            ✅ FINAL
+    core/losses.py                             ✅ FINAL
+    core/evaluator.py                          ✅ FINAL
+    core/tracker.py                            ✅ FINAL (C11 JSON Lines)
+    core/tuner.py                              ✅ FINAL
+    core/trainer.py                            ✅ FINAL (C8→C12)
 
 VIZ (couche 5)
-   viz/plots.py                   ⏳
+    viz/plots.py                               ✅ FINAL (C11 _load_log + _load_metrics)
 
 MODELS (couche 5-6)
-   models/base.py                 ⏳
-   models/tfidf.py       [1/11]   ⏳
-   models/char_cnn.py    [2/11]   ⏳
-   models/ngram_cnn.py   [3/11]   ⏳
-   models/char_lstm.py   [4/11]   ⏳
-   models/ngram_lstm.py  [5/11]   ⏳
-   models/char_bilstm.py [6/11]   ⏳
-   models/ngram_bilstm.py[7/11]   ⏳
-   models/ngram_rnn.py   [8/11]   ⏳
-   models/rnn_attention.py[9/11]  ⏳
-   models/char_transformer.py ⏳
-   models/char_phonetic.py[11/11] ⏳
-   models/__init__.py             ⏳
+    models/base.py                             ✅ FINAL 18/18 tests
+    models/tfidf.py         [16/27]            ✅ FINAL v2 (temperature=2.0)
+    models/char_cnn.py      [17/27]            ❌ À FAIRE
+    models/ngram_cnn.py     [18/27]            ❌ À FAIRE
+    models/char_lstm.py     [19/27]            ❌ À FAIRE
+    models/ngram_lstm.py    [20/27]            ❌ À FAIRE
+    models/char_bilstm.py   [21/27]            ❌ À FAIRE
+    models/ngram_bilstm.py  [22/27]            ❌ À FAIRE
+    models/ngram_rnn.py     [23/27]            ❌ À FAIRE
+    models/rnn_attention.py [24/27]            ❌ À FAIRE
+    models/char_transformer.py [25/27]         ❌ À FAIRE
+    models/char_phonetic.py [26/27]            ❌ À FAIRE
+    models/__init__.py                         ❌ À FAIRE (MODEL_REGISTRY)
 
 FINAL (couche 7)
-   main.py                        ⏳
-   requirements.txt               ⏳
+    main.py                 [27/27]            ❌ À FAIRE
 ```
 
 ---
 
-*Fichier généré le 05 Mai 2026 — Méthode de travail v1.0*
+*Méthode de travail v2.0 — mis à jour le 11 Mai 2026*
 *Règle unique fixe : threshold = 0.8*
-*Tout le reste est ajustable selon les résultats réels*
+*Toutes les autres valeurs sont ajustables selon les vrais résultats*

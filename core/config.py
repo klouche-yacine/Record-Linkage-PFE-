@@ -13,6 +13,8 @@
 #               Gradient Clipping, Gradient Accumulation, Warmup,
 #               CosineAnnealing, BOS/EOS, Cross-domain, Semi-hard
 #  STATUT     : ✅ COMPLET
+#  CORRECTIONS: C3 — get_viz_plots() lit "plots" directement à la racine YAML
+#                    (pas sous "viz" — section inexistante dans les YAML)
 # ==============================================================================
 
 import os
@@ -221,11 +223,11 @@ class Config:
     def get(self, section: str, key: str, default: Any = None) -> Any:
         """
         Lit une valeur depuis le YAML.
-        Supporte dot notation : cfg.get("preprocessing", "char.max_len")
+        Supporte dot notation : cfg.get("preprocessor", "cache.enabled")
 
         Parameters
         ----------
-        section : str  Section YAML (ex: "metric", "preprocessing")
+        section : str  Section YAML (ex: "metric", "preprocessor")
         key     : str  Clé simple ou dot notation (ex: "char.max_len")
         default : Any  Valeur retournée si absent
 
@@ -453,6 +455,17 @@ class Config:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def get_logs_dir(self, mode: str = "normal", makedirs: bool = False) -> Path:
+        """
+        results/{dataset}/{mode}/logs/
+        Répertoire des logs par loss écrits par tracker.py.
+        Utilisé par viz/plots.py _load_log() pour lire run_{loss}.log.
+        """
+        path = self.output_dir / mode / "logs"
+        if makedirs:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
     # ──────────────────────────────────────────────────────────────────────────
     # LOSSES
     # MIT L1 : BCE, Focal | MIT L2 : Contrastive, Triplet
@@ -603,7 +616,7 @@ class Config:
         MIT L2 : clear_on_vocab_change → cohérence vocab/cache
         """
         cache_dir = (
-            self._cfg.get("preprocessing", {})
+            self._cfg.get("preprocessor", {})
             .get("cache", {})
             .get("cache_dir", f"results/{self._dataset_name}/cache/")
         )
@@ -620,10 +633,8 @@ class Config:
 
         dblp_acm → retourne liste partielle (curves_train_val=False etc.)
         """
-        plots = (
-            self._cfg.get("viz", {})
-            .get("plots", {})
-        )
+        # Section "plots" directement à la racine du YAML (pas sous "viz")
+        plots = self._cfg.get("plots", {})
         return [name for name, enabled in plots.items() if enabled]
 
     # ──────────────────────────────────────────────────────────────────────────

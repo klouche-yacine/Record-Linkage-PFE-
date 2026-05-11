@@ -121,28 +121,28 @@ class Preprocessor:
         self._vocab_freq: dict = {}
         self._vocab_built: bool = False
 
-        # Paramètres depuis YAML
+        # Paramètres depuis YAML — section "preprocessor" (pas "preprocessing")
         self._max_len_base = cfg.get(
-            "preprocessing", f"{vocab_type}.max_len"
+            "preprocessor", f"max_len_{vocab_type}"
         )
         self._vocab_size_target = cfg.get(
-            "preprocessing", f"{vocab_type}.vocab_size"
+            "preprocessor", f"{vocab_type}_vocab_size"
         )
         self._ngram_range = tuple(
-            cfg.get("preprocessing", "ngram.ngram_range", default=[2, 3])
+            cfg.get("preprocessor", "ngram_range", default=[2, 3])
         )
         self._columns = cfg.get("dataset", "columns.text", default=[])
 
         # Cache
         self._cache_enabled = cfg.get(
-            "preprocessing", "cache.enabled", default=True
+            "preprocessor", "cache.enabled", default=True
         )
         self._clear_on_vocab_change = cfg.get(
-            "preprocessing", "cache.clear_on_vocab_change", default=True
+            "preprocessor", "cache.clear_on_vocab_change", default=True
         )
 
         # clear_on_start → reset cache au démarrage si activé
-        if cfg.get("preprocessing", "cache.clear_on_start", default=False):
+        if cfg.get("preprocessor", "cache.clear_on_start", default=False):
             self._clear_cache()
             logger.info(
                 f"[{cfg.dataset_name}] Cache vidé (clear_on_start=True)"

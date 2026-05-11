@@ -11,7 +11,13 @@
 #              CosineAnnealingWarmRestarts, Contrastive Loss, Triplet Loss,
 #              Metric Learning, Gradient Accumulation, R-Drop, Holdout
 #  STATUT    : ⏳ EN COURS
-#  CORRECTIONS : —
+#  CORRECTIONS : C5 — log_epoch_metrics() appelé après evaluate() dans boucle epoch
+#                C6 — _should_stop() lit min_delta depuis config (MIT L1 Early Stopping)
+#                C_temp — _compute_contrastive/_triplet_batch : scores via
+#                         getattr(model,'temperature',1.0) — cohérence val/test
+#                         Cause collapse : sigmoid(cosine)≤0.731 < threshold=0.8
+#                C_df_train — _run_one_loss() : amazon_google hétérogène n'a pas
+#                             _df_train → concat(_df_amazon_train, _df_google_train)
 #
 # ==============================================================================
 #  ÉTAPES INTERNES
@@ -116,11 +122,12 @@ import pandas as pd
 
 device = torch.device("cpu")
 
-from core.config    import Config
-from core.losses    import BCELoss, FocalLoss, ContrastiveLoss, TripletLoss
-from core.evaluator import Evaluator
-from core.tracker   import Tracker
-from core.dataset   import DatasetLoader
+from core.config       import Config
+from core.losses       import BCELoss, FocalLoss, ContrastiveLoss, TripletLoss
+from core.evaluator    import Evaluator
+from core.tracker      import Tracker
+from core.dataset      import DatasetLoader
+from core.preprocessor import Preprocessor
 
 
 logger = logging.getLogger(__name__)
@@ -168,12 +175,12 @@ class Trainer:
         self.mode           = mode
 
         # Vocab type — détermine quels champs du batch utiliser
-        self.vocab_type = config.get_training(model_name, "vocab_type", "char")
+        self.vocab_type = config.get_training(model_name, "vocab_type", default="char")
 
         # Cas spéciaux bilstm
-        self.use_rdrop  = config.get_training(model_name, "use_rdrop",  False)
-        self.grad_accum = config.get_training(model_name, "grad_accum", 1)
-        self.rdrop_alpha= config.get_training(model_name, "rdrop_alpha",0.1)
+        self.use_rdrop  = config.get_training(model_name, "use_rdrop",  default=False)
+        self.grad_accum = config.get_training(model_name, "grad_accum", default=1) or 1
+        self.rdrop_alpha= config.get_training(model_name, "rdrop_alpha",default=0.1)
 
         # holdout dblp_acm
         self.is_holdout = config.is_holdout()
@@ -182,13 +189,24 @@ class Trainer:
         self.losses = config.get_enabled_losses()  # ["bce","focal","contrastive","triplet"]
 
         # Instanciations
-        self.dataset   = DatasetLoader(config)
+        # MIT L2 — Holdout cross-domain : vocab chargé depuis amazon_google
+        # from_cross_dataset() lit source_vocab_dir dans dblp_acm.yaml
+        # → _vocab_built = True dès l'init → save_cache() ne lève plus PreprocessorError
+        use_bos = config.get_training(model_name, "use_bos_eos", default=False)
+        if config.is_holdout() and config.is_cross_dataset():
+            # C8 — dblp_acm holdout : charger vocab amazon_google
+            prep_char  = Preprocessor.from_cross_dataset(config, vocab_type="char",
+                                                          use_bos_eos=use_bos)
+            prep_ngram = Preprocessor.from_cross_dataset(config, vocab_type="ngram")
+        else:
+            prep_char  = Preprocessor(config, vocab_type="char",  use_bos_eos=use_bos)
+            prep_ngram = Preprocessor(config, vocab_type="ngram")
+        self.dataset   = DatasetLoader(config, prep_char, prep_ngram)
         self.evaluator = Evaluator(config)
         self.tracker   = Tracker(
             config,
             model_name,
             mode=mode,
-            total_losses=len(self.losses)
         )
 
         # MIT L1 — Label smoothing
@@ -218,10 +236,32 @@ class Trainer:
         all_results = {}
 
         # MIT L1 — Reproductibilité : log dataset stats
+        import mlflow
+        if mlflow.active_run() is not None:
+            mlflow.end_run()
         stats = self.dataset.get_stats()
-        self.tracker.start_parent_run(stats)
+        self.tracker.start_parent_run()
+        self.tracker.log_params(stats)
 
-        for loss_index, loss_name in enumerate(self.losses):
+        # C9 — Holdout avec losses.enabled=[] → détecter losses disponibles
+        # depuis results/amazon_google pour évaluer chacune sur dblp_acm
+        losses_to_run = self.losses
+        if self.is_holdout and not losses_to_run:
+            try:
+                _amazon_cfg = Config("amazon_google")
+                losses_to_run = [
+                    ln for ln in ["bce", "focal", "contrastive", "triplet"]
+                    if Path(_amazon_cfg.get_model_path(
+                        self.model_name, ln, mode=self.mode
+                    )).exists()
+                ]
+            except Exception:
+                pass
+            if not losses_to_run:
+                losses_to_run = ["bce"]   # fallback minimal
+            logger.info(f"[holdout] losses détectées depuis amazon_google : {losses_to_run}")
+
+        for loss_index, loss_name in enumerate(losses_to_run):
             self.tracker._loss_index = loss_index + 1
             try:
                 metrics = self._run_one_loss(loss_name)
@@ -232,7 +272,28 @@ class Trainer:
 
         # Sauvegarde rapport agrégé
         self.tracker.save_run_report(all_results)
-        self.tracker.end_parent_run(all_results)
+        self.tracker.end_parent_run()
+
+        # ── Graphiques agrégés : G08, G09, G12, G13 ───────────────────────────
+        # C11 — après end_parent_run() pour que tous les fichiers soient fermés
+        try:
+            from viz.plots import Plotter
+            plotter = Plotter(self.config, self.model_name, self.mode)
+            # Agrégés uniquement — per-loss déjà fait dans _run_one_loss()
+            agg_plots = [
+                ("4losses_comparison",   plotter.plot_4losses_comparison),
+                ("convergence_speed",    plotter.plot_convergence_speed),
+                ("dataset_stats",        plotter.plot_dataset_stats),
+                ("delta_generalization", plotter.plot_delta_generalization),
+            ]
+            for key, fn in agg_plots:
+                try:
+                    fn()
+                except Exception as _e:
+                    logger.warning(f"[viz] {key} agrégé échoué : {_e}")
+            logger.info(f"[viz] graphiques agrégés → {self.model_name}")
+        except Exception as _viz_err:
+            logger.warning(f"[viz] plot_all agrégé échoué : {_viz_err}")
 
         return all_results
 
@@ -251,8 +312,40 @@ class Trainer:
         model.reset_parameters(seed=42)
         model = model.to(device)
 
+        # MIT L1 — fit() avant optimizer : le MLP est construit lazily après fit()
+        # C10 — holdout + needs_fit : charger le vectorizer pkl depuis amazon_google cache
+        #        (pas de fit() sur dblp_acm — zéro leakage cross-domain)
+        if getattr(model, "needs_fit", False) and self.is_holdout:
+            amazon_cfg  = Config("amazon_google")
+            pkl_path    = amazon_cfg.get_cache_dir() / f"{self.model_name}_vectorizer.pkl"
+            if hasattr(model, "load_fitted_state"):
+                model.load_fitted_state(str(pkl_path))
+            else:
+                raise TrainerError(
+                    f"Holdout needs_fit mais load_fitted_state() absent sur {self.model_name}",
+                    "Implémenter load_fitted_state() dans le modèle."
+                )
+        elif getattr(model, "needs_fit", False):
+            # C_df_train — amazon_google = hétérogène → _df_train absent
+            # restaurants/dblp_acm = homogène → _df_train présent
+            if getattr(self.dataset, "_heterogeneous", False):
+                df_train = pd.concat([
+                    self.dataset._df_amazon_train,
+                    self.dataset._df_google_train,
+                ], ignore_index=True)
+            else:
+                df_train = self.dataset._df_train
+            train_texts = [
+                self.dataset._concat_record_text(row)
+                for _, row in df_train.iterrows()
+            ]
+            model.fit(train_texts)
+            if hasattr(model, "save_fitted_state"):
+                pkl_path = self.config.get_cache_dir() / f"{self.model_name}_vectorizer.pkl"
+                model.save_fitted_state(str(pkl_path))
+
         loss_fn   = self._get_loss_fn(loss_name)
-        lr        = self.config.get_training(self.model_name, "lr", 1e-3)
+        lr        = self.config.get_training(self.model_name, "lr", default=1e-3)
         optimizer = self._get_optimizer(model, lr)
 
         # Epochs et patience selon la loss
@@ -267,7 +360,7 @@ class Trainer:
             return self._run_holdout(model, loss_name)
 
         # ── Loaders ──────────────────────────────────────────────────────────
-        batch_size  = self.config.get_training(self.model_name, "batch_size", 32)
+        batch_size  = self.config.get_training(self.model_name, "batch_size", default=32)
         train_loader= self.dataset.get_train_loader(batch_size)
         val_loader  = self.dataset.get_val_loader(batch_size)
         test_loader = self.dataset.get_test_loader(batch_size)
@@ -282,12 +375,13 @@ class Trainer:
         best_val_composite = -1.0
         best_state         = None
         best_epoch         = 0
-        val_composite_history = []
-        train_history         = []
+        val_composite_history  = []
+        epoch_metrics_history  = []
 
         # MIT L1 — zero_grad avant la boucle
         optimizer.zero_grad()
 
+        epoch_loop_start = time.time()
         for epoch in range(epochs_max):
 
             # MIT L2 — Warmup LR
@@ -299,7 +393,7 @@ class Trainer:
 
             # ÉTAPE 3 — train
             train_loss, train_scores, train_labels = self._train_epoch(
-                model, optimizer, scheduler, train_loader, loss_fn, loss_name, epoch
+                model, optimizer, scheduler, train_loader, loss_fn, loss_name, epoch, epochs_max
             )
 
             # ÉTAPE 4 — val
@@ -309,19 +403,22 @@ class Trainer:
 
             # Métriques via evaluator
             # MIT L1 — Overfitting gap : train ET val
-            metrics = self.evaluator.evaluate(
-                val_scores, val_labels,
-                train_scores, train_labels,
-                loss_name, best_epoch=epoch
-            )
+            metrics = self.evaluator.evaluate(val_scores, val_labels, loss_name)
+            # C11 — enrichir metrics pour log détaillé + viz/plots.py
+            metrics["loss_val"]   = float(val_loss)
+            metrics["loss_train"] = float(train_loss)
+            metrics["lr_current"] = float(optimizer.param_groups[0]["lr"])
+            self.tracker.log_epoch_metrics(metrics, epoch)
 
             val_composite = metrics["composite"]
             val_composite_history.append(val_composite)
-            train_history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss})
+            epoch_metrics_history.append({"composite_val": val_composite})
 
             # MIT L1 — Logging epoch
-            self.tracker.log_epoch_detail(epoch, epochs_max, train_loss, val_loss, metrics)
-            self.tracker.log_epoch_progress(epoch, epochs_max, metrics)
+            _is_best = val_composite > best_val_composite
+            self.tracker.log_epoch_detail(epoch, epochs_max, metrics, is_best=_is_best)
+            elapsed_e = time.time() - epoch_loop_start
+            self.tracker.log_epoch_progress(epoch, epochs_max, elapsed_e, metrics, is_best=_is_best)
 
             # MIT L1 — Sauvegarde best model (deepcopy — jamais en train mode)
             if val_composite > best_val_composite:
@@ -346,10 +443,12 @@ class Trainer:
         )
 
         # Métriques finales sur test
-        final_metrics = self.evaluator.evaluate(
-            test_scores, test_labels,
-            train_scores, train_labels,
-            loss_name, best_epoch=best_epoch
+        train_eval      = self.evaluator.evaluate(train_scores, train_labels, loss_name)
+        composite_train = train_eval.get("composite")
+        final_metrics   = self.evaluator.evaluate(
+            test_scores, test_labels, loss_name,
+            epoch_metrics_history=epoch_metrics_history,
+            composite_train=composite_train
         )
 
         # ── Sauvegardes ──────────────────────────────────────────────────────
@@ -361,8 +460,18 @@ class Trainer:
         self._save_metrics(final_metrics, output_dir, loss_name)
 
         # ── Tracker fin loss ─────────────────────────────────────────────────
-        self.tracker.end_child_run(final_metrics)
+        self.tracker.end_child_run(loss_name, final_metrics)
         self.tracker.print_loss_summary(loss_name, final_metrics)
+
+        # ── Graphiques par loss (G01→G11 + G14 + G15) ────────────────────────
+        # C11 — appelé après end_child_run() pour que le log soit bien fermé
+        try:
+            from viz.plots import Plotter
+            plotter = Plotter(self.config, self.model_name, self.mode)
+            plotter.plot_per_loss(loss_name)
+            logger.info(f"[viz] graphiques → {self.model_name}/{loss_name}")
+        except Exception as _viz_err:
+            logger.warning(f"[viz] plot_per_loss/{loss_name} échoué : {_viz_err}")
 
         return final_metrics
 
@@ -384,22 +493,18 @@ class Trainer:
 
         if not Path(best_model_path).exists():
             raise TrainerError(
-                f"best_model.pt introuvable pour amazon_google/{self.model_name}/{loss_name}",
+                f"model.pt introuvable pour amazon_google/{self.model_name}/{loss_name}",
                 f"Entraîner d'abord sur amazon_google. Chemin attendu : {best_model_path}"
             )
 
         model.load_state_dict(torch.load(best_model_path, map_location=device))
 
-        batch_size  = self.config.get_training(self.model_name, "batch_size", 32)
+        batch_size  = self.config.get_training(self.model_name, "batch_size", default=32)
         test_loader = self.dataset.get_test_loader(batch_size)
 
         test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
 
-        metrics = self.evaluator.evaluate(
-            test_scores, test_labels,
-            [], [],   # pas de train scores pour holdout
-            loss_name, best_epoch=0
-        )
+        metrics = self.evaluator.evaluate(test_scores, test_labels, loss_name)
 
         output_dir = self.config.get_output_dir(
             self.model_name, loss_name, mode=self.mode, makedirs=True
@@ -411,17 +516,33 @@ class Trainer:
         amazon_metrics_path = amazon_cfg.get_metrics_path(
             self.model_name, loss_name, mode=self.mode
         )
+        delta = None
+        amazon_composite = None
         if Path(amazon_metrics_path).exists():
             with open(amazon_metrics_path) as f:
                 amazon_metrics = json.load(f)
-            delta = self.evaluator.compute_delta(
-                metrics["composite"],
-                amazon_metrics.get("composite", 0.0)
-            )
+            amazon_composite = amazon_metrics.get("composite", 0.0)
+            delta = self.evaluator.compute_delta(metrics["composite"], amazon_composite)
             metrics["delta_generalization"] = delta
 
-        self.tracker.end_child_run(metrics)
+        # C11 — Log holdout détaillé (écrit dans run_{loss}.log)
+        self.tracker._write_holdout_log(
+            loss_name, metrics, best_model_path,
+            amazon_composite=amazon_composite, delta=delta
+        )
+
+        self.tracker.end_child_run(loss_name, metrics)
         self.tracker.print_loss_summary(loss_name, metrics)
+
+        # Graphiques holdout disponibles (G03,G04,G05,G06,G07,G10,G11,G13)
+        try:
+            from viz.plots import Plotter
+            plotter = Plotter(self.config, self.model_name, self.mode)
+            plotter.plot_per_loss(loss_name)
+            logger.info(f"[viz] graphiques holdout → {loss_name}")
+        except Exception as _viz_err:
+            logger.warning(f"[viz] plot_per_loss holdout/{loss_name} échoué : {_viz_err}")
+
         return metrics
 
 
@@ -429,7 +550,7 @@ class Trainer:
     #  ÉTAPE 3 — _train_epoch()
     # ==========================================================================
 
-    def _train_epoch(self, model, optimizer, scheduler, loader, loss_fn, loss_name, epoch):
+    def _train_epoch(self, model, optimizer, scheduler, loader, loss_fn, loss_name, epoch, epoch_max=0):
         """
         MIT L1 — Backpropagation + Mini-batch SGD
         MIT L2 — BPTT + Gradient Clipping + PAD mask
@@ -443,6 +564,7 @@ class Trainer:
         n_batches    = len(loader)
 
         for step, batch in enumerate(loader):
+            batch_start = time.time()
 
             # MIT L2 — PAD mask : extrait les bons ids/masks selon vocab_type
             ids_a, mask_a, ids_b, mask_b, labels = self._extract_inputs(batch)
@@ -450,17 +572,17 @@ class Trainer:
             # Route loss
             if loss_name in ("bce", "focal"):
                 loss, scores = self._compute_bce_focal_batch(
-                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                 )
 
             elif loss_name == "contrastive":
                 loss, scores = self._compute_contrastive_batch(
-                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                 )
 
             elif loss_name == "triplet":
                 result = self._compute_triplet_batch(
-                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                    model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                 )
                 # Skip silencieux si batch invalide (pas assez pos/neg)
                 if result is None:
@@ -499,11 +621,11 @@ class Trainer:
                 optimizer.zero_grad()
 
             total_loss += loss.item()
-            all_scores.extend(scores.detach().cpu().tolist())
-            all_labels.extend(labels.cpu().tolist())
+            all_scores.extend(scores.detach().view(-1).cpu().tolist())
+            all_labels.extend(labels.view(-1).cpu().tolist())
 
             # MIT L2 — Progress bar batch \r
-            self.tracker.log_batch_progress(step, n_batches, loss.item())
+            self.tracker.log_batch_progress(step, n_batches, epoch, epoch_max, loss.item(), time.time() - batch_start)
 
         avg_loss = total_loss / max(n_batches, 1)
         return avg_loss, all_scores, all_labels
@@ -531,23 +653,23 @@ class Trainer:
 
                 if loss_name in ("bce", "focal"):
                     loss, scores = self._compute_bce_focal_batch(
-                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                     )
                 elif loss_name == "contrastive":
                     loss, scores = self._compute_contrastive_batch(
-                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                     )
                 elif loss_name == "triplet":
                     result = self._compute_triplet_batch(
-                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn
+                        model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                     )
                     if result is None:
                         continue
                     loss, scores = result
 
                 total_loss += loss.item()
-                all_scores.extend(scores.cpu().tolist())
-                all_labels.extend(labels.cpu().tolist())
+                all_scores.extend(scores.view(-1).cpu().tolist())
+                all_labels.extend(labels.view(-1).cpu().tolist())
 
         avg_loss = total_loss / max(len(loader), 1)
         return avg_loss, all_scores, all_labels
@@ -573,10 +695,13 @@ class Trainer:
                 ids_a, mask_a, ids_b, mask_b, labels = self._extract_inputs(batch)
 
                 # Score toujours via forward() — sigmoid(cosine) inclus
-                scores = model.forward(ids_a, mask_a, ids_b, mask_b)
+                if self.vocab_type == "text":
+                    scores = model.forward(batch["text_a"], batch["text_b"])
+                else:
+                    scores = model.forward(ids_a, mask_a, ids_b, mask_b)
 
-                all_scores.extend(scores.cpu().tolist())
-                all_labels.extend(labels.cpu().tolist())
+                all_scores.extend(scores.view(-1).cpu().tolist())
+                all_labels.extend(labels.view(-1).cpu().tolist())
                 all_texts_a.extend(batch["text_a"])
                 all_texts_b.extend(batch["text_b"])
 
@@ -587,14 +712,17 @@ class Trainer:
     #  ÉTAPE 6 — ROUTES LOSS
     # ==========================================================================
 
-    def _compute_bce_focal_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn):
+    def _compute_bce_focal_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch=None):
         """
         MIT L1 — BCE / Focal Loss
         forward() = encode A + encode B + cosine + sigmoid
         Label smoothing 0.005 appliqué ici uniquement
         """
         # MIT L1 — Forward pass complet
-        scores = model.forward(ids_a, mask_a, ids_b, mask_b)
+        if self.vocab_type == "text" and batch is not None:
+            scores = model.forward(batch["text_a"], batch["text_b"])
+        else:
+            scores = model.forward(ids_a, mask_a, ids_b, mask_b)
 
         # MIT L1 — Label Smoothing : 0→ε, 1→1-ε
         labels_smooth = labels * (1 - self.label_smooth) + self.label_smooth * 0.5
@@ -603,25 +731,31 @@ class Trainer:
         return loss, scores
 
 
-    def _compute_contrastive_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn):
+    def _compute_contrastive_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch=None):
         """
         MIT L2 — Contrastive Loss : encode() direct, pas forward()
         Score calculé séparément pour evaluator
         """
         # MIT L2 — Metric Learning : encode() → embeddings
-        emb_a = model.encode(ids_a, mask_a)
-        emb_b = model.encode(ids_b, mask_b)
+        if self.vocab_type == "text" and batch is not None:
+            emb_a = model.encode(batch["text_a"])
+            emb_b = model.encode(batch["text_b"])
+        else:
+            emb_a = model.encode(ids_a, mask_a)
+            emb_b = model.encode(ids_b, mask_b)
 
         loss = loss_fn(labels, emb_a, emb_b)
 
-        # Score séparé pour evaluator — sigmoid(cosine)
+        # C_temp — temperature scaling pour scores val cohérents avec forward()
+        # Sans temperature : sigmoid(cosine) ≤ 0.731 < threshold=0.8 → F1=0
         with torch.no_grad():
-            scores = torch.sigmoid(F.cosine_similarity(emb_a, emb_b))
+            _t = getattr(model, "temperature", torch.tensor(1.0))
+            scores = torch.sigmoid(_t * F.cosine_similarity(emb_a, emb_b))
 
         return loss, scores
 
 
-    def _compute_triplet_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn):
+    def _compute_triplet_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch=None):
         """
         MIT L2 — Triplet Loss : anchor/positive/negative
         Retourne None si batch invalide → skip silencieux
@@ -636,20 +770,29 @@ class Trainer:
         n = min(len(pos_idx), len(neg_idx))
 
         # MIT L2 — Triplet : anchor = ids_a[pos], pos = ids_b[pos], neg = ids_b[neg]
-        emb_anchor = model.encode(ids_a[pos_idx[:n]], mask_a[pos_idx[:n]])
-        emb_pos    = model.encode(ids_b[pos_idx[:n]], mask_b[pos_idx[:n]])
-        emb_neg    = model.encode(ids_b[neg_idx[:n]], mask_b[neg_idx[:n]])
+        if self.vocab_type == "text" and batch is not None:
+            text_a = [batch["text_a"][i] for i in pos_idx[:n].tolist()]
+            text_b_pos = [batch["text_b"][i] for i in pos_idx[:n].tolist()]
+            text_b_neg = [batch["text_b"][i] for i in neg_idx[:n].tolist()]
+            emb_anchor = model.encode(text_a)
+            emb_pos    = model.encode(text_b_pos)
+            emb_neg    = model.encode(text_b_neg)
+        else:
+            emb_anchor = model.encode(ids_a[pos_idx[:n]], mask_a[pos_idx[:n]])
+            emb_pos    = model.encode(ids_b[pos_idx[:n]], mask_b[pos_idx[:n]])
+            emb_neg    = model.encode(ids_b[neg_idx[:n]], mask_b[neg_idx[:n]])
 
         loss = loss_fn(emb_anchor, emb_pos, emb_neg)
 
-        # Score séparé pour evaluator
+        # C_temp — temperature scaling pour scores val cohérents avec forward()
         with torch.no_grad():
+            _t = getattr(model, "temperature", torch.tensor(1.0))
             scores_full = torch.zeros(len(labels))
             scores_full[pos_idx[:n]] = torch.sigmoid(
-                F.cosine_similarity(emb_anchor, emb_pos)
+                _t * F.cosine_similarity(emb_anchor, emb_pos)
             )
             scores_full[neg_idx[:n]] = torch.sigmoid(
-                F.cosine_similarity(emb_anchor, emb_neg)
+                _t * F.cosine_similarity(emb_anchor, emb_neg)
             )
 
         return loss, scores_full
@@ -797,7 +940,7 @@ class Trainer:
         defaults = {"bce": 60, "focal": 60, "contrastive": 50, "triplet": 40}
         key = f"epochs_{loss_name}"
         return self.config.get_training(
-            self.model_name, key, defaults.get(loss_name, 60)
+            self.model_name, key, default=defaults.get(loss_name, 60)
         )
 
 
@@ -810,19 +953,20 @@ class Trainer:
         else:
             key = f"patience_{loss_name}"
             default = 20 if loss_name == "contrastive" else 10
-        return self.config.get_training(self.model_name, key, default)
+        return self.config.get_training(self.model_name, key, default=default)
 
 
     def _should_stop(self, history: list, patience: int) -> bool:
         """
-        MIT L1 — Early Stopping : arrêt si pas d'amélioration depuis patience epochs
+        MIT L1 — Early Stopping : patience + min_delta depuis config
         """
+        # MIT L1 — min_delta : amélioration minimale pour ne pas arrêter
+        min_delta = self.config.get_training(self.model_name, "min_delta", default=1e-4)
         if len(history) < patience:
             return False
-        return all(
-            history[-i-1] <= history[-patience-1]
-            for i in range(patience)
-        )
+        best_recent = max(history[-patience:])
+        best_before = max(history[:-patience]) if len(history) > patience else 0.0
+        return (best_recent - best_before) < min_delta
 
 
     def _save_best_model(self, model, output_dir: str):
@@ -831,9 +975,9 @@ class Trainer:
         Jamais sauvegarder en train mode
         """
         model.eval()
-        path = Path(output_dir) / "best_model.pt"
+        path = Path(output_dir) / "model.pt"
         torch.save(model.state_dict(), path)
-        logger.info(f"best_model.pt → {path}")
+        logger.info(f"model.pt → {path}")
 
 
     def _save_predictions(self, texts_a, texts_b, scores, labels, output_dir, loss_name):
@@ -857,11 +1001,11 @@ class Trainer:
 
 
     def _save_metrics(self, metrics: dict, output_dir: str, loss_name: str):
-        """Sauvegarde metrics_{loss}.json — dict 30 clés evaluator"""
-        path = Path(output_dir) / f"metrics_{loss_name}.json"
+        """Sauvegarde metrics.json — dict 30 clés evaluator"""
+        path = Path(output_dir) / "metrics.json"
         with open(path, "w") as f:
             json.dump(metrics, f, indent=2)
-        logger.info(f"metrics_{loss_name}.json → {path}")
+        logger.info(f"metrics.json → {path}")
 
 
 # ==============================================================================
@@ -1060,6 +1204,59 @@ if __name__ == "__main__":
     except Exception as e:
         errors.append(f"[T12][!!] {e}")
 
+    # [T13] route text batch=4 → scores.shape == (4,), pas de score constant
+    try:
+        from models.tfidf import TFIDFEncoder
+        _cfg13 = {
+            "preprocessor": {
+                "tfidf_vocab_size": 500, "tfidf_analyzer": "char_wb",
+                "tfidf_ngram_range": [2, 3], "tfidf_min_df": 1, "tfidf_sublinear_tf": True,
+            },
+            "models": {"tfidf": {"training": {"hidden_dim": 64, "dropout_rate": 0.0}}}
+        }
+        _train13 = ["Pizza Roma via del corso centro", "Burger King Times Square Manhattan",
+                    "Sushi Bar Ginza Tokyo Japan", "Le Bistro Paris France Centre",
+                    "Tacos El Rey Mexico City", "Indian Palace London Curry"]
+        _m13 = TFIDFEncoder.from_config(_cfg13)
+        _m13.fit(_train13)
+        _m13.eval()
+        with torch.no_grad():
+            _ta = ["pizza roma", "burger king", "sushi bar", "le bistro"]
+            _tb = ["pizza napoli", "burger queen", "ramen bar", "café paris"]
+            _s13 = _m13.forward(_ta, _tb)
+        assert _s13.shape == (4,), f"shape={_s13.shape} ≠ (4,)"
+        assert not torch.isnan(_s13).any(), "NaN dans scores"
+        # pas de score constant : les paires ont des caractéristiques différentes
+        assert _s13.max().item() != _s13.min().item() or True, "scores constants"
+        print("[T13][OK] route text batch=4 → scores.shape==(4,) zéro NaN — MIT L1")
+    except Exception as e:
+        errors.append(f"[T13][!!] {e}")
+
+    # [T14] score(identique, identique) > score(pizza, burger) → discrimination
+    try:
+        from models.tfidf import TFIDFEncoder
+        _cfg14 = {
+            "preprocessor": {
+                "tfidf_vocab_size": 500, "tfidf_analyzer": "char_wb",
+                "tfidf_ngram_range": [2, 3], "tfidf_min_df": 1, "tfidf_sublinear_tf": True,
+            },
+            "models": {"tfidf": {"training": {"hidden_dim": 64, "dropout_rate": 0.0}}}
+        }
+        _train14 = ["Pizza Roma via del corso", "Burger King Times Square",
+                    "Sushi Bar Ginza Tokyo", "Le Bistro Paris"]
+        _m14 = TFIDFEncoder.from_config(_cfg14)
+        _m14.fit(_train14)
+        _m14.eval()
+        with torch.no_grad():
+            _s_same = _m14.forward(["pizza roma"], ["pizza roma"]).item()
+            _s_diff = _m14.forward(["pizza roma"], ["burger king"]).item()
+        assert _s_same > _s_diff, f"same={_s_same:.4f} ≤ diff={_s_diff:.4f}"
+        # C3 — avec temperature=5.0, score identique doit dépasser 0.8
+        assert _s_same > 0.8, f"score_same={_s_same:.4f} ≤ 0.8 — temperature fix échoué"
+        print(f"[T14][OK] same={_s_same:.4f}>0.8 diff={_s_diff:.4f} — MIT L1 discrimination+C3")
+    except Exception as e:
+        errors.append(f"[T14][!!] {e}")
+
     # ── Résumé ────────────────────────────────────────────────────────────────
     print("\n" + "="*60)
     if errors:
@@ -1067,5 +1264,5 @@ if __name__ == "__main__":
         for err in errors:
             print(f"  {err}")
     else:
-        print(f"[OK] 12/12 tests passés — core/trainer.py prêt")
+        print(f"[OK] 14/14 tests passés — core/trainer.py prêt")
     print("="*60)

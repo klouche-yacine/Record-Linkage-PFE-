@@ -61,6 +61,7 @@ dataset:
 # MIT L2 : vocab df_train uniquement → règle absolue zéro leakage
 # ──────────────────────────────────────────────────────────────────────────────
 preprocessor:
+  text_columns:       [title, authors, venue, year]  # C9 — aligné sur dataset.columns.text
   char_vocab_size:    100
   max_len_char:       128
   ngram_vocab_size:   5000
@@ -90,7 +91,7 @@ preprocessor:
 # ──────────────────────────────────────────────────────────────────────────────
 cross_dataset:
   source_dataset:     amazon_google
-  source_vocab_dir:   results/amazon_google/
+  source_vocab_dir:   results/amazon_google/cache/
   source_results_dir: results/amazon_google/
   delta_log: true     # log delta = composite_dblp - composite_amazon
 

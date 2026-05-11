@@ -30,6 +30,15 @@
 #                    (real_vocab_size peut être < max_features)
 #               C2 — _run_holdout() chemin model.pt corrigé (M9 alignement)
 #                    recherche dynamique du meilleur loss via metrics.json
+#               C3 — temperature nn.Parameter(5.0) dans forward() :
+#                    sigmoid(1.0)=0.731 < threshold=0.8 → F1 structurellement 0
+#                    sigmoid(temperature×cosine) dé-plafonne les scores
+#                    MIT L1 : temperature scaling = calibration apprise par backprop
+#               C4 — temperature.clamp(0.1, 10.0) dans forward() :
+#                    sans clamp, gradient peut pousser temperature → +inf
+#                    → sigmoid sature → gradient ≈ 0 → collapse gradient
+#               C5 — _temperature_init depuis config (R01 zéro valeur en dur)
+#                    + reset propre dans reset_parameters() → reproductibilité
 # ==============================================================================
 
 import os
@@ -148,6 +157,14 @@ class TFIDFEncoder(SiameseBase):
         # → mlp est None à l'init, construit dans fit() après vectorizer.fit().
         self.mlp = None  # → construit dans _build_mlp() appelé par fit()
 
+        # C3/C5 — Temperature scaling lu depuis config (R01 zéro valeur en dur)
+        # sigmoid(1.0)=0.731 < threshold=0.8 → F1=0 sans temperature
+        # _temperature_init stocké pour reset propre entre les 4 losses (C5)
+        self._temperature_init = float(
+            _cfg_train(config, model_name, "temperature_init", 5.0)
+        )
+        self.temperature = nn.Parameter(torch.tensor(self._temperature_init))
+
         self.to(device)
 
     def _build_mlp(self, real_vocab_size: int) -> None:
@@ -184,9 +201,14 @@ class TFIDFEncoder(SiameseBase):
         emb_a = self.encode(text_a)   # [batch, hidden_dim]
         emb_b = self.encode(text_b)   # [batch, hidden_dim]
 
-        # MIT L1 — Score : cosine similarity → sigmoid → P(match)
-        cosine = F.cosine_similarity(emb_a, emb_b, dim=1)   # [-1, 1]
-        score  = torch.sigmoid(cosine)                        # [0, 1]
+        # C3 — Temperature scaling : sigmoid(t×cosine) dé-plafonne score > 0.731
+        # C4 — clamp(0.1, 5.0) : max abaissé à 5.0 pour réduire les FP cross-domain
+        #       Avec t=5.0 : cosine > 0.277 → MATCH (trop permissif sur dblp_acm)
+        #       Avec t=2.0 : cosine > 0.693 → MATCH (plus sélectif, moins de FP)
+        #       C12 — max=5.0 combiné à temperature_init=2.0 → frontière cosine ≥ 0.46
+        cosine = F.cosine_similarity(emb_a, emb_b, dim=1)           # [-1, 1]
+        t      = self.temperature.clamp(min=0.1, max=5.0)            # C12 : max 10→5
+        score  = torch.sigmoid(t * cosine)                           # (0, 1)
         return score
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -367,6 +389,11 @@ class TFIDFEncoder(SiameseBase):
                 if hasattr(layer, "reset_parameters"):
                     layer.reset_parameters()
 
+        # C5 — Reset temperature à _temperature_init (R01 : pas de valeur en dur)
+        # Garantit comparaison fair entre les 4 losses (même init)
+        _t_init = getattr(self, "_temperature_init", 5.0)
+        self.temperature.data.fill_(_t_init)
+
         # Recrée un vectorizer vierge — doit être refitté
         self._vectorizer = TfidfVectorizer(
             max_features = self.vocab_size,
@@ -404,6 +431,7 @@ class TFIDFEncoder(SiameseBase):
             "dropout_rate":       self.dropout_rate,
             "n_params":           (sum(p.numel() for p in self.mlp.parameters())
                                    if self.mlp is not None else 0),
+            "temperature":        float(self.temperature.item()),  # C3
             "mit_l1": (
                 "TF-IDF char_wb ngram[2,4] + MLP(Linear→BN→ReLU→Drop→Linear)"
                 " + Zéro leakage + seed=42"

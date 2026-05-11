@@ -346,13 +346,13 @@ models:
       dropout:      0.3
       lr:           1.0e-3
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 1.0e-4     # v2 : 1e-5 → 1e-4 (régularisation L2 plus forte)
       epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet:     40
+      epochs_triplet:     60   # v2 : 40 → 60 (plus de temps pour triplet)
       patience_bce:         30
       patience_contrastive: 20
-      patience_triplet:     10
+      patience_triplet:     20  # v2 : 10 → 20 (patience plus longue)
       scheduler:          null
       warmup_epochs:      0
       warmup_start_lr:    0.0
@@ -362,6 +362,10 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      # C12 — température basse : frontière cosine > 0.693 (était 0.277 avec t=5.0)
+      # sigmoid(2.0 × cosine) ≥ 0.8  ↔  cosine ≥ 0.693
+      # Réduit drastiquement les FP cross-domain (851 → cible < 300)
+      temperature_init: 2.0    # v2 : 5.0 → 2.0
     tuning_best:
       bce_focal:   {}
       contrastive: {}
