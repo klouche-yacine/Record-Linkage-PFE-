@@ -137,11 +137,17 @@ class Tracker:
         self._loss_start:         Optional[float] = None
         self._optuna_start:       Optional[float] = None
         self._optuna_trials_log:  List[dict]       = []
-        self._total_losses        = len(_VALID_LOSSES)
+        # Enabled losses depuis YAML — pour numérotation 1/N correcte
+        try:
+            self._enabled_losses = cfg.get_enabled_losses()
+        except Exception:
+            self._enabled_losses = list(_VALID_LOSSES)
+        self._total_losses        = len(self._enabled_losses) if self._enabled_losses else len(_VALID_LOSSES)
         self._loss_index          = 0
 
         # E3 — fichier log dédié par loss (handle ouvert entre start/end_child_run)
         self._loss_log_fh:        Optional[object] = None
+        self._loss_jsonl_fh:      Optional[object] = None   # JSON Lines séparé → viz/plots.py
 
         # Logger unifié
         self._logger = self._build_logger()
@@ -310,8 +316,12 @@ class Tracker:
         self._current_loss = loss_name
 
         # E12 — timer par loss
-        self._loss_start  = time.time()
-        self._loss_index += 1
+        self._loss_start = time.time()
+        # Numérotation 1-based depuis liste enabled_losses → bce=1, focal=2, ...
+        if loss_name in self._enabled_losses:
+            self._loss_index = self._enabled_losses.index(loss_name) + 1
+        else:
+            self._loss_index += 1   # holdout ou trial Optuna : incrémente simplement
 
         # E3 — ouvre logs/run_{loss}.log dédié
         self._open_loss_log(loss_name)
@@ -388,13 +398,80 @@ class Tracker:
 
     def log_summary_metrics(self, metrics: dict) -> None:
         """
-        Logue les métriques finales sur le parent run (pas de step=).
+        Logue les métriques finales sur le run courant (parent ou child — pas de step=).
         MIT L1 — Early Stopping : best_epoch tracé
         MIT L2 — Généralisation : delta cross-domain tracé
         """
-        safe = {k: float(v) for k, v in metrics.items() if v is not None}
-        mlflow.log_metrics(safe)
+        safe = {}
+        for k, v in metrics.items():
+            if v is None:
+                continue
+            try:
+                safe[str(k)] = float(v)
+            except (ValueError, TypeError):
+                pass  # ignore non-numériques (status, loss_name, etc.)
+        if safe:
+            mlflow.log_metrics(safe)
         self.info(f"  log_summary_metrics() : {list(safe.keys())}")
+
+    def log_final_run_metrics(self, loss_name: str, final_metrics: dict) -> None:
+        """
+        Logue le résumé complet d'un child run après la boucle d'entraînement.
+        Inclut : composite/auc/f1/recall/precision/accuracy finaux (sur test),
+                 tp/tn/fp/fn, best_epoch, gap, delta, status, convergence_speed.
+
+        MIT L1 — Reproductibilité : tous les résultats finaux tracés
+        MIT L2 — Généralisation : delta cross-domain tracé si disponible
+        """
+        summary = {}
+
+        # Métriques finales test (préfixe 'test_' pour distinguer des val)
+        for key in ("composite", "auc", "f1", "recall", "precision", "accuracy",
+                    "average_precision"):
+            v = final_metrics.get(key)
+            if v is not None:
+                try:
+                    summary[f"test_{key}"] = float(v)
+                except (ValueError, TypeError):
+                    pass
+
+        # Confusion matrix
+        for key in ("tp", "tn", "fp", "fn", "n_samples", "n_pos", "n_neg",
+                    "n_near_miss", "n_high_confidence_fp", "n_high_confidence_fn"):
+            v = final_metrics.get(key)
+            if v is not None:
+                try:
+                    summary[key] = float(v)
+                except (ValueError, TypeError):
+                    pass
+
+        # Dynamiques
+        for key in ("best_epoch", "convergence_speed"):
+            v = final_metrics.get(key)
+            if v is not None and key != "convergence_speed":
+                try:
+                    summary[key] = float(v)
+                except (ValueError, TypeError):
+                    pass
+
+        # Gap + delta
+        gap = final_metrics.get("gap")
+        if gap is not None:
+            try:
+                summary["final_gap"] = float(gap)
+            except (ValueError, TypeError):
+                pass
+
+        delta = final_metrics.get("delta_generalization")
+        if delta is not None:
+            try:
+                summary["delta_generalization"] = float(delta)
+            except (ValueError, TypeError):
+                pass
+
+        if summary:
+            mlflow.log_metrics(summary)
+        self.info(f"  log_final_run_metrics({loss_name}) : {len(summary)} clés")
 
 
     # ── Log Métriques par Epoch ───────────────────────────────────────────────
@@ -413,15 +490,24 @@ class Tracker:
         """
         log_dict = {}
 
-        for key in ("composite", "auc", "f1", "recall", "precision"):
+        # ── Métriques de validation (suffixe _val) ────────────────────────
+        for key in ("composite", "auc", "f1", "recall", "precision", "accuracy"):
             if key in metrics and metrics[key] is not None:
                 log_dict[f"{key}_val"] = float(metrics[key])
 
+        # ── Overfitting gap (MIT L1) ──────────────────────────────────────
         if "gap" in metrics and metrics["gap"] is not None:
             log_dict["gap"] = float(metrics["gap"])
 
-        if "loss_val" in metrics and metrics["loss_val"] is not None:
-            log_dict["loss_val"] = float(metrics["loss_val"])
+        # ── Dynamiques d'entraînement ─────────────────────────────────────
+        # loss_val / loss_train — courbes de convergence
+        for key in ("loss_val", "loss_train"):
+            if key in metrics and metrics[key] is not None:
+                log_dict[key] = float(metrics[key])
+
+        # lr_current — warmup + cosine schedule visible dans MLflow
+        if "lr_current" in metrics and metrics["lr_current"] is not None:
+            log_dict["lr"] = float(metrics["lr_current"])
 
         if log_dict:
             mlflow.log_metrics(log_dict, step=epoch)
@@ -504,23 +590,29 @@ class Tracker:
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
         """Console propre fin de chaque loss. (E6)"""
-        comp = metrics.get("composite", 0) or 0
-        auc  = metrics.get("auc", 0) or 0
-        f1   = metrics.get("f1", 0) or 0
-        gap  = metrics.get("gap") or 0   # or 0 guard — None en holdout (pas de train)
-        stat = metrics.get("status", "N/A")
-        best = metrics.get("best_epoch", "N/A")
+        comp   = metrics.get("composite", 0) or 0
+        auc    = metrics.get("auc",       0) or 0
+        f1     = metrics.get("f1",        0) or 0
+        recall = metrics.get("recall",    0) or 0
+        prec   = metrics.get("precision", 0) or 0
+        acc    = metrics.get("accuracy",  0) or 0
+        gap    = metrics.get("gap") or 0   # or 0 guard — None en holdout (pas de train)
+        stat   = metrics.get("status", "N/A")
+        best   = metrics.get("best_epoch", "N/A")
 
         if _COLORAMA:
             gc = Fore.GREEN if gap < 0.10 else Fore.YELLOW
             print(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
             print(Fore.WHITE + f"     composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}")
+            print(Fore.WHITE + f"     recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
             print(gc + f"     gap={gap:.4f}  status={stat}  best_epoch={best}" + Style.RESET_ALL)
         else:
             print(f"\nSUMMARY {loss_name}: composite={comp:.4f} auc={auc:.4f} f1={f1:.4f}")
+            print(f"  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
             print(f"  gap={gap:.4f} status={stat} best_epoch={best}")
         self._logger.info(
-            f"SUMMARY {loss_name}: composite={comp:.4f} gap={gap:.4f} status={stat}"
+            f"SUMMARY {loss_name}: composite={comp:.4f} recall={recall:.4f} "
+            f"precision={prec:.4f} accuracy={acc:.4f} gap={gap:.4f} status={stat}"
         )
 
 
@@ -878,23 +970,131 @@ class Tracker:
 
     # ── E3/E4 — Log dédié par loss ────────────────────────────────────────────
 
+    # ── Constantes table ──────────────────────────────────────────────────────
+    _TBL_TOP = (
+        "  ┌───────┬───────────┬───────┬───────┬────────┬───────────"
+        "┬──────────┬──────────┬──────────┬─────────┬────────────┐\n"
+    )
+    _TBL_HEAD = (
+        "  │  Ep   │ Composite │  AUC  │  F1   │ Recall │ Precision "
+        "│ L.train  │  L.val   │    LR    │   Gap   │   Status   │\n"
+    )
+    _TBL_SEP = (
+        "  ├───────┼───────────┼───────┼───────┼────────┼───────────"
+        "┼──────────┼──────────┼──────────┼─────────┼────────────┤\n"
+    )
+    _TBL_BOT = (
+        "  └───────┴───────────┴───────┴───────┴────────┴───────────"
+        "┴──────────┴──────────┴──────────┴─────────┴────────────┘\n"
+    )
+
     def _open_loss_log(self, loss_name: str) -> None:
         """
         Ouvre logs/run_{loss}.log dédié pour ce child run. (E3)
         Crée le dossier logs/ si absent.
+        [FIX-B7] Ajoute tableau hyperparamètres avant le tableau d'entraînement.
         """
         logs_dir = self._results_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"run_{loss_name}.log"
-        self._loss_log_fh = open(log_path, "a", encoding="utf-8")
+        self._loss_log_fh = open(log_path, "w", encoding="utf-8")
         self._loss_log_fh.write(
-            f"\n{'='*64}\n"
-            f"  {loss_name.upper()} — {self._model_name} | {self._dataset} | {self._mode}\n"
-            f"  Démarré : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"{'='*64}\n"
+            f"\n{'═'*80}\n"
+            f"  {loss_name.upper()} — {self._model_name} | {self._dataset} | {self._mode}"
+            f"        Démarré : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"{'═'*80}\n"
         )
+        # [FIX-B7] Tableau hyperparamètres structuré avant les epochs
+        self._write_hyperparams_header(loss_name)
+        # En-tête du tableau d'entraînement
+        self._loss_log_fh.write(self._TBL_TOP)
+        self._loss_log_fh.write(self._TBL_HEAD)
+        self._loss_log_fh.write(self._TBL_SEP)
         self._loss_log_fh.flush()
         self._logger.info(f"  Loss log ouvert : {log_path}")
+
+        # Fichier JSON Lines séparé → lu par viz/plots.py _load_log()
+        jsonl_path = logs_dir / f"run_{loss_name}.jsonl"
+        self._loss_jsonl_fh = open(jsonl_path, "a", encoding="utf-8")
+
+    def _write_hyperparams_header(self, loss_name: str) -> None:
+        """
+        [FIX-B7] Tableau structuré des hyperparamètres en tête de chaque log loss.
+        Lit les valeurs depuis config.get_training() — zéro valeur en dur.
+
+        Format :
+          HYPERPARAMÈTRES
+          ┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐
+          │    LR    │  Dropout │  Batch   │  WDecay  │ HiddenDm │ GradClip │ MaxEpoch │ Patience │
+          ├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤
+          │  3.00e-4 │   0.300  │    32    │  1.00e-4 │    256   │    1.00  │    80    │    20    │
+          └──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘
+        """
+        if self._loss_log_fh is None:
+            return
+
+        def _gt(key, default=None):
+            try:
+                return self._cfg.get_training(self._model_name, key, loss=loss_name, default=default)
+            except Exception:
+                return default
+
+        # Récupère les hyperparamètres clés
+        lr          = _gt("lr", 1e-3)
+        dropout     = _gt("dropout", 0.3)
+        batch_size  = _gt("batch_size", 32)
+        weight_decay= _gt("weight_decay", 1e-4)
+        hidden_dim  = _gt("hidden_dim", 128)
+        grad_clip   = _gt("gradient_clip", 1.0)
+        vocab_type  = _gt("vocab_type", "char")
+        emb_dim     = _gt("emb_dim", 64)
+        warmup_ep   = _gt("warmup_epochs", 5)
+
+        # Epochs et patience selon la loss courante
+        epochs_key   = f"epochs_{loss_name}"   if loss_name in ("bce","focal","contrastive","triplet") else "epochs_bce"
+        patience_key = f"patience_{loss_name}" if loss_name in ("bce","focal","contrastive","triplet") else "patience_bce"
+        max_epochs  = _gt(epochs_key, 80)
+        patience    = _gt(patience_key, 20)
+
+        # Hyperparamètres spécifiques à certaines losses/modèles
+        extra_rows = []
+        rdrop_alpha = _gt("rdrop_alpha", None)
+        grad_accum  = _gt("gradient_accumulation", None)
+        if rdrop_alpha is not None:
+            extra_rows.append(f"  │ R-Drop α  : {rdrop_alpha:<8}  │ Grad accum : {grad_accum or 1:<8} │\n")
+        num_heads   = _gt("num_heads", None)
+        if num_heads is not None:
+            extra_rows.append(f"  │ Num heads : {num_heads:<8}  │ Vocab type : {vocab_type:<8} │\n")
+
+        # Formatage des valeurs
+        lr_s   = f"{float(lr):.2e}"      if lr    is not None else "N/A"
+        dr_s   = f"{float(dropout):.3f}" if dropout is not None else "N/A"
+        bs_s   = f"{int(batch_size)}"    if batch_size is not None else "N/A"
+        wd_s   = f"{float(weight_decay):.2e}" if weight_decay is not None else "N/A"
+        hd_s   = f"{int(hidden_dim)}"    if hidden_dim is not None else "N/A"
+        gc_s   = f"{float(grad_clip):.2f}" if grad_clip is not None else "N/A"
+        ep_s   = f"{int(max_epochs)}"    if max_epochs is not None else "N/A"
+        pa_s   = f"{int(patience)}"      if patience is not None else "N/A"
+        em_s   = f"{int(emb_dim)}"       if emb_dim is not None else "N/A"
+        wu_s   = f"{int(warmup_ep)}"     if warmup_ep is not None else "N/A"
+
+        # Construction du tableau
+        sep_line = "  " + "─" * 78 + "\n"
+        self._loss_log_fh.write(
+            f"\n  HYPERPARAMÈTRES\n"
+            f"  ┌─────────────────────────────────────────────────────────────────────────┐\n"
+            f"  │  LR        : {lr_s:<10}  │  Dropout   : {dr_s:<10}  │  Batch     : {bs_s:<6} │\n"
+            f"  │  WDecay    : {wd_s:<10}  │  HiddenDim : {hd_s:<10}  │  EmbDim    : {em_s:<6} │\n"
+            f"  │  GradClip  : {gc_s:<10}  │  MaxEpoch  : {ep_s:<10}  │  Patience  : {pa_s:<6} │\n"
+            f"  │  Warmup    : {wu_s:<10}  │  VocabType : {vocab_type:<10}  │  Loss      : {loss_name:<6} │\n"
+        )
+        for xr in extra_rows:
+            self._loss_log_fh.write(xr)
+        self._loss_log_fh.write(
+            f"  └─────────────────────────────────────────────────────────────────────────┘\n\n"
+            f"  PROGRESSION ENTRAÎNEMENT\n"
+        )
+        self._loss_log_fh.flush()
 
     def log_epoch_detail(
         self,
@@ -928,17 +1128,33 @@ class Tracker:
         lr_cur      = metrics.get("lr_current", 0) or 0
         comp_train  = metrics.get("train_composite", comp) or comp   # proxy si absent
 
-        # ── 1. Bloc texte lisible ────────────────────────────────────────────
-        line = (
-            f"  E{epoch:>3}/{epoch_max}{best_marker}\n"
-            f"    composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}"
-            f"  recall={recall:.4f}  precision={prec:.4f}\n"
-            f"    gap={gap:.4f}  status={status}"
-            f"  loss_train={loss_t:.4f}  loss_val={loss_v:.4f}  lr={lr_cur:.2e}\n"
-        )
-        self._write_loss_log(line)
+        # ── 1. Ligne tableau structuré ───────────────────────────────────────
+        star  = "★" if is_best else " "
+        ep_str   = f"{epoch:>4} {star}"          # "   4 ★" ou "   4  "
+        comp_str = f"{comp:>9.4f}"               # "   0.8667"
+        auc_str  = f"{auc:>5.3f}"               # "1.000"
+        f1_str   = f"{f1:>5.3f}"                # "0.667"
+        rec_str  = f"{recall:>6.3f}"            # " 1.000"
+        prec_str = f"{prec:>9.4f}"              # "   0.5000"
+        lt_str   = f"{loss_t:>8.4f}"            # "  0.6028"
+        lv_str   = f"{loss_v:>8.4f}"            # "  1.1132"
+        lr_str   = f"{lr_cur:>8.2e}"            # "9.46e-04"
 
-        # ── 2. JSON line (parseable par viz/plots.py _load_log()) ───────────
+        # Gap : None possible si holdout
+        gap_v    = gap if gap is not None else 0.0
+        gap_str  = f"{gap_v:>7.4f}"             # " 0.0000"
+
+        # Status tronqué à 10 chars
+        stat_str = f"{str(status):^10}"         # "  GOOD    "
+
+        row = (
+            f"  │{ep_str:>7}│{comp_str:>11}│{auc_str:>7}│{f1_str:>7}"
+            f"│{rec_str:>8}│{prec_str:>11}│{lt_str:>10}│{lv_str:>10}"
+            f"│{lr_str:>10}│{gap_str:>9}│{stat_str:^12}│\n"
+        )
+        self._write_loss_log(row)
+
+        # ── 2. JSON line → fichier séparé run_{loss}.jsonl (viz/plots.py) ──
         import json as _json
         json_record = {
             "epoch":           epoch,
@@ -955,7 +1171,7 @@ class Tracker:
             "lr":              lr_cur,
             "is_best":         is_best,
         }
-        self._write_loss_log(_json.dumps(json_record) + "\n")
+        self._write_jsonl(json_record)
 
     def _write_loss_log(self, msg: str) -> None:
         """Écrit une ligne dans le fichier log dédié loss courant. (E3)"""
@@ -963,6 +1179,14 @@ class Tracker:
             return
         self._loss_log_fh.write(msg)
         self._loss_log_fh.flush()
+
+    def _write_jsonl(self, record: dict) -> None:
+        """Écrit un dict JSON dans run_{loss}.jsonl — lu par viz/plots.py."""
+        if self._loss_jsonl_fh is None:
+            return
+        import json as _json
+        self._loss_jsonl_fh.write(_json.dumps(record) + "\n")
+        self._loss_jsonl_fh.flush()
 
     def _write_holdout_log(
         self,
@@ -1027,7 +1251,7 @@ class Tracker:
             )
         self._write_loss_log(f"  {sep}\n\n")
 
-        # ── JSON line pour viz/plots.py G13 ─────────────────────────────────
+        # ── JSON line pour viz/plots.py G13 → fichier séparé .jsonl ────────
         json_record = {
             "holdout":         True,
             "loss_name":       loss_name,
@@ -1042,19 +1266,23 @@ class Tracker:
             "delta":           delta,
             "amazon_composite": amazon_composite,
         }
-        self._write_loss_log(_json.dumps(json_record) + "\n")
+        self._write_jsonl(json_record)
 
     def _close_loss_log(self) -> None:
-        """Ferme le fichier log dédié loss et remet le handle à None. (E3)"""
-        if self._loss_log_fh is None:
-            return
-        self._loss_log_fh.write(
-            f"{'='*64}\n"
-            f"  Terminé : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"{'='*64}\n"
-        )
-        self._loss_log_fh.close()
-        self._loss_log_fh = None
+        """Ferme les fichiers log (.log + .jsonl) et remet les handles à None. (E3)"""
+        if self._loss_log_fh is not None:
+            # Fermeture du tableau structuré
+            self._loss_log_fh.write(self._TBL_BOT)
+            self._loss_log_fh.write(
+                f"{'═'*80}\n"
+                f"  Terminé : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"{'═'*80}\n\n"
+            )
+            self._loss_log_fh.close()
+            self._loss_log_fh = None
+        if self._loss_jsonl_fh is not None:
+            self._loss_jsonl_fh.close()
+            self._loss_jsonl_fh = None
 
     # ── Barres & temps ────────────────────────────────────────────────────────
 
