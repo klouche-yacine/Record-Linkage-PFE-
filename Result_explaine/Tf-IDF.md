@@ -14,11 +14,14 @@
 5. [Résultats — Amazon Google](#5-résultats--amazon-google)
 6. [Résultats — DBLP-ACM Holdout](#6-résultats--dblp-acm-holdout)
 7. [Analyse des Graphiques](#7-analyse-des-graphiques)
-8. [Analyse Comparative Normal vs Tuned](#8-analyse-comparative-normal-vs-tuned)
+8. [Tableau Comparatif Exhaustif — 6 Runs × 4 Losses](#8-tableau-comparatif-exhaustif--6-runs--4-losses)
 9. [Analyse des Erreurs FP/FN](#9-analyse-des-erreurs-fpfn)
 10. [MIT L1 / L2 Mapping](#10-mit-l1--l2-mapping)
-11. [Conclusion Générale](#11-conclusion-générale)
-12. [Limites et Recommandations](#12-limites-et-recommandations)
+11. [Avantages du Modèle TF-IDF Siamese](#11-avantages-du-modèle-tf-idf-siamese)
+12. [Conclusion Générale](#12-conclusion-générale)
+13. [Limites et Recommandations](#13-limites-et-recommandations)
+
+
 
 ---
 
@@ -378,37 +381,177 @@ Les graphiques `loss_curves.png` et `gap_evolution.png` pour les runs **tuned re
 
 ---
 
-## 8. ANALYSE COMPARATIVE NORMAL VS TUNED
+## 8. TABLEAU COMPARATIF EXHAUSTIF — 6 RUNS × 4 LOSSES
 
-### Vue Globale
+### 8.1 Tableau Maître — Toutes Métriques (24 lignes)
 
-| Dataset | Normal Best | Tuned Best | Delta | Impact Optuna |
-|---------|------------|-----------|-------|--------------|
-| Restaurants | 0.9478 | 0.9478 | 0.000 | Nul (tuning disabled) |
-| Amazon Google | 0.7907 | 0.8899 | **+0.099** | Fort sur contrastive |
-| DBLP Normal | 0.9899 | — | — | (référence holdout) |
-| DBLP Tuned | — | 0.9827 | -0.007 | Légère régression BCE |
+> **Légende :** ✅ GOOD · ⚠️ OVERFIT · ❌ COLLAPSE · Gap = |train−val| composite · Delta = DBLP−source · **Gras** = meilleur de la colonne par dataset
 
-### Ce qu'Optuna a réellement fait
+#### Restaurants (Normal = Tuned — tuning disabled)
 
-**Stratégie bce_focal :**
-- 1 seul trial (timeout 300s × ~500s/trial = à peine suffisant)
-- lr trouvé : ~5.61e-4 (vs 1e-3 par défaut) — lr plus faible, convergence plus lente mais plus stable
-- batch_size=16 (vs 32/64 défaut) — gradient plus bruité mais mise à jour plus fréquente
-- Résultat BCE : +0.024 (marginal), Focal : +0.062 (meilleur mais reste sous target)
+| Mode | Loss | Composite | AUC | F1 | Recall | Precision | FP | FN | Gap | Status |
+|------|------|-----------|-----|----|---------|-----------|----|-----|-----|--------|
+| Normal/Tuned | BCE | 0.8285 | 0.9896 | 0.769 | 0.625 | **1.000** | 0 | 6 | 0.151 | ⚠️ OVERFIT |
+| Normal/Tuned | Focal | 0.8281 | 0.9885 | 0.769 | 0.625 | **1.000** | 0 | 6 | 0.157 | ⚠️ OVERFIT |
+| Normal/Tuned | **Contrastive** | **0.9478** | **0.9917** | **0.909** | **0.938** | 0.882 | 2 | **1** | **0.042** | ✅ GOOD |
+| Normal/Tuned | Triplet | 0.8647 | 0.9677 | 0.788 | 0.813 | 0.765 | 4 | 3 | −0.181* | ✅ GOOD |
 
-**Stratégie contrastive :**
-- lr=5.61e-4, margin optimisé
-- Contrastive Amazon : +0.099 → recall=1.0, tous les matchs trouvés
-- Contrastive DBLP tuned : -0.134 → spécialisation excessive (trade-off généralisation)
+*Gap négatif = val statistiquement plus facile que train (artefact petit dataset, 76 paires test)
 
-**Stratégie triplet :**
-- Triplet Amazon : +0.035 → amélioration modérée
-- Triplet DBLP : quasi-stable (-0.001)
+#### Amazon Google — Normal
 
-### Leçon Optuna
+| Mode | Loss | Composite | AUC | F1 | Recall | Precision | FP | FN | Gap | Status |
+|------|------|-----------|-----|----|---------|-----------|----|-----|-----|--------|
+| Normal | BCE | 0.6736 | 0.9125 | 0.571 | 0.400 | **1.000** | 0 | 12 | 0.219 | ⚠️ OVERFIT |
+| Normal | Focal | 0.6207 | 0.8581 | 0.519 | 0.350 | **1.000** | 0 | 13 | 0.235 | ⚠️ OVERFIT |
+| Normal | **Contrastive** | **0.7907** | **0.9494** | **0.727** | 0.600 | **0.923** | **1** | 8 | 0.197 | ⚠️ OVERFIT |
+| Normal | Triplet | 0.7905 | 0.9194 | 0.682 | **0.750** | 0.625 | 9 | **5** | **0.157** | ⚠️ OVERFIT |
 
-Optuna fonctionne efficacement pour les **losses metric learning** (contrastive, triplet) mais ne peut pas surmonter les **limites structurelles** de BCE/Focal sur données déséquilibrées hétérogènes. Avec plus de trials (n_trials=50 au lieu de 1), les améliorations seraient probablement plus grandes et stables.
+#### Amazon Google — Tuned (Optuna)
+
+| Mode | Loss | Composite | AUC | F1 | Recall | Precision | FP | FN | Gap | Status | Δ Normal |
+|------|------|-----------|-----|----|---------|-----------|----|-----|-----|--------|---------|
+| Tuned | BCE | 0.6978 | 0.8988 | 0.621 | 0.450 | **1.000** | 0 | 11 | 0.264 | ⚠️ OVERFIT | +0.024 |
+| Tuned | Focal | 0.6829 | 0.8219 | 0.585 | 0.600 | 0.571 | 9 | 8 | 0.307 | ⚠️ OVERFIT | +0.062 |
+| Tuned | **Contrastive** | **0.8899** | **0.9556** | **0.769** | **1.000** | 0.625 | 12 | **0** | 0.110 | ✅ GOOD | **+0.099** |
+| Tuned | Triplet | 0.8259 | 0.9163 | 0.723 | 0.850 | 0.630 | 10 | 3 | **0.155** | ⚠️ OVERFIT | +0.035 |
+
+#### DBLP-ACM Holdout — Normal (source = Amazon Normal)
+
+| Mode | Loss | Composite | AUC | F1 | Recall | Precision | FP | FN | Delta↑ | Status | Source |
+|------|------|-----------|-----|----|---------|-----------|----|-----|--------|--------|--------|
+| Normal | **BCE** | **0.9899** | **0.9996** | **0.987** | 0.976 | **0.998** | **4** | 53 | **+0.316** | ✅ GOOD | 0.674 |
+| Normal | Focal | 0.9793 | **0.9996** | 0.974 | 0.950 | 0.9995 | **1** | 112 | +0.359 | ✅ GOOD | 0.621 |
+| Normal | Contrastive | 0.9647 | 0.9967 | 0.955 | 0.920 | 0.993 | 15 | 178 | +0.174 | ✅ GOOD | 0.791 |
+| Normal | Triplet | 0.8812 | 0.9236 | 0.834 | **0.890** | 0.785 | 543 | **244** | +0.091 | ✅ GOOD | 0.790 |
+
+#### DBLP-ACM Holdout — Tuned (source = Amazon Tuned)
+
+| Mode | Loss | Composite | AUC | F1 | Recall | Precision | FP | FN | Delta | Status | Source |
+|------|------|-----------|-----|----|---------|-----------|----|-----|-------|--------|--------|
+| Tuned | **BCE** | **0.9827** | **0.9963** | **0.971** | 0.979 | 0.962 | 85 | 46 | **+0.285** | ✅ GOOD | 0.698 |
+| Tuned | Focal | 0.9092 | 0.9575 | 0.829 | **0.973** | 0.722 | 832 | 60 | +0.226 | ✅ GOOD | 0.683 |
+| Tuned | Contrastive | 0.8304 | 0.8994 | 0.800 | 0.754 | 0.851 | 294 | 547 | **−0.060** | ✅ GOOD | 0.889 |
+| Tuned | Triplet | 0.8801 | 0.9187 | 0.836 | 0.892 | 0.786 | 539 | 241 | +0.054 | ✅ GOOD | 0.826 |
+
+---
+
+### 8.2 Comparaison Best Composite — Vue Synthétique
+
+| Dataset | Mode | BCE | Focal | Contrastive | Triplet | **Best** | Decision |
+|---------|------|-----|-------|-------------|---------|----------|----------|
+| Restaurants | Normal/Tuned | 0.8285 | 0.8281 | **0.9478** | 0.8647 | Contrastive | ✅ DEPLOY |
+| Amazon | Normal | 0.6736 | 0.6207 | **0.7907** | 0.7905 | Contrastive | ⚠️ REVIEW |
+| Amazon | Tuned | 0.6978 | 0.6829 | **0.8899** | 0.8259 | Contrastive | ✅ DEPLOY |
+| DBLP | Normal | **0.9899** | 0.9793 | 0.9647 | 0.8812 | BCE | ✅ DEPLOY |
+| DBLP | Tuned | **0.9827** | 0.9092 | 0.8304 | 0.8801 | BCE | ✅ DEPLOY |
+
+**Observation majeure :** La contrastive loss domine sur les datasets d'entraînement (restaurants, amazon), mais BCE devient la meilleure sur le holdout DBLP. Ce renversement s'explique par la nature équilibrée (50/50) et structurée de DBLP, qui avantage BCE, alors que la contrastive est plus robuste sur les datasets déséquilibrés.
+
+---
+
+### 8.3 Normal vs Tuned — Impact Optuna par Loss
+
+| Loss | Amazon Normal | Amazon Tuned | Δ | DBLP Normal | DBLP Tuned | Δ DBLP | Verdict Optuna |
+|------|--------------|-------------|---|-------------|-----------|--------|----------------|
+| BCE | 0.6736 | 0.6978 | **+0.024** | 0.9899 | 0.9827 | −0.007 | Marginal — structure trop pauvre |
+| Focal | 0.6207 | 0.6829 | **+0.062** | 0.9793 | 0.9092 | **−0.070** | Contre-productif sur DBLP |
+| Contrastive | 0.7907 | 0.8899 | **+0.099** | 0.9647 | 0.8304 | **−0.134** | ⚠️ Over-spécialisé produit |
+| Triplet | 0.7905 | 0.8259 | **+0.035** | 0.8812 | 0.8801 | −0.001 | Stable, amélioration modérée |
+
+**Leçon fondamentale :** L'optimisation Optuna améliore les performances sur le dataset source (Amazon +0.024 à +0.099) **au détriment de la généralisation cross-domain (DBLP −0.001 à −0.134)**. C'est le trade-off spécialisation/généralisation démontré empiriquement. La contrastive tuned illustre le cas extrême : recall=1.0 sur Amazon mais delta DBLP = −0.060 (seule loss avec delta négatif de tout le projet).
+
+---
+
+### 8.4 Comportement par Loss — Synthèse Comparative
+
+#### BCE — "Ultra-précis, manque de rappel"
+
+| Dataset | Mode | Recall | FN | FP | Verdict |
+|---------|------|--------|----|----|---------|
+| Restaurants | Normal | 0.625 | 6 | 0 | Precision parfaite, 6 matchs ratés |
+| Amazon | Normal | 0.400 | 12 | 0 | Recall insuffisant (dataset trop déséquilibré) |
+| Amazon | Tuned | 0.450 | 11 | 0 | Légère amélioration recall |
+| DBLP | Normal | 0.976 | 53 | **4** | Excellent — 4448 paires, seul. 4 FP |
+| DBLP | Tuned | 0.979 | 46 | 85 | Recall légèrement meilleur, mais 85 FP (source tuned over-optimisé) |
+
+**Pourquoi BCE inverse sur DBLP :** Les classes DBLP sont équilibrées (50/50). BCE n'est plus biaisé vers "tout dire négatif" comme sur Amazon (80/20). Avec 2224 positifs, le signal de gradient est fort et BCE apprend une frontière très précise. 4 FP sur 2224 négatifs = precision=0.998.
+
+#### Focal — "Instable, sensible au dataset"
+
+| Dataset | Mode | AUC | Gap | Verdict |
+|---------|------|-----|-----|---------|
+| Restaurants | Normal | 0.9885 | 0.157 | Similaire à BCE, légèrement moins bon |
+| Amazon | Normal | 0.8581 | 0.235 | Pire que BCE (γ=2.0 trop agressif sur 100 paires) |
+| Amazon | Tuned | 0.8219 | **0.307** | Gap le plus élevé du projet — sur-mémorisation |
+| DBLP | Normal | **0.9996** | — | AUC parfait, focal+equilbre=très bon |
+| DBLP | Tuned | 0.9575 | — | 832 FP — source tuned trop agressif → espace embedding contamíné |
+
+**Pattern focal :** Sur données déséquilibrées (Amazon 80/20), γ=2.0 amplifie les cas difficiles mais sur un test set de 100 paires, il y a trop peu de signal → instabilité. Sur DBLP équilibré, la même focal normale donne AUC=0.9996 — le problème est le dataset, pas la loss.
+
+#### Contrastive — "Meilleure loss d'entraînement, fragile en cross-domain"
+
+| Dataset | Mode | Composite | FP | FN | Gap | Delta DBLP |
+|---------|------|-----------|----|----|-----|------------|
+| Restaurants | Normal | **0.9478** | 2 | 1 | **0.042** | — |
+| Amazon | Normal | 0.7907 | 1 | 8 | 0.197 | — |
+| Amazon | Tuned | **0.8899** | 12 | **0** | 0.110 | — |
+| DBLP | Normal | 0.9647 | 15 | 178 | — | **+0.174** |
+| DBLP | Tuned | 0.8304 | 294 | 547 | — | **−0.060** |
+
+**Pourquoi contrastive est la meilleure pour l'entraînement mais régresse en tuned DBLP :** La loss contrastive optimise la géométrie de l'espace d'embedding — elle rapproche les positifs et éloigne les négatifs. Avec l'hyper-optimisation Optuna, la géométrie devient trop spécifique au domaine produit Amazon/Google (similarité commerciale) et se transfère mal vers DBLP (similarité académique/titre). Delta = −0.060 : première et seule régression cross-domain du projet.
+
+#### Triplet — "Bon recall, mal calibré pour seuil absolu"
+
+| Dataset | Mode | Composite | FP | FN | Gap |
+|---------|------|-----------|----|----|-----|
+| Restaurants | Normal | 0.8647 | 4 | 3 | −0.181 |
+| Amazon | Normal | 0.7905 | 9 | 5 | 0.157 |
+| Amazon | Tuned | 0.8259 | 10 | 3 | 0.155 |
+| DBLP | Normal | 0.8812 | **543** | 244 | — |
+| DBLP | Tuned | 0.8801 | **539** | 241 | — |
+
+**Problème triplet :** La loss triplet optimise les **distances relatives** (d_anchor_pos < d_anchor_neg + margin) sans contraindre le score absolu. Le réseau apprend à ranger correctement les paires mais la calibration du seuil à 0.80 reste arbitraire. Sur DBLP, cette calibration échoue → 543 FP. Ce sont des publications académiques "proches" dans l'espace embedding mais pas assez "éloignées" des vraies paires pour rester sous 0.80.
+
+---
+
+### 8.5 Analyse du Delta Généralisation Cross-Domain
+
+#### Comparaison Composite : Source (Amazon) → Cible (DBLP)
+
+```
+Delta = Composite_DBLP − Composite_Amazon_Source
+
+           Amazon Source    DBLP     Delta   Interprétation
+─────────────────────────────────────────────────────────────
+BCE    Normal:  0.674  →  0.9899  = +0.316  ✅ Très forte généralisation
+Focal  Normal:  0.621  →  0.9793  = +0.359  ✅ Très forte généralisation
+Cont.  Normal:  0.791  →  0.9647  = +0.174  ✅ Bonne généralisation
+Trip.  Normal:  0.790  →  0.8812  = +0.091  ✅ Généralisation modérée
+
+BCE    Tuned:   0.698  →  0.9827  = +0.285  ✅ Forte généralisation
+Focal  Tuned:   0.683  →  0.9092  = +0.226  ✅ Bonne généralisation
+Cont.  Tuned:   0.889  →  0.8304  = −0.060  ⚠️ Légère régression
+Trip.  Tuned:   0.826  →  0.8801  = +0.054  ✅ Stable
+```
+
+**Pourquoi tous les deltas normaux sont positifs :** DBLP est un dataset plus "facile" pour TF-IDF que Amazon, pour deux raisons :
+1. **Classes équilibrées** (50/50 vs 80/20) → BCE/Focal ne souffrent plus du biais négatif
+2. **Texte structuré** : titres de publications académiques ont une forte cohérence char n-gram entre DBLP et ACM (même papier, deux bases)
+3. **Grande taille** (4448 paires) → les métriques sont stables, pas de variance aléatoire
+
+**Implication pour le jury MIT L2 :** Le modèle TF-IDF entraîné sur des données commerciales hétérogènes (Amazon/Google) **transfère positivement vers des données académiques structurées (DBLP/ACM)** sans aucun ré-entraînement. C'est la preuve empirique de généralisation cross-domain demandée par le projet.
+
+---
+
+### 8.6 Classement Global des Losses (synthèse sur 5 runs disponibles)
+
+| Rang | Loss | Points forts | Points faibles | Recommandation |
+|------|------|-------------|----------------|----------------|
+| 🥇 1 | **Contrastive** | Meilleur F1 et composite sur données homogènes/déséquilibrées | Fragile après tuning intensif (over-spécialisation) | ✅ Utiliser en mode normal pour généralisation optimale |
+| 🥈 2 | **BCE** | Precision parfaite, meilleur sur DBLP équilibré | Recall faible sur données déséquilibrées | ✅ Recommandé pour datasets équilibrés ou en production |
+| 🥉 3 | **Triplet** | Recall élevé, stable cross-domain | 543 FP sur DBLP — seuil absolu non calibré | ⚠️ Utile si recall prioritaire, ajuster threshold |
+| 4 | **Focal** | Meilleure sur DBLP normal (AUC=0.9996) | Instable sur petits datasets déséquilibrés | ⚠️ Éviter sur Amazon-like, bon sur DBLP-like |
 
 ---
 
@@ -490,7 +633,68 @@ Le taux de near-misses (~19-24%) est cohérent entre datasets. Le threshold=0.80
 
 ---
 
-## 11. CONCLUSION GÉNÉRALE
+## 11. AVANTAGES DU MODÈLE TF-IDF SIAMESE
+
+### 11.1 Avantages Techniques
+
+| Avantage | Description | Preuve Empirique |
+|----------|-------------|-----------------|
+| **Légèreté computationnelle** | Pas de backprop sur l'encodeur (TfidfVectorizer sklearn) — seul le MLP est appris | Entraînement en < 2 min sur CPU M1 pour 80 epochs |
+| **Interprétabilité** | Les features TF-IDF sont des n-grammes explicites — on sait pourquoi deux enregistrements sont similaires | Char n-gram [2,4] visibles dans le vocabulaire (6897 tokens sur restaurants) |
+| **Robustesse cross-domain** | Features char_wb généralisent au-delà du domaine d'entraînement | Delta DBLP normal = +0.174 à +0.359 — généralisation prouvée sans ré-entraînement |
+| **Temperature scaling** | `sigmoid(t × cosine)` avec t appris → calibration automatique du seuil de décision | t converge vers ≈ 2.0 → cosine_min = 0.693 stable sur les 3 datasets |
+| **Needs_fit minimal** | Un seul fit() sur df_train, puis encode() en O(n) via matrice sparse | Pas de recalcul du vocabulaire pour chaque inférence |
+| **Pas de GPU requis** | TF-IDF + MLP simple fonctionnent parfaitement sur CPU | Résultats 0.9899 sur DBLP avec MacBook M1 |
+| **Convergence rapide** | best_epoch entre 1 et 10 sur la majorité des runs | Fast convergence systématique — pas d'overfitting long |
+| **Zéro paramètres sensibles** | Temperature apprise automatiquement, pas besoin de la tuner manuellement | t=2.0 ± 0.05 stable sur restaurants, amazon, dblp |
+
+### 11.2 Avantages dans le Contexte du PFE
+
+| Avantage PFE | Explication |
+|-------------|-------------|
+| **Baseline solide** | DEPLOY sur 4/5 configurations testées — plancher clair pour les 10 modèles neuraux suivants |
+| **MIT L1 + L2 simultanés** | Seul modèle du projet à démontrer les deux courants : feature engineering classique (L1) ET metric learning (L2) |
+| **Preuve de concept rapide** | Permet de valider le pipeline complet (Trainer, Evaluator, Tracker, MLflow, Plots) avant les modèles complexes |
+| **Analyse différentielle** | Les points où TF-IDF échoue (Amazon déséquilibré, texte hétérogène) motivent directement char_cnn et char_lstm |
+| **Reproducibilité** | seed=42 partout, pickle du vectorizer → résultats identiques à chaque run |
+| **Données académiques** | DBLP titres ≈ même papier dans deux bases → TF-IDF char_wb capturé parfaitement (0.9899) → argument fort pour jury |
+
+### 11.3 Avantages par Loss
+
+| Loss | Avantage spécifique |
+|------|---------------------|
+| **BCE** | Precision=1.0 systématique sur Amazon → aucune fausse alarme. Idéal si le coût d'un FP est élevé (doublons mal fusionnés) |
+| **Focal** | AUC=0.9996 sur DBLP équilibré → meilleure discrimination globale quand les classes sont équilibrées |
+| **Contrastive** | Meilleure loss sur tous les datasets d'entraînement — F1=0.909 restaurants, composite=0.8899 Amazon tuned. Apprend une géométrie d'embedding directement optimisée pour la similarité |
+| **Triplet** | Recall le plus élevé sur Amazon normal (0.750 vs 0.400-0.600 pour les autres). Si l'objectif est "ne rater aucun match", triplet est le meilleur |
+
+### 11.4 Avantage Comparatif vs Approches Alternatives
+
+| Comparaison | TF-IDF Siamese | Alternative | Avantage TF-IDF |
+|-------------|---------------|-------------|-----------------|
+| vs Règles manuelles | Appris automatiquement | Règles Jaccard/Jaro | Généralise sans expertise domaine |
+| vs Classification directe | Espace embedding partagé (poids siamois) | Concat(A,B) → classifier | Transitivité : encode(A)≈encode(C) si A≈C |
+| vs TF-IDF seul (cosine) | MLP + temperature appris | cosine_similarity brut | Calibration automatique → pas de seuil à fixer manuellement |
+| vs BERT/Transformers | Entraînable sur CPU en 2 min | Fine-tuning BERT: GPU requis, heures | Pragmatique pour PFE sans GPU dédié |
+| vs char_cnn (prochain) | needs_fit=True, sklearn dep. | end-to-end neuronal | TF-IDF = baseline — char_cnn devrait faire ≥ 0.95 sur restaurants |
+
+### 11.5 Résumé des Avantages — Tableau Décisionnel
+
+```
+                    Simplicité  Rapidité  Précision  Rappel  Cross-domain  Interprétabilité
+─────────────────────────────────────────────────────────────────────────────────────────────
+TF-IDF Siamese       ★★★★★      ★★★★★     ★★★★☆     ★★★☆☆    ★★★★☆          ★★★★★
+char_cnn (prévu)     ★★★★☆      ★★★★☆     ★★★★☆     ★★★★☆    ★★★★☆          ★★★☆☆
+char_lstm (prévu)    ★★★☆☆      ★★★☆☆     ★★★★☆     ★★★★★    ★★★★☆          ★★☆☆☆
+char_transformer     ★★☆☆☆      ★★☆☆☆     ★★★★★     ★★★★★    ★★★★★          ★★☆☆☆
+─────────────────────────────────────────────────────────────────────────────────────────────
+```
+
+TF-IDF Siamese excelle là où les autres modèles sont plus lourds : **interprétabilité maximale**, **entraînement instantané**, **pas de GPU**. C'est précisément son rôle de baseline : établir un niveau de performance atteignable sans complexité, que les modèles neuraux devront surpasser avec leurs avantages propres (contextualisation, séquences, attention).
+
+---
+
+## 12. CONCLUSION GÉNÉRALE
 
 ### Verdict par Dataset
 
@@ -524,7 +728,7 @@ La loss contrastive est systématiquement la meilleure — ce pattern devrait se
 
 ---
 
-## 12. LIMITES ET RECOMMANDATIONS
+## 13. LIMITES ET RECOMMANDATIONS
 
 ### Limites Structurelles TF-IDF (non corrigibles dans ce modèle)
 
