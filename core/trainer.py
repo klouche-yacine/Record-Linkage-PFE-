@@ -222,11 +222,11 @@ class Trainer:
                                config.get("training_defaults", "warmup_epochs",   5))
         self.warmup_start_lr = config.get_training(model_name, "warmup_start_lr",
                                config.get("training_defaults", "warmup_start_lr", 1e-6))
-        self.cosine_T0       = config.get_training(model_name, "cosine_T0",
-                               config.get("training_defaults", "cosine_T0",       20))
+        self.cosine_T0       = int(config.get_training(model_name, "cosine_T0",
+                               config.get("training_defaults", "cosine_T0",       20)) or 20)
         # [C-fix B10] cosine_T_mult lu depuis YAML par modèle (était T_mult=1 hardcodé)
-        self.cosine_T_mult   = config.get_training(model_name, "cosine_T_mult",
-                               config.get("training_defaults", "cosine_T_mult",    1))
+        self.cosine_T_mult   = int(config.get_training(model_name, "cosine_T_mult",
+                               config.get("training_defaults", "cosine_T_mult",    1)) or 1)
 
         # MIT L1 — Gradient clipping
         # [C-fix I1] clé YAML correcte : "gradient_clip" → "gradient_clip" (était "grad_clip")
@@ -366,6 +366,11 @@ class Trainer:
 
         self.tracker.start_child_run(loss_name)
 
+        # ── MLflow : log hyperparamètres dès le début du child run ──────────
+        # MIT L1 — Reproductibilité : TOUS les hyperparamètres tracés
+        hyperparams = self._get_hyperparams_dict(loss_name)
+        self.tracker.log_params(hyperparams)
+
         # ── Cas spécial dblp_acm holdout ─────────────────────────────────────
         if self.is_holdout:
             return self._run_holdout(model, loss_name)
@@ -415,6 +420,15 @@ class Trainer:
             # Métriques via evaluator
             # MIT L1 — Overfitting gap : train ET val
             metrics = self.evaluator.evaluate(val_scores, val_labels, loss_name)
+            # Gap en temps réel — composite train disponible dès l'epoch
+            # Sans ça gap=None→0 dans le live log jusqu'à la fin de la boucle
+            try:
+                train_eval_ep      = self.evaluator.evaluate(train_scores, train_labels, loss_name)
+                composite_train_ep = float(train_eval_ep.get("composite", 0.0))
+                composite_val_ep   = float(metrics.get("composite", 0.0))
+                metrics["gap"]     = abs(composite_train_ep - composite_val_ep)
+            except Exception:
+                pass  # guard — si evaluate() échoue sur train_scores
             # C11 — enrichir metrics pour log détaillé + viz/plots.py
             metrics["loss_val"]   = float(val_loss)
             metrics["loss_train"] = float(train_loss)
@@ -470,12 +484,27 @@ class Trainer:
         self._save_predictions(texts_a, texts_b, test_scores, test_labels, output_dir, loss_name)
         self._save_metrics(final_metrics, output_dir, loss_name)
 
+        # ── MLflow : métriques finales + artefacts (dans le child run ouvert) ─
+        # MIT L1 — Reproductibilité : résultats test complets + fichiers tracés
+        self.tracker.log_final_run_metrics(loss_name, final_metrics)
+        # Artefacts non-graphiques : model.pt, metrics.json, predictions.csv
+        try:
+            for fname in [f"model.pt", f"metrics.json", f"predictions_{loss_name}.csv"]:
+                fpath = Path(output_dir) / fname
+                if fpath.exists():
+                    self.tracker.log_artifact(str(fpath))
+        except Exception as _art_err:
+            logger.warning(f"[mlflow] artefacts non-graphiques non loggués : {_art_err}")
+
+        # Sauvegarder l'ID du child run avant fermeture (pour logguer les plots après)
+        _saved_child_id = self.tracker._child_run_id
+
         # ── Tracker fin loss ─────────────────────────────────────────────────
         self.tracker.end_child_run(loss_name, final_metrics)
         self.tracker.print_loss_summary(loss_name, final_metrics)
 
         # ── Graphiques par loss (G01→G11 + G14 + G15) ────────────────────────
-        # C11 — appelé après end_child_run() pour que le log soit bien fermé
+        # C11 — après end_child_run() pour que le log soit bien fermé
         try:
             from viz.plots import Plotter
             plotter = Plotter(self.config, self.model_name, self.mode)
@@ -483,6 +512,20 @@ class Trainer:
             logger.info(f"[viz] graphiques → {self.model_name}/{loss_name}")
         except Exception as _viz_err:
             logger.warning(f"[viz] plot_per_loss/{loss_name} échoué : {_viz_err}")
+
+        # ── MLflow : log plots PNG dans le child run (ré-ouverture) ──────────
+        try:
+            plots_dir = Path(output_dir) / "plots" / loss_name
+            if _saved_child_id and plots_dir.exists():
+                import mlflow as _mlflow
+                with _mlflow.start_run(run_id=_saved_child_id, nested=True):
+                    pngs = sorted(plots_dir.glob("*.png"))
+                    for png in pngs:
+                        _mlflow.log_artifact(str(png))
+                    if pngs:
+                        logger.info(f"[mlflow] {len(pngs)} PNG loggués → {loss_name}")
+        except Exception as _png_err:
+            logger.warning(f"[mlflow] plots non loggués : {_png_err}")
 
         return final_metrics
 
@@ -494,53 +537,73 @@ class Trainer:
     def _run_holdout(self, model, loss_name: str) -> dict:
         """
         MIT L2 — Généralisation holdout cross-domain.
-        Charge best_model depuis amazon_google, évalue sur dblp_acm test.
+        [FIX-B8] Évalue dblp_acm avec modèle de CHAQUE source (primaire + supplémentaires).
+        Rapporte delta pour chaque source → preuve cross-domain multi-domaine.
+
+        Sources : amazon_google (primaire) + restaurants (supplémentaire selon YAML)
         """
-        # Charger best_model depuis amazon_google
-        amazon_cfg = Config("amazon_google")
-        best_model_path = amazon_cfg.get_model_path(
-            self.model_name, loss_name, mode=self.mode
-        )
-
-        if not Path(best_model_path).exists():
-            raise TrainerError(
-                f"model.pt introuvable pour amazon_google/{self.model_name}/{loss_name}",
-                f"Entraîner d'abord sur amazon_google. Chemin attendu : {best_model_path}"
-            )
-
-        model.load_state_dict(torch.load(best_model_path, map_location=device))
+        cross_info   = self.config.get_cross_dataset_info()
+        primary_src  = cross_info.get("source_dataset", "amazon_google")
+        add_sources  = cross_info.get("additional_sources", [])  # [FIX-B8]
 
         batch_size  = self.config.get_training(self.model_name, "batch_size", default=32)
         test_loader = self.dataset.get_test_loader(batch_size)
 
-        test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
-
-        metrics = self.evaluator.evaluate(test_scores, test_labels, loss_name)
-
         output_dir = self.config.get_output_dir(
             self.model_name, loss_name, mode=self.mode, makedirs=True
         )
-        self._save_predictions(texts_a, texts_b, test_scores, test_labels, output_dir, loss_name)
-        self._save_metrics(metrics, output_dir, loss_name)
 
-        # MIT L2 — Delta généralisation cross-domain
-        amazon_metrics_path = amazon_cfg.get_metrics_path(
-            self.model_name, loss_name, mode=self.mode
+        # ── Évaluation source primaire ─────────────────────────────────────────
+        metrics = self._evaluate_holdout_from_source(
+            model, loss_name, primary_src, test_loader, output_dir, save_predictions=True
         )
-        delta = None
-        amazon_composite = None
-        if Path(amazon_metrics_path).exists():
-            with open(amazon_metrics_path) as f:
-                amazon_metrics = json.load(f)
-            amazon_composite = amazon_metrics.get("composite", 0.0)
-            delta = self.evaluator.compute_delta(metrics["composite"], amazon_composite)
-            metrics["delta_generalization"] = delta
+
+        # ── Évaluation sources supplémentaires [FIX-B8] ───────────────────────
+        for extra in add_sources:
+            extra_dataset = extra.get("dataset")
+            if not extra_dataset:
+                continue
+            try:
+                extra_metrics = self._evaluate_holdout_from_source(
+                    model, loss_name, extra_dataset, test_loader, output_dir, save_predictions=False
+                )
+                # Ajoute delta supplémentaire dans les métriques principales
+                metrics[f"delta_{extra_dataset}"] = extra_metrics.get("delta_generalization")
+                metrics[f"composite_{extra_dataset}_ref"] = extra_metrics.get("source_composite")
+                logger.info(
+                    f"[holdout] delta vs {extra_dataset}: "
+                    f"{metrics.get(f'delta_{extra_dataset}'):.4f}"
+                )
+            except Exception as _e:
+                logger.warning(f"[holdout] Évaluation source {extra_dataset} échouée : {_e}")
 
         # C11 — Log holdout détaillé (écrit dans run_{loss}.log)
+        primary_cfg     = Config(primary_src)
+        primary_metrics_path = primary_cfg.get_metrics_path(self.model_name, loss_name, mode=self.mode)
+        source_composite = None
+        if Path(primary_metrics_path).exists():
+            with open(primary_metrics_path) as f:
+                source_composite = json.load(f).get("composite", 0.0)
+
         self.tracker._write_holdout_log(
-            loss_name, metrics, best_model_path,
-            amazon_composite=amazon_composite, delta=delta
+            loss_name, metrics,
+            str(primary_cfg.get_model_path(self.model_name, loss_name, mode=self.mode)),
+            amazon_composite=source_composite,
+            delta=metrics.get("delta_generalization")
         )
+
+        # ── MLflow : métriques finales test + artifacts ───────────────────────
+        # MIT L2 — Généralisation : composite, precision, accuracy, delta loggés
+        self.tracker.log_final_run_metrics(loss_name, metrics)
+
+        # Log model.pt, metrics.json, predictions CSV dans le child run
+        for fname in [f"model.pt", f"metrics.json", f"predictions_{loss_name}.csv"]:
+            fpath = Path(output_dir) / fname
+            if fpath.exists():
+                self.tracker.log_artifact(str(fpath))
+
+        # Capture run_id avant end_child_run pour re-ouvrir après graphiques
+        _saved_child_id = self.tracker._child_run_id
 
         self.tracker.end_child_run(loss_name, metrics)
         self.tracker.print_loss_summary(loss_name, metrics)
@@ -553,6 +616,77 @@ class Trainer:
             logger.info(f"[viz] graphiques holdout → {loss_name}")
         except Exception as _viz_err:
             logger.warning(f"[viz] plot_per_loss holdout/{loss_name} échoué : {_viz_err}")
+
+        # Log PNGs dans MLflow (re-ouvre le child run après génération plots)
+        plots_dir = Path(output_dir) / "plots"
+        if _saved_child_id and plots_dir.exists():
+            try:
+                import mlflow as _mlflow
+                with _mlflow.start_run(run_id=_saved_child_id, nested=True):
+                    pngs = sorted(plots_dir.glob("*.png"))
+                    for png in pngs:
+                        _mlflow.log_artifact(str(png))
+                    logger.info(f"[mlflow] {len(pngs)} graphiques holdout loggés")
+            except Exception as _e:
+                logger.warning(f"[mlflow] log PNGs holdout échoué : {_e}")
+
+        return metrics
+
+    def _evaluate_holdout_from_source(
+        self, model, loss_name: str, source_dataset: str,
+        test_loader, output_dir, save_predictions: bool = True
+    ) -> dict:
+        """
+        Charge le best_model depuis source_dataset et évalue sur dblp_acm test.
+        [FIX-B8] Factorisé pour réutilisation sur sources multiples.
+
+        Pour les modèles needs_fit=True (TF-IDF) : charge d'abord load_fitted_state()
+        depuis la source AVANT load_state_dict() — les deux doivent être cohérents
+        (même vocab_size → même dimension MLP input).
+        """
+        source_cfg      = Config(source_dataset)
+        best_model_path = source_cfg.get_model_path(self.model_name, loss_name, mode=self.mode)
+
+        if not Path(best_model_path).exists():
+            raise TrainerError(
+                f"model.pt introuvable pour {source_dataset}/{self.model_name}/{loss_name}",
+                f"Entraîner d'abord sur {source_dataset}. Chemin : {best_model_path}"
+            )
+
+        # Pour TF-IDF (needs_fit=True) : recharger le vectorizer de la source
+        # AVANT load_state_dict → garantit cohérence vocab_size / MLP dimensions
+        if getattr(model, "needs_fit", False):
+            pkl_path = source_cfg.get_cache_dir() / f"{self.model_name}_vectorizer.pkl"
+            if pkl_path.exists() and hasattr(model, "load_fitted_state"):
+                model.load_fitted_state(str(pkl_path))
+                logger.info(f"[holdout] vectorizer chargé depuis {source_dataset}: {pkl_path}")
+            else:
+                logger.warning(
+                    f"[holdout] vectorizer introuvable pour {source_dataset} → {pkl_path}"
+                    " — évaluation avec vectorizer actuel (résultats approximatifs)"
+                )
+
+        model.load_state_dict(torch.load(best_model_path, map_location=device))
+
+        test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
+        metrics = self.evaluator.evaluate(test_scores, test_labels, loss_name)
+
+        if save_predictions:
+            self._save_predictions(texts_a, texts_b, test_scores, test_labels, output_dir, loss_name)
+            self._save_metrics(metrics, output_dir, loss_name)
+
+        # MIT L2 — Delta généralisation cross-domain
+        source_metrics_path = source_cfg.get_metrics_path(self.model_name, loss_name, mode=self.mode)
+        source_composite = None
+        if Path(source_metrics_path).exists():
+            with open(source_metrics_path) as f:
+                source_composite = json.load(f).get("composite", 0.0)
+
+        if source_composite is not None:
+            delta = self.evaluator.compute_delta(metrics["composite"], source_composite)
+            metrics["delta_generalization"] = delta
+            metrics["source_composite"]     = source_composite
+            metrics["source_dataset"]       = source_dataset
 
         return metrics
 
@@ -758,12 +892,27 @@ class Trainer:
         loss = loss_fn(labels, emb_a, emb_b)
 
         # C_temp — temperature scaling pour scores val cohérents avec forward()
-        # Sans temperature : sigmoid(cosine) ≤ 0.731 < threshold=0.8 → F1=0
-        with torch.no_grad():
-            _t = getattr(model, "temperature", torch.tensor(1.0))
-            scores = torch.sigmoid(_t * F.cosine_similarity(emb_a, emb_b))
+        # Fix v3 : on garde dans le graph pour que temperature reçoive du gradient
+        _t = getattr(model, "temperature", torch.tensor(1.0))
+        if hasattr(_t, "clamp"):
+            _t = _t.clamp(0.1, 5.0)
+        cosine = F.cosine_similarity(emb_a, emb_b)
+        scores = torch.sigmoid(_t * cosine)
 
-        return loss, scores
+        # Auxiliary BCE loss → crée chemin gradient vers temperature (v3)
+        # MIT L1 — BCE calibre le seuil ; MIT L2 — permet à t d'apprendre
+        _has_temp = hasattr(model, "temperature") and isinstance(
+            getattr(model, "temperature"), torch.nn.Parameter
+        )
+        if _has_temp:
+            lbl = labels.float().squeeze()
+            if lbl.shape == scores.shape:
+                aux = torch.nn.functional.binary_cross_entropy(
+                    scores.clamp(1e-7, 1 - 1e-7), lbl, reduction="mean"
+                )
+                loss = loss + 0.1 * aux
+
+        return loss, scores.detach()
 
 
     def _compute_triplet_batch(self, model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch=None):
@@ -795,16 +944,37 @@ class Trainer:
 
         loss = loss_fn(emb_anchor, emb_pos, emb_neg)
 
-        # C_temp — temperature scaling pour scores val cohérents avec forward()
+        # C_temp — temperature scaling + auxiliary BCE pour gradient temperature (v3)
+        _t = getattr(model, "temperature", torch.tensor(1.0))
+        if hasattr(_t, "clamp"):
+            _t = _t.clamp(0.1, 5.0)
+
+        cos_pos = F.cosine_similarity(emb_anchor, emb_pos)    # label=1
+        cos_neg = F.cosine_similarity(emb_anchor, emb_neg)    # label=0
+        sc_pos  = torch.sigmoid(_t * cos_pos)
+        sc_neg  = torch.sigmoid(_t * cos_neg)
+
+        # Auxiliary BCE → crée chemin gradient vers temperature (v3)
+        # MIT L1 — BCE calibre le seuil de décision de la température
+        _has_temp = hasattr(model, "temperature") and isinstance(
+            getattr(model, "temperature"), torch.nn.Parameter
+        )
+        if _has_temp:
+            aux_scores = torch.cat([sc_pos, sc_neg]).clamp(1e-7, 1 - 1e-7)
+            aux_labels = torch.cat([
+                torch.ones(n, device=sc_pos.device),
+                torch.zeros(n, device=sc_neg.device),
+            ])
+            aux = torch.nn.functional.binary_cross_entropy(
+                aux_scores, aux_labels, reduction="mean"
+            )
+            loss = loss + 0.1 * aux
+
+        # scores_full pour evaluator
         with torch.no_grad():
-            _t = getattr(model, "temperature", torch.tensor(1.0))
             scores_full = torch.zeros(len(labels))
-            scores_full[pos_idx[:n]] = torch.sigmoid(
-                _t * F.cosine_similarity(emb_anchor, emb_pos)
-            )
-            scores_full[neg_idx[:n]] = torch.sigmoid(
-                _t * F.cosine_similarity(emb_anchor, emb_neg)
-            )
+            scores_full[pos_idx[:n]] = sc_pos.detach()
+            scores_full[neg_idx[:n]] = sc_neg.detach()
 
         return loss, scores_full
 
@@ -1018,6 +1188,102 @@ class Trainer:
         with open(path, "w") as f:
             json.dump(metrics, f, indent=2)
         logger.info(f"metrics.json → {path}")
+
+    def _get_hyperparams_dict(self, loss_name: str) -> dict:
+        """
+        Construit le dictionnaire complet des hyperparamètres pour MLflow.
+        MIT L1 — Reproductibilité : TOUS les hyperparamètres tracés dans MLflow.
+        Aucune valeur en dur — tout depuis config.get_training().
+        """
+        def _gt(key, default=None):
+            return self.config.get_training(self.model_name, key, default=default)
+
+        epochs_key  = f"epochs_{loss_name}"   if loss_name in ("bce","focal","contrastive","triplet") else "epochs_bce"
+        patience_key= f"patience_{loss_name}" if loss_name in ("bce","focal","contrastive","triplet") else "patience_bce"
+
+        # Paramètres loss spécifiques
+        loss_params = self.config.get_loss_params(loss_name)
+
+        hp = {
+            # ── Architecture ────────────────────────────────────────────────
+            "model_name":    self.model_name,
+            "vocab_type":    self.vocab_type,
+            "hidden_dim":    _gt("hidden_dim",   128),
+            "emb_dim":       _gt("emb_dim",       64),
+            # ── Optimisation ────────────────────────────────────────────────
+            "lr":            _gt("lr",           1e-3),
+            "dropout":       _gt("dropout",       0.3),
+            "batch_size":    _gt("batch_size",     32),
+            "weight_decay":  _gt("weight_decay", 1e-4),
+            "gradient_clip": _gt("gradient_clip",  1.0),
+            # ── Schedule epochs / patience ───────────────────────────────────
+            "max_epochs":    _gt(epochs_key,  60),
+            "patience":      _gt(patience_key, 20),
+            # ── Warmup ──────────────────────────────────────────────────────
+            "warmup_epochs":    self.warmup_epochs,
+            "warmup_start_lr":  self.warmup_start_lr,
+            "cosine_T0":        self.cosine_T0,
+            "cosine_T_mult":    self.cosine_T_mult,
+            # ── Loss ────────────────────────────────────────────────────────
+            "loss_name":     loss_name,
+            "label_smoothing": self.label_smooth,
+            # ── Reproductibilité ────────────────────────────────────────────
+            "seed":          self.config.seed,
+            "threshold":     self.config.get("metric", "threshold", 0.8),
+            "dataset":       self.config.dataset_name,
+            "mode":          self.mode,
+        }
+
+        # Loss-specific params
+        if loss_name == "focal":
+            hp["focal_alpha"] = loss_params.get("alpha", 0.75)
+            hp["focal_gamma"] = loss_params.get("gamma", 1.0)
+        elif loss_name == "contrastive":
+            hp["contrastive_margin"] = loss_params.get("margin", 1.0)
+        elif loss_name == "triplet":
+            hp["triplet_margin"] = loss_params.get("margin", 0.5)
+
+        # Model-specific params
+        if self.use_rdrop:
+            hp["rdrop_alpha"]   = self.rdrop_alpha
+            hp["grad_accum"]    = self.grad_accum
+
+        # tfidf specific: temperature_init
+        temp_init = _gt("temperature_init", None)
+        if temp_init is not None:
+            hp["temperature_init"] = temp_init
+
+        # transformer specific
+        num_heads = _gt("num_heads", None)
+        if num_heads is not None:
+            hp["num_heads"] = num_heads
+        dim_ff = _gt("dim_feedforward", None)
+        if dim_ff is not None:
+            hp["dim_feedforward"] = dim_ff
+
+        return hp
+
+    def _log_artifacts_to_mlflow(self, output_dir: str, loss_name: str) -> None:
+        """
+        Logue tous les artefacts d'un run dans MLflow :
+          - model.pt, metrics.json, predictions_{loss}.csv
+          - tous les graphiques PNG du dossier plots/
+        MIT L1 — Reproductibilité : artefacts archivés avec le run.
+        """
+        output_path = Path(output_dir)
+
+        # Fichiers principaux
+        for fname in [f"model.pt", f"metrics.json", f"predictions_{loss_name}.csv"]:
+            fpath = output_path / fname
+            if fpath.exists():
+                self.tracker.log_artifact(str(fpath))
+
+        # Graphiques PNG — sous-dossier plots/{loss_name}/
+        plots_dir = output_path / "plots" / loss_name
+        if plots_dir.exists():
+            self.tracker.log_all_figures(str(plots_dir))
+
+        logger.info(f"[mlflow] artefacts loggués → {output_path.name}/{loss_name}")
 
 
 # ==============================================================================

@@ -92,10 +92,16 @@
 #  [✅ E31] 13 tests __main__ T1→T13        — MIT L1+L2 couverts
 #
 # ------------------------------------------------------------------------------
-#  STATUT    : ✅ COMPLET — v1.1
-#  Version   : 1.1
+#  STATUT    : ✅ COMPLET — v1.2
+#  Version   : 1.2
 #  Créé le   : 06 Mai 2026
-#  CORRECTIONS: C7 — UserWarning si preprocessor.text_columns absent du YAML
+#  CORRECTIONS:
+#    C7      — UserWarning si preprocessor.text_columns absent du YAML
+#    FIX-B1  — Cluster-level split (stratify_by_cluster=True → restaurants)
+#    FIX-B2  — _record_id préfixés "a_"/"g_" dans amazon_google (no collision)
+#    FIX-B3  — text_columns lu depuis dataset.columns.text (pas preprocessor)
+#    FIX-B4  — _dedup_pairs() sur négatifs UNIQUEMENT (positifs jamais dédupliqués)
+#    FIX-B5  — _add_cache_indices() positional via enumerate() (pas iterrows() index)
 # ==============================================================================
 
 import os
@@ -275,11 +281,12 @@ class DatasetLoader:
         self._semi_hard_cfg     = cfg.get("dataset", "semi_hard_sampling", {})
         # [C-fix B7] num_workers dans section "global" (pas "training_defaults")
         self._num_workers       = cfg.get("global", "num_workers", 4)
-        self._text_columns      = cfg.get("preprocessor", "text_columns", [])
+        # [FIX-B3] clé YAML correcte : dataset.columns.text (pas preprocessor.text_columns)
+        self._text_columns      = cfg.get("dataset", "columns.text", [])
         if not self._text_columns:
             import warnings
             warnings.warn(
-                f"[DatasetLoader] 'preprocessor.text_columns' absent du YAML "
+                f"[DatasetLoader] 'dataset.columns.text' absent du YAML "
                 f"→ fallback sur toutes les colonnes non-internes. "
                 f"Vérifier {cfg.dataset_name}.yaml",
                 UserWarning,
@@ -450,10 +457,14 @@ class DatasetLoader:
         df_google  = pd.read_csv(paths["google"],  dtype=str).fillna("")
         df_mapping = pd.read_csv(paths["mapping"], dtype=str).fillna("")
 
-        df_amazon["_record_id"]  = df_amazon.index.astype(str)
-        df_google["_record_id"]  = df_google.index.astype(str)
-        df_amazon["_source"]     = "amazon"
-        df_google["_source"]     = "google"
+        # [FIX-B2] _record_id UNIQUE par source → évite collision "0","1"...
+        # amazon: "a_<id>", google: "g_<id>" — jamais de chevauchement
+        id_col_a = "id" if "id" in df_amazon.columns else df_amazon.columns[0]
+        id_col_g = "id" if "id" in df_google.columns else df_google.columns[0]
+        df_amazon["_record_id"] = "a_" + df_amazon[id_col_a].astype(str)
+        df_google["_record_id"] = "g_" + df_google[id_col_g].astype(str)
+        df_amazon["_source"]    = "amazon"
+        df_google["_source"]    = "google"
 
         logger.info(f"[amazon_google] amazon={len(df_amazon)} google={len(df_google)} mapping={len(df_mapping)}")
         return df_amazon, df_google, df_mapping
@@ -477,9 +488,13 @@ class DatasetLoader:
 
     def _split_records(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """
-        Split stratifié sur cluster_id (records, pas paires).
+        Split sur les records (ou clusters si stratify_by_cluster=True).
         MIT L2 — Zéro data leakage : split AVANT build_pairs()
         MIT L1 — Reproductibilité : seed=42
+
+        [FIX-B1] stratify_by_cluster=True (restaurants) → split au niveau CLUSTER
+        → toutes les paires d'un cluster restent dans le même split
+        → élimine la perte de ~51% des paires due au split record-level
         """
         train_ratio = self._cfg.get("dataset", "split.train", 0.70)
         val_ratio   = self._cfg.get("dataset", "split.val",   0.15)
@@ -488,11 +503,38 @@ class DatasetLoader:
         if self._cfg.is_holdout():
             return pd.DataFrame(), pd.DataFrame(), df.copy()
 
-        cluster_col = "cluster" if "cluster" in df.columns else df.columns[-1]
+        cluster_col          = "cluster" if "cluster" in df.columns else df.columns[-1]
+        stratify_by_cluster  = self._cfg.get("dataset", "stratify_by_cluster", False)
+
+        if stratify_by_cluster and cluster_col in df.columns:
+            # [FIX-B1] Split au niveau CLUSTER → zéro paire perdue entre splits
+            unique_clusters = df[cluster_col].unique()
+            rng = np.random.default_rng(self._cfg.seed)
+            perm = rng.permutation(len(unique_clusters))
+            n_train = int(len(unique_clusters) * train_ratio)
+            n_val   = int(len(unique_clusters) * val_ratio)
+
+            train_clusters = set(unique_clusters[perm[:n_train]])
+            val_clusters   = set(unique_clusters[perm[n_train:n_train + n_val]])
+            test_clusters  = set(unique_clusters[perm[n_train + n_val:]])
+
+            df_train = df[df[cluster_col].isin(train_clusters)].reset_index(drop=True)
+            df_val   = df[df[cluster_col].isin(val_clusters)].reset_index(drop=True)
+            df_test  = df[df[cluster_col].isin(test_clusters)].reset_index(drop=True)
+
+            logger.info(
+                f"[FIX-B1] Cluster-level split : "
+                f"train={len(df_train)} ({len(train_clusters)} clusters) | "
+                f"val={len(df_val)} ({len(val_clusters)} clusters) | "
+                f"test={len(df_test)} ({len(test_clusters)} clusters)"
+            )
+            return df_train, df_val, df_test
+
+        # Sinon : record-level split (hétérogène / dblp_acm)
         clusters    = df[cluster_col].values
 
         # StratifiedShuffleSplit train vs rest
-        # Fallback simple shuffle si clusters singletons (restaurants)
+        # Fallback simple shuffle si clusters singletons
         try:
             sss1 = StratifiedShuffleSplit(n_splits=1, test_size=(1 - train_ratio), random_state=self._cfg.seed)
             train_idx, rest_idx = next(sss1.split(df, clusters))
@@ -673,8 +715,9 @@ class DatasetLoader:
             ra = df_a_indexed.loc[ia]
             rg = df_g_indexed.loc[ig]
             pos_rows.append({
-                "id_a":   str(ia),
-                "id_b":   str(ig),
+                # [FIX-B2] id_a/id_b utilisent le préfixe → correspond à _record_id
+                "id_a":   "a_" + str(ia),
+                "id_b":   "g_" + str(ig),
                 "label":  1,
                 "text_a": self._concat_record_text(ra),
                 "text_b": self._concat_record_text(rg),
@@ -770,8 +813,9 @@ class DatasetLoader:
                 attempts += 1
                 continue
             neg_rows.append({
-                "id_a":   ia,
-                "id_b":   ig,
+                # [FIX-B2] id_a/id_b avec préfixe → correspond à _record_id
+                "id_a":   "a_" + ia,
+                "id_b":   "g_" + ig,
                 "label":  0,
                 "text_a": self._concat_record_text(ra),
                 "text_b": self._concat_record_text(rg),
@@ -843,19 +887,33 @@ class DatasetLoader:
 
     def _dedup_pairs(self, pairs: pd.DataFrame) -> pd.DataFrame:
         """
-        Supprime paires où jaccard(text_a, text_b) ≥ threshold.
-        [C1] method lu depuis YAML (jaccard uniquement pour l'instant).
-        MIT L1 — Empirical similarity : seuil 0.95
+        Supprime paires NÉGATIVES où jaccard(text_a, text_b) ≥ threshold.
+        [C1]    method lu depuis YAML (jaccard uniquement pour l'instant).
+        [FIX-B4] Les paires POSITIVES ne sont JAMAIS dédupliquées :
+                 Pour restaurants, les matches vrais ont du texte très similaire
+                 (Jaccard ≥ 0.95) → dedup sur toutes les paires supprimerait les positifs.
+        MIT L1 — Empirical similarity : seuil 0.95 sur négatifs uniquement
         """
         if self._dedup_method != "jaccard" or len(pairs) == 0:
             return pairs
 
         threshold = self._dedup_threshold
-        mask = pairs.apply(
+
+        # [FIX-B4] Séparer positifs et négatifs — déduplication sur négatifs UNIQUEMENT
+        pos_mask = pairs["label"] == 1
+        df_pos   = pairs[pos_mask]
+        df_neg   = pairs[~pos_mask]
+
+        if len(df_neg) == 0:
+            return pairs
+
+        neg_mask = df_neg.apply(
             lambda r: self._jaccard_sim(str(r["text_a"]), str(r["text_b"])) < threshold,
             axis=1
         )
-        return pairs[mask].reset_index(drop=True)
+        df_neg_deduped = df_neg[neg_mask]
+
+        return pd.concat([df_pos, df_neg_deduped], ignore_index=True)
 
     def _remove_symmetric_duplicates(self, pairs: pd.DataFrame) -> pd.DataFrame:
         """
@@ -898,9 +956,17 @@ class DatasetLoader:
         """
         Ajoute idx_char_a/b + idx_ngram_a/b dans pairs_df.
         Permet lookup O(1) dans tenseur cache .pt dans PairDataset.__getitem__.
-        [C7] MIT L2 — PAD mask : index direct dans tenseur pré-encodé
+        [C7]     MIT L2 — PAD mask : index direct dans tenseur pré-encodé
+        [FIX-B5] Utilise enumerate() pour index POSITIONNEL (pas l'index DataFrame).
+                 Après pd.concat([df_a.reset_index(drop=True), df_g.reset_index(drop=True)]),
+                 df.iterrows() renvoie i=0..N_a-1 puis i=0..N_g-1 (doublons).
+                 enumerate() donne 0..N_a+N_g-1 (unique).
         """
-        record_to_idx = {str(row["_record_id"]): i for i, row in df.iterrows()}
+        # [FIX-B5] enumerate → index positionnel garanti unique
+        record_to_idx = {
+            str(row["_record_id"]): pos
+            for pos, (_, row) in enumerate(df.iterrows())
+        }
         pairs = pairs.copy()
         pairs["idx_char_a"]  = pairs["id_a"].map(record_to_idx)
         pairs["idx_char_b"]  = pairs["id_b"].map(record_to_idx)

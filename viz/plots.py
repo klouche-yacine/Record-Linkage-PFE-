@@ -1037,19 +1037,22 @@ class Plotter:
 
     def _load_log(self, loss_name: str) -> list:
         """
-        Charge run_{loss}.log → liste de dicts par epoch (JSON Lines).
-        Le log est dans results/{dataset}/{mode}/logs/run_{loss}.log
-        (écrit par tracker._open_loss_log, format dual texte+JSON depuis C11).
+        Charge run_{loss}.jsonl → liste de dicts par epoch (JSON Lines pur).
+        Le fichier .jsonl est écrit par tracker._write_jsonl() — séparé du .log humain.
         Retourne [] si absent ou vide.
         """
-        # C11 — chemin correct via get_logs_dir() (était get_output_dir → mauvais dir)
-        log_path = self.config.get_logs_dir(mode=self.mode) / f"run_{loss_name}.log"
-        if not log_path.exists():
-            logger.warning(f"[Plotter] {log_path} absent — skip")
+        logs_dir = self.config.get_logs_dir(mode=self.mode)
+        # Priorité : .jsonl (nouveau format propre) → fallback .log (ancien format mixte)
+        jsonl_path = logs_dir / f"run_{loss_name}.jsonl"
+        log_path   = logs_dir / f"run_{loss_name}.log"
+
+        path = jsonl_path if jsonl_path.exists() else log_path
+        if not path.exists():
+            logger.warning(f"[Plotter] {path} absent — skip")
             return []
 
         data = []
-        with open(log_path) as f:
+        with open(path) as f:
             for line in f:
                 line = line.strip()
                 if not line:

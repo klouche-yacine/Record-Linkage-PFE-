@@ -370,19 +370,14 @@ class Config:
         Construit le chemin de base pour un run.
         mode = "normal" | "tuned"
 
-        Protection : dblp_acm ne peut pas avoir mode="tuned"
+        Pour dblp_acm (holdout) : mode="tuned" est permis —
+        cela indique que la source (amazon_google) est le modèle tuned,
+        pas un entraînement sur dblp_acm lui-même.
         """
         if mode not in ("normal", "tuned"):
             raise ConfigError(
                 f"mode='{mode}' invalide → 'normal' ou 'tuned'",
                 hint="mode='tuned' uniquement après Optuna"
-            )
-        if mode == "tuned" and self.is_holdout():
-            raise ConfigError(
-                f"dataset '{self._dataset_name}' = holdout → "
-                f"mode='tuned' impossible",
-                yaml_file=str(self._yaml_path),
-                hint="dblp_acm = holdout → toujours mode='normal'"
             )
         if loss not in VALID_LOSSES:
             raise ConfigError(

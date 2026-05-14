@@ -17,6 +17,7 @@
 import re
 import json
 import logging
+import unicodedata
 from pathlib import Path
 from collections import Counter
 from typing import Optional
@@ -182,10 +183,15 @@ class Preprocessor:
         Normalise un texte.
         MIT L1 : lowercase + strip + collapse spaces + ponctuation
         Garde chiffres → "32GB" crucial pour amazon_google
+        [FIX-B6] NFC Unicode normalization → é/ñ/ü traités uniformément,
+                 évite la fragmentation du vocabulaire char/ngram.
         """
         if text is None:
             return ""
-        text = str(text).lower().strip()
+        text = str(text)
+        # [FIX-B6] Normalisation Unicode NFC avant tout traitement
+        text = unicodedata.normalize("NFC", text)
+        text = text.lower().strip()
         # Ponctuation → espace (garde lettres + chiffres + espace)
         text = re.sub(r'[^\w\s]', ' ', text)
         # Collapse espaces multiples

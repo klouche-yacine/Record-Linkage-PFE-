@@ -85,6 +85,53 @@ def _cfg_train(config, model_name: str, key: str, default):
 
 
 # ==============================================================================
+#  CLASSE AUXILIAIRE — MLP résiduel profond (use_deep_mlp=True)
+# ==============================================================================
+
+class _ResidualMLP(nn.Module):
+    """
+    MLP 3 couches avec connexion résiduelle (skip connection).
+
+    Architecture :
+      vocab → 2×hidden → hidden → hidden   (branche principale)
+      vocab → hidden                         (branche skip, bias=False)
+      out = main(x) + skip(x)               (résidu)
+
+    MIT L1 — Deep MLP : représentation plus riche que 2 couches
+    MIT L1 — Skip connection : stabilise le gradient (ResNet inspiration)
+    MIT L1 — LayerNorm : normalisation stable (marche avec batch_size=1)
+    MIT L1 — Dropout : régularisation indépendante par couche
+    """
+
+    def __init__(self, in_dim: int, hidden_dim: int, dropout_rate: float):
+        super().__init__()
+        dim2 = hidden_dim * 2
+        self.main = nn.Sequential(
+            nn.Linear(in_dim, dim2),          # vocab → 2×hidden
+            nn.LayerNorm(dim2),               # stabilisation
+            nn.ReLU(),                        # MIT L1 activation
+            nn.Dropout(dropout_rate),         # MIT L1 régularisation
+            nn.Linear(dim2, hidden_dim),      # 2×hidden → hidden
+            nn.LayerNorm(hidden_dim),         # stabilisation
+            nn.ReLU(),                        # activation
+            nn.Dropout(dropout_rate),         # régularisation
+            nn.Linear(hidden_dim, hidden_dim),# hidden → hidden (projection finale)
+        )
+        # Connexion résiduelle : projection directe vocab → hidden
+        self.skip = nn.Linear(in_dim, hidden_dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.main(x) + self.skip(x)   # résidu = main + skip
+
+    def reset_parameters(self) -> None:
+        """Réinitialise TOUTES les couches (main + skip)."""
+        for layer in self.main:
+            if hasattr(layer, "reset_parameters"):
+                layer.reset_parameters()
+        self.skip.reset_parameters()
+
+
+# ==============================================================================
 #  CLASSE PRINCIPALE — TFIDFEncoder
 # ==============================================================================
 
@@ -122,6 +169,10 @@ class TFIDFEncoder(SiameseBase):
         self.sublinear_tf = _cfg_prep(config, "tfidf_sublinear_tf", True)
         self.hidden_dim   = _cfg_train(config, model_name, "hidden_dim",   128)
         self.dropout_rate = _cfg_train(config, model_name, "dropout",      0.3)
+        # C6 — Deep MLP + residual : meilleure capacité de généralisation
+        # use_deep_mlp=True  → 3 couches (vocab→2h→h→h) + connexion résiduelle
+        # use_deep_mlp=False → architecture originale 2 couches (maintenu par défaut)
+        self.use_deep_mlp = bool(_cfg_train(config, model_name, "use_deep_mlp", True))
 
         # ── TfidfVectorizer sklearn — non fitté à l'init ───────────────────
         # MIT L1 — Feature Engineering :
@@ -145,7 +196,7 @@ class TFIDFEncoder(SiameseBase):
         # ── MLP construit APRÈS fit() — taille réelle du vocab inconnue ───
         # MIT L1 — Perceptron multicouche :
         #   Linear(real_vocab → hidden) : réduction dimensionnelle TF-IDF → embedding
-        #   BatchNorm1d                  : normalise avant activation (stabilité)
+        #   LayerNorm                    : normalise par feature (batch_size=1 ok)
         #   ReLU                         : non-linéarité
         #   Dropout                      : régularisation anti-overfit
         #   Linear(hidden → hidden)      : projection dans l'espace embedding final
@@ -173,16 +224,34 @@ class TFIDFEncoder(SiameseBase):
         Appelé par fit() après vectorizer.fit() — jamais à l'init.
 
         MIT L1 — MLP forward pass : real_vocab → hidden_dim → hidden_dim
-        C1 : correction — real_vocab_size != max_features si corpus petit.
+        C1  : correction — real_vocab_size != max_features si corpus petit.
+        C_deep : use_deep_mlp=True → _ResidualMLP (vocab→2h→h→h + skip)
+                 use_deep_mlp=False → Sequential 2 couches (baseline)
         """
         self._real_vocab = real_vocab_size
-        self.mlp = nn.Sequential(
-            nn.Linear(real_vocab_size, self.hidden_dim),  # MIT L1 perceptron
-            nn.BatchNorm1d(self.hidden_dim),               # MIT L1 BatchNorm
-            nn.ReLU(),                                     # MIT L1 activation
-            nn.Dropout(self.dropout_rate),                 # MIT L1 Dropout
-            nn.Linear(self.hidden_dim, self.hidden_dim),   # MIT L1 projection
-        ).to(device)
+
+        if self.use_deep_mlp:
+            # ── Architecture profonde avec connexion résiduelle ──────────────
+            # vocab → 2×hidden → hidden → hidden  (branche main)
+            # vocab → hidden                        (branche skip, bias=False)
+            # out = main(x) + skip(x)
+            # MIT L1 — Skip connection : gradient stable même sur couche profonde
+            # MIT L1 — 3 couches : représentation plus riche que 2 couches
+            self.mlp = _ResidualMLP(
+                in_dim       = real_vocab_size,
+                hidden_dim   = self.hidden_dim,
+                dropout_rate = self.dropout_rate,
+            ).to(device)
+        else:
+            # ── Architecture originale 2 couches (compatibilité / ablation) ──
+            # MIT L1 — MLP 2 couches : reference baseline
+            self.mlp = nn.Sequential(
+                nn.Linear(real_vocab_size, self.hidden_dim),  # MIT L1 perceptron
+                nn.LayerNorm(self.hidden_dim),                 # MIT L1 Norm — LayerNorm (works batch_size=1)
+                nn.ReLU(),                                     # MIT L1 activation
+                nn.Dropout(self.dropout_rate),                 # MIT L1 Dropout
+                nn.Linear(self.hidden_dim, self.hidden_dim),   # MIT L1 projection
+            ).to(device)
 
     # ──────────────────────────────────────────────────────────────────────────
     #  forward() — override pour tfidf (texte brut, pas ids)
@@ -300,7 +369,7 @@ class TFIDFEncoder(SiameseBase):
         x = torch.FloatTensor(dense).to(device)
 
         # MIT L1 — MLP forward pass (Linear→BN→ReLU→Dropout→Linear)
-        # BatchNorm1d : batch_size=1 en mode eval → pas de crash
+        # LayerNorm : batch_size=1 ok en train ET eval → plus de crash triplet
         x = self.mlp(x)   # [batch, hidden_dim]
 
         # MIT L2 — Metric Learning : L2-normalisation obligatoire
@@ -383,11 +452,16 @@ class TFIDFEncoder(SiameseBase):
         # MIT L1 — Seed pour reproductibilité totale
         torch.manual_seed(seed)
 
-        # Réinitialise chaque layer du MLP qui supporte reset_parameters
+        # Réinitialise le MLP — compatible Sequential et _ResidualMLP
         if self.mlp is not None:
-            for layer in self.mlp:
-                if hasattr(layer, "reset_parameters"):
-                    layer.reset_parameters()
+            if hasattr(self.mlp, "reset_parameters"):
+                # _ResidualMLP possède sa propre méthode reset_parameters()
+                self.mlp.reset_parameters()
+            else:
+                # nn.Sequential — itère sur les couches
+                for layer in self.mlp:
+                    if hasattr(layer, "reset_parameters"):
+                        layer.reset_parameters()
 
         # C5 — Reset temperature à _temperature_init (R01 : pas de valeur en dur)
         # Garantit comparaison fair entre les 4 losses (même init)
@@ -418,21 +492,32 @@ class TFIDFEncoder(SiameseBase):
         Retourne le dict d'information modèle pour MLflow et tracker.py.
         Logué dans le Parent Run MLflow au démarrage de l'entraînement.
         """
+        n_params = (sum(p.numel() for p in self.mlp.parameters())
+                    if self.mlp is not None else 0)
+        mlp_arch = (
+            f"_ResidualMLP(vocab→{self.hidden_dim*2}→{self.hidden_dim}→{self.hidden_dim}+skip)"
+            if self.use_deep_mlp
+            else f"Sequential(vocab→{self.hidden_dim}→{self.hidden_dim})"
+        )
         return {
             "model_name":         self.model_name,
             "needs_fit":          self.needs_fit,
+            "use_deep_mlp":       self.use_deep_mlp,    # C_deep — architecture choisie
+            "mlp_architecture":   mlp_arch,              # description lisible
             "tfidf_vocab_size":   self.vocab_size,
-            "tfidf_vocab_reel":   self._real_vocab,  # C1 — taille réelle après fit()
+            "tfidf_vocab_reel":   self._real_vocab,      # C1 — taille réelle après fit()
             "tfidf_analyzer":     self.analyzer,
             "tfidf_ngram_range":  str(self.ngram_range),
             "tfidf_min_df":       self.min_df,
             "tfidf_sublinear_tf": self.sublinear_tf,
             "hidden_dim":         self.hidden_dim,
             "dropout_rate":       self.dropout_rate,
-            "n_params":           (sum(p.numel() for p in self.mlp.parameters())
-                                   if self.mlp is not None else 0),
+            "n_params":           n_params,
             "temperature":        float(self.temperature.item()),  # C3
             "mit_l1": (
+                "TF-IDF char_wb ngram[2,4] + Deep ResidualMLP(3 couches + skip)"
+                " + Zéro leakage + seed=42"
+                if self.use_deep_mlp else
                 "TF-IDF char_wb ngram[2,4] + MLP(Linear→BN→ReLU→Drop→Linear)"
                 " + Zéro leakage + seed=42"
             ),
@@ -467,7 +552,7 @@ def build_model(config: dict) -> TFIDFEncoder:
     return TFIDFEncoder.from_config(config, "tfidf")
 
 
-def run_tfidf(config, yaml_path: str) -> dict:
+def run_tfidf(config, yaml_path: str, mode: str = "normal") -> dict:
     """
     Lance l'entraînement complet via core/trainer.py.
 
@@ -489,7 +574,7 @@ def run_tfidf(config, yaml_path: str) -> dict:
         dict { loss_name → dict métriques (30 clés evaluator) }
     """
     from core.trainer import Trainer
-    trainer = Trainer(config, build_model, "tfidf", yaml_path)
+    trainer = Trainer(config, build_model, "tfidf", yaml_path, mode=mode)
     return trainer.run()
 
 
@@ -567,27 +652,41 @@ def _print_results_table(results: dict, dataset_name: str,
         print(f"  → Meilleure loss : {best_loss}  (composite = {best_comp:.4f})")
     print(_sep())
 
-def _print_delta(composite_amazon: float, composite_dblp: float) -> None:
+def _delta_verdict(delta: float) -> str:
+    if delta > -0.05:
+        return "EXCELLENT    — généralise très bien cross-domain"
+    elif delta >= -0.15:
+        return "ACCEPTABLE   — légère perte cross-domain"
+    else:
+        return "SURAPPRENTISSAGE — perte trop forte"
+
+
+def _print_delta(
+    composite_amazon: float,
+    composite_dblp: float,
+    composite_restaurants: float = None,
+) -> None:
     """
     Delta de généralisation cross-domain — MIT L2 argument jury.
-    Thresholds définis dans ARCHITECTURE.md et Methode_travail.md.
+    Affiche le delta vs amazon_google (primaire) ET vs restaurants (si disponible).
     """
-    delta = composite_dblp - composite_amazon
-    if delta > -0.05:
-        verdict = "✅ EXCELLENT    — modèle généralise très bien"
-    elif delta >= -0.15:
-        verdict = "⚠️  ACCEPTABLE   — légère perte cross-domain"
-    else:
-        verdict = "❌ SURAPPRENTISSAGE — perte trop forte sur amazon"
+    delta_amazon = composite_dblp - composite_amazon
 
     print()
     print(_sep())
     print("  DELTA GÉNÉRALISATION — MIT L2 Cross-Domain")
     print(_sep())
-    print(f"  composite amazon_google : {composite_amazon:.4f}")
     print(f"  composite dblp_acm      : {composite_dblp:.4f}")
-    print(f"  delta                   : {delta:+.4f}")
-    print(f"  verdict                 : {verdict}")
+    print()
+    print(f"  vs amazon_google        : {composite_amazon:.4f}  →  delta {delta_amazon:+.4f}")
+    print(f"  verdict                 : {_delta_verdict(delta_amazon)}")
+
+    if composite_restaurants is not None:
+        delta_rest = composite_dblp - composite_restaurants
+        print()
+        print(f"  vs restaurants          : {composite_restaurants:.4f}  →  delta {delta_rest:+.4f}")
+        print(f"  verdict                 : {_delta_verdict(delta_rest)}")
+
     print(_sep('─'))
     print("  Seuils (ARCHITECTURE.md) :")
     print("    delta > -0.05          : excellent — généralise bien")
@@ -842,9 +941,18 @@ def _run_tests() -> bool:
         model = TFIDFEncoder.from_config(cfg)
         model.fit(train_texts)        # MLP construit (vocab réel connu)
         model.reset_parameters(42)
-        w1 = model.mlp[0].weight.data.clone()
+        # Accès premier Linear compatible _ResidualMLP et nn.Sequential
+        if isinstance(model.mlp, _ResidualMLP):
+            first_linear = model.mlp.main[0]   # _ResidualMLP : branche main
+        else:
+            first_linear = model.mlp[0]         # nn.Sequential
+        w1 = first_linear.weight.data.clone()
         model.reset_parameters(42)
-        w2 = model.mlp[0].weight.data.clone()
+        if isinstance(model.mlp, _ResidualMLP):
+            first_linear = model.mlp.main[0]
+        else:
+            first_linear = model.mlp[0]
+        w2 = first_linear.weight.data.clone()
         assert torch.allclose(w1, w2), \
             "Poids différents après même seed — non reproductible"
         ok(11, "seed=42 × 2 → poids MLP identiques — MIT L1 seed")
@@ -1020,17 +1128,18 @@ def _run_training(dataset_name: str) -> dict:
         print(f"  Durée totale : {elapsed:.1f}s")
 
         # ── Persistance composite pour delta holdout ───────────────────────
-        if dataset_name == "amazon_google":
+        if dataset_name in ("restaurants", "amazon_google"):
             best_comp = max(
                 (v.get("composite", 0.0) for v in results.values()
                  if isinstance(v, dict)),
                 default=0.0
             )
-            comp_cache = Path("results/amazon_google/cache/tfidf_best_composite.txt")
+            comp_cache = Path(f"results/{dataset_name}/cache/tfidf_best_composite.txt")
             comp_cache.parent.mkdir(parents=True, exist_ok=True)
             comp_cache.write_text(str(best_comp))
-            print(f"  → composite amazon_google sauvegardé : {best_comp:.4f}")
-            print(f"  → Lance [4] pour le holdout dblp_acm (delta MIT L2)")
+            print(f"  → composite {dataset_name} sauvegardé : {best_comp:.4f}")
+            if dataset_name == "amazon_google":
+                print(f"  → Lance [4] pour le holdout dblp_acm (delta MIT L2)")
 
         return results
 
@@ -1046,106 +1155,329 @@ def _run_training(dataset_name: str) -> dict:
 
 
 # ==============================================================================
-#  CLI — HOLDOUT DBLP-ACM
+#  CLI — OPTUNA + TUNED TRAINING
 # ==============================================================================
 
-def _run_holdout() -> None:
+def _run_optuna_and_tuned(dataset_name: str) -> None:
     """
-    Évaluation holdout dblp_acm — MIT L2 Généralisation Cross-Domain.
+    Phase D optionnelle : Optuna HPO → entraînement final avec best params.
 
-    Principe MIT L2 Cross-Domain (ARCHITECTURE.md) :
-      Modèle entraîné sur restaurants + amazon_google.
-      Testé sur dblp_acm SANS jamais l'avoir vu.
-      → Mesure la vraie capacité de généralisation.
-      → Argument fort pour le jury.
-
-    Flow :
-      1. Vérifie existence pkl + best_model.pt amazon_google
-      2. Charge Config("dblp_acm") — mode holdout, zéro training
-      3. run_tfidf() → trainer détecte holdout → skip boucle epoch
-          → load vectorizer depuis pkl amazon_google
-          → load model weights depuis best_model.pt
-          → evaluate() sur test_loader dblp_acm
-          → tracker log results + delta_generalization
-      4. Affiche delta composite vs amazon_google
+    Étape 1 — Optuna (tuner.py) :
+      Strategies bce_focal / contrastive / triplet → N trials chacune
+      TPE sampler + MedianPruner → best_params sauvegardés dans tuning_best YAML
+    Étape 2 — Entraînement tuned :
+      Trainer(mode="tuned") → lit tuning_best depuis YAML
+      Résultats sauvegardés dans results/{dataset}/tuned/tfidf/{loss}/
     """
-    pkl_path  = Path("results/amazon_google/cache/tfidf_vectorizer.pkl")
-    comp_path = Path("results/amazon_google/cache/tfidf_best_composite.txt")
+    from core.config  import Config
+    from core.tracker import Tracker
+    from core.tuner   import Tuner, TunerError
 
-    # C2 — recherche dynamique du meilleur loss (M9 : results/.../normal/tfidf/{loss}/model.pt)
-    best_loss = None
-    best_composite = -1.0
-    for loss_name in ["bce", "focal", "contrastive", "triplet"]:
-        metrics_path = Path(f"results/amazon_google/normal/tfidf/{loss_name}/metrics.json")
-        if metrics_path.exists():
-            try:
-                import json as _json
-                with open(metrics_path) as _f:
-                    _m = _json.load(_f)
-                if _m.get("composite", 0.0) > best_composite:
-                    best_composite = _m["composite"]
-                    best_loss = loss_name
-            except Exception:
-                pass
-    mdl_path = (
-        Path(f"results/amazon_google/normal/tfidf/{best_loss}/model.pt")
-        if best_loss else
-        Path("results/amazon_google/normal/tfidf/bce/model.pt")
-    )
+    yaml_map = {
+        "restaurants":   "config/restaurants.yaml",
+        "amazon_google": "config/amazon_google.yaml",
+    }
+    if dataset_name not in yaml_map:
+        print(f"  [!!] Dataset inconnu : {dataset_name}")
+        return
+
+    yaml_path = yaml_map[dataset_name]
 
     print()
     print(_sep())
-    print("  HOLDOUT dblp_acm — MIT L2 Cross-Domain Généralisation")
-    print("  Modèle     : entraîné sur amazon_google, jamais vu dblp_acm")
-    print("  Mesure     : delta = composite_dblp - composite_amazon")
+    print(f"  OPTUNA HPO — {dataset_name.upper()}")
+    print(f"  Objectif  : maximiser composite = 0.40×AUC + 0.40×F1 + 0.20×Recall")
+    print(f"  Stratégies: bce_focal / contrastive / triplet")
+    print(f"  Storage   : results/{dataset_name}/optuna.db")
     print(_sep())
-
-    # ── Vérification prérequis ─────────────────────────────────────────────
-    missing = []
-    if not pkl_path.exists():
-        missing.append(str(pkl_path))
-    if not mdl_path.exists():
-        missing.append(str(mdl_path))
-
-    if missing:
-        print("  [!!] Fichiers manquants — lance d'abord option [3] :")
-        for m in missing:
-            print(f"       → {m}")
-        return
-
-    # ── Composite amazon_google pour le delta ─────────────────────────────
-    composite_amazon = 0.0
-    if comp_path.exists():
-        try:
-            composite_amazon = float(comp_path.read_text().strip())
-        except ValueError:
-            pass
 
     t0 = time.time()
     try:
-        from core.config import Config
-        cfg     = Config("dblp_acm")
-        results = run_tfidf(cfg, "config/dblp_acm.yaml")
+        cfg     = Config(dataset_name)
+        tracker = Tracker(cfg, "tfidf", mode="tuned")
+        tuner   = Tuner(cfg, tracker, yaml_path, mode="tuned")
+
+        print("  Démarrage Optuna...")
+        best_params = tuner.run(build_model, "tfidf")
+
+        if best_params:
+            print()
+            print("  Optuna terminé — meilleurs paramètres trouvés :")
+            for strategy, params in best_params.items():
+                print(f"    {strategy}: {params}")
+        else:
+            print("  [!!] Aucun best_params retourné — vérifier le log Optuna")
+
+        # Entraînement final avec les meilleurs params (mode="tuned")
+        print()
+        print(_sep())
+        print(f"  ENTRAÎNEMENT TUNÉ — {dataset_name.upper()}")
+        print(f"  Mode     : tuned → best_params Optuna injectés dans config")
+        print(f"  Résultats: results/{dataset_name}/tuned/tfidf/")
+        print(_sep())
+
+        # BUG-FIX #4 — appliquer les best_params Optuna à cfg_tuned
+        # Sans ce fix : cfg_tuned recharge le YAML sans les best_params
+        # → tuned run identique à normal run (hyperparams YAML par défaut)
+        cfg_tuned = Config(dataset_name)
+        if best_params:
+            n_applied = 0
+            for strategy_name, params in best_params.items():
+                if params:
+                    tuner._apply_best_params(params, "tfidf", cfg_tuned)
+                    n_applied += 1
+            if n_applied:
+                print(f"  Best params appliqués ({n_applied} stratégies) → config tuned prête")
+                # Résumé des params effectifs
+                lr_eff  = cfg_tuned._cfg.get("models", {}).get("tfidf", {}).get("training", {}).get("lr", "N/A")
+                bs_eff  = cfg_tuned._cfg.get("models", {}).get("tfidf", {}).get("training", {}).get("batch_size", "N/A")
+                print(f"     lr={lr_eff}  batch_size={bs_eff}")
+        else:
+            print("  [!] Aucun best_params — tuned = YAML defaults (Optuna n'a pas convergé)")
+
+        results = run_tfidf(cfg_tuned, yaml_path, mode="tuned")
 
         elapsed = time.time() - t0
+        targets = {
+            "composite": cfg_tuned.get("metric", "targets.composite"),
+            "auc":       cfg_tuned.get("metric", "targets.auc"),
+            "f1":        cfg_tuned.get("metric", "targets.f1"),
+            "recall":    cfg_tuned.get("metric", "targets.recall"),
+        }
+        _print_results_table(results, dataset_name, targets)
+        print(f"  Durée totale : {elapsed:.1f}s")
 
-        # Meilleur composite dblp_acm (souvent 1 seule "loss" = eval)
-        composite_dblp = max(
-            (v.get("composite", 0.0) for v in results.values()
-             if isinstance(v, dict)),
-            default=0.0
+    except TunerError as e:
+        print(f"\n  [!!] Tuner error : {e}")
+    except FileNotFoundError as e:
+        print(f"\n  [!!] Fichier introuvable : {e}")
+    except Exception as e:
+        print(f"\n  [!!] Erreur Optuna : {e}")
+        import traceback
+        traceback.print_exc()
+
+
+# ==============================================================================
+#  CLI — HOLDOUT DBLP-ACM
+# ==============================================================================
+
+def _holdout_get_best_composite(results: dict) -> float:
+    """Extrait le meilleur composite dblp depuis les résultats du trainer."""
+    return max(
+        (v.get("composite", 0.0) for v in results.values() if isinstance(v, dict)),
+        default=0.0,
+    )
+
+
+def _holdout_get_rest_composite(results: dict) -> float | None:
+    """Extrait composite restaurants injecté par trainer._run_holdout (additional_sources)."""
+    for v in results.values():
+        if isinstance(v, dict) and "composite_restaurants_ref" in v:
+            return v["composite_restaurants_ref"]
+    return None
+
+
+def _print_holdout_comparison(
+    normal:  dict | None,
+    tuned:   dict | None,
+    ref_amazon_normal:  float,
+    ref_amazon_tuned:   float,
+    ref_rest_normal:    float | None,
+    ref_rest_tuned:     float | None,
+) -> None:
+    """
+    Affiche la comparaison côte à côte normal vs tuned sur dblp_acm.
+    Chaque côté montre composite/AUC/F1/Recall + delta vs amazon + delta vs restaurants.
+    """
+    def _best_metrics(results: dict) -> dict:
+        """Retourne les métriques de la best loss."""
+        best, best_comp = {}, -1.0
+        for v in (results or {}).values():
+            if isinstance(v, dict) and v.get("composite", 0.0) > best_comp:
+                best_comp = v["composite"]
+                best = v
+        return best
+
+    mn = _best_metrics(normal)
+    tn = _best_metrics(tuned)
+
+    def _fmt(v, key, fmt=".4f"):
+        x = v.get(key)
+        return f"{x:{fmt}}" if x is not None else "  N/A "
+
+    def _delta_str(comp_dblp, comp_ref):
+        if comp_dblp is None or comp_ref is None:
+            return "  N/A "
+        d = comp_dblp - comp_ref
+        return f"{d:+.4f}"
+
+    def _verdict_short(comp_dblp, comp_ref):
+        if comp_dblp is None or comp_ref is None:
+            return ""
+        d = comp_dblp - comp_ref
+        if d > -0.05:   return "EXCELLENT"
+        if d >= -0.15:  return "ACCEPTABLE"
+        return "SURAPPRENTISSAGE"
+
+    mn_comp = mn.get("composite")
+    tn_comp = tn.get("composite") if tn else None
+
+    print()
+    print(_sep())
+    print("  COMPARAISON HOLDOUT dblp_acm — Normal vs Tuned")
+    print(_sep())
+    print(f"  {'Métrique':<22} {'NORMAL':>12}  {'TUNED':>12}  {'Gain':>8}")
+    print(_sep('─'))
+
+    for key, label in [
+        ("composite",  "Composite"),
+        ("auc",        "AUC"),
+        ("f1",         "F1"),
+        ("recall",     "Recall"),
+        ("precision",  "Precision"),
+    ]:
+        nv = mn.get(key)
+        tv = tn.get(key) if tn else None
+        nv_s = f"{nv:.4f}" if nv is not None else "  N/A "
+        tv_s = f"{tv:.4f}" if tv is not None else "  N/A "
+        gain = f"{tv - nv:+.4f}" if (nv is not None and tv is not None) else "  N/A "
+        print(f"  {label:<22} {nv_s:>12}  {tv_s:>12}  {gain:>8}")
+
+    print(_sep('─'))
+    print(f"  {'Delta vs amazon (normal)':<22} {_delta_str(mn_comp, ref_amazon_normal):>12}  {'':>12}  {_verdict_short(mn_comp, ref_amazon_normal)}")
+    if tuned:
+        print(f"  {'Delta vs amazon (tuned)':<22} {'':>12}  {_delta_str(tn_comp, ref_amazon_tuned):>12}  {_verdict_short(tn_comp, ref_amazon_tuned)}")
+    if ref_rest_normal is not None:
+        print(f"  {'Delta vs restau (normal)':<22} {_delta_str(mn_comp, ref_rest_normal):>12}  {'':>12}  {_verdict_short(mn_comp, ref_rest_normal)}")
+    if tuned and ref_rest_tuned is not None:
+        print(f"  {'Delta vs restau (tuned)':<22} {'':>12}  {_delta_str(tn_comp, ref_rest_tuned):>12}  {_verdict_short(tn_comp, ref_rest_tuned)}")
+
+    print(_sep('─'))
+    if mn_comp is not None and tn_comp is not None:
+        overall_gain = tn_comp - mn_comp
+        winner = "TUNED" if overall_gain > 0 else ("NORMAL" if overall_gain < 0 else "ÉGALITÉ")
+        print(f"  Meilleur modèle : {winner}  (gain composite = {overall_gain:+.4f})")
+    elif tn_comp is None:
+        print("  Tuned non disponible — entraîne d'abord avec Optuna [5] ou [6]")
+    print(_sep())
+
+
+def _run_holdout() -> None:
+    """
+    Holdout dblp_acm — évalue NORMAL et TUNED côte à côte.
+
+    Vocab (pkl vectorizer) = identique pour les deux modes.
+    Poids model.pt = différents (normal = hyperparams YAML, tuned = best Optuna).
+
+    Sources évaluées :
+      - amazon_google (primaire)     → delta principal MIT L2
+      - restaurants (supplémentaire) → delta cross-domain bonus
+    """
+    import json as _json
+
+    pkl_amazon = Path("results/amazon_google/cache/tfidf_vectorizer.pkl")
+    pkl_rest   = Path("results/restaurants/cache/tfidf_vectorizer.pkl")
+
+    # ── Détection modèles disponibles ────────────────────────────────────────
+    def _has_mode(dataset: str, mode: str) -> bool:
+        return any(
+            Path(f"results/{dataset}/{mode}/tfidf/{loss}/model.pt").exists()
+            for loss in ["bce", "focal", "contrastive", "triplet"]
         )
 
-        targets_holdout = {
-            "composite": 0.70,
-            "auc":       0.73,
-            "f1":        0.68,
-            "recall":    0.65,
-        }
-        _print_results_table(results, "dblp_acm", targets_holdout)
-        _print_delta(composite_amazon, composite_dblp)
+    def _best_composite_for_mode(dataset: str, mode: str) -> float:
+        best = 0.0
+        for loss in ["bce", "focal", "contrastive", "triplet"]:
+            mp = Path(f"results/{dataset}/{mode}/tfidf/{loss}/metrics.json")
+            if mp.exists():
+                try:
+                    with open(mp) as f:
+                        best = max(best, _json.load(f).get("composite", 0.0))
+                except Exception:
+                    pass
+        return best
+
+    has_normal_ag   = _has_mode("amazon_google", "normal")
+    has_tuned_ag    = _has_mode("amazon_google", "tuned")
+    has_normal_rest = _has_mode("restaurants",   "normal") and pkl_rest.exists()
+    has_tuned_rest  = _has_mode("restaurants",   "tuned")  and pkl_rest.exists()
+
+    print()
+    print(_sep())
+    print("  HOLDOUT dblp_acm — MIT L2 Cross-Domain · Normal vs Tuned")
+    print("  Vocab (pkl) : identique pour les deux modes")
+    print(_sep('─'))
+    print(f"  amazon normal  : {'✅ disponible' if has_normal_ag   else '❌ manquant — lance [3]'}")
+    print(f"  amazon tuned   : {'✅ disponible' if has_tuned_ag    else '❌ manquant — lance [6]'}")
+    print(f"  restau normal  : {'✅ disponible' if has_normal_rest else '❌ manquant — lance [2]'}")
+    print(f"  restau tuned   : {'✅ disponible' if has_tuned_rest  else '❌ manquant — lance [5]'}")
+    print(_sep())
+
+    if not has_normal_ag and not has_tuned_ag:
+        print("  [!!] Aucun modèle amazon_google trouvé — lance d'abord [3]")
+        return
+    if not pkl_amazon.exists():
+        print(f"  [!!] Vectorizer amazon absent : {pkl_amazon}")
+        print("       Lance d'abord [3] amazon_google")
+        return
+
+    # Référence composite source pour delta
+    ref_amazon_normal = _best_composite_for_mode("amazon_google", "normal")
+    ref_amazon_tuned  = _best_composite_for_mode("amazon_google", "tuned")
+    ref_rest_normal   = _best_composite_for_mode("restaurants",   "normal") if has_normal_rest else None
+    ref_rest_tuned    = _best_composite_for_mode("restaurants",   "tuned")  if has_tuned_rest  else None
+
+    targets_holdout = {"composite": 0.70, "auc": 0.73, "f1": 0.68, "recall": 0.65}
+    results_normal  = None
+    results_tuned   = None
+    t0 = time.time()
+
+    try:
+        from core.config import Config
+
+        # ── Évaluation mode NORMAL ────────────────────────────────────────────
+        if has_normal_ag:
+            print()
+            print(_sep('─'))
+            print("  [1/2] Évaluation NORMAL")
+            print(_sep('─'))
+            cfg_n = Config("dblp_acm")
+            results_normal = run_tfidf(cfg_n, "config/dblp_acm.yaml", mode="normal")
+            _print_results_table(results_normal, "dblp_acm (normal)", targets_holdout)
+
+        # ── Évaluation mode TUNED ─────────────────────────────────────────────
+        if has_tuned_ag:
+            print()
+            print(_sep('─'))
+            print("  [2/2] Évaluation TUNED")
+            print(_sep('─'))
+            cfg_t = Config("dblp_acm")
+            results_tuned = run_tfidf(cfg_t, "config/dblp_acm.yaml", mode="tuned")
+            _print_results_table(results_tuned, "dblp_acm (tuned)", targets_holdout)
+
+        # ── Comparaison côte à côte ───────────────────────────────────────────
+        # Restaurants composite depuis les métriques injectées par additional_sources
+        if results_normal:
+            r = _holdout_get_rest_composite(results_normal)
+            if r is not None:
+                ref_rest_normal = r
+        if results_tuned:
+            r = _holdout_get_rest_composite(results_tuned)
+            if r is not None:
+                ref_rest_tuned = r
+
+        _print_holdout_comparison(
+            normal            = results_normal,
+            tuned             = results_tuned,
+            ref_amazon_normal = ref_amazon_normal,
+            ref_amazon_tuned  = ref_amazon_tuned,
+            ref_rest_normal   = ref_rest_normal,
+            ref_rest_tuned    = ref_rest_tuned,
+        )
+
+        elapsed = time.time() - t0
         _print_logs_info("dblp_acm")
-        print(f"  Durée évaluation : {elapsed:.1f}s")
+        print(f"  Durée totale évaluation : {elapsed:.1f}s")
 
     except FileNotFoundError as e:
         print(f"\n  [!!] Fichier YAML introuvable : {e}")
@@ -1188,13 +1520,16 @@ def main_menu():
         print("  [2]  Entraîner sur restaurants              (~900 rec, rapide)")
         print("  [3]  Entraîner sur amazon_google            (~4589 rec, principal)")
         print("  [4]  Holdout dblp_acm — delta MIT L2        (prérequis : [3])")
+        print("  [5]  Optuna + tuned restaurants             (prérequis : [2])")
+        print("  [6]  Optuna + tuned amazon_google           (prérequis : [3])")
         print("  [0]  Quitter → Phase D décision + git commit")
         print(_sep('─'))
-        print("  Logs sauvegardés : results/{dataset}/tfidf/logs/run_{loss}.log")
-        print("  MLflow           : http://localhost:5000")
+        print("  Logs     : results/{dataset}/normal/logs/run_{loss}.log")
+        print("  Tuned    : results/{dataset}/tuned/tfidf/{loss}/")
+        print("  MLflow   : http://localhost:5000")
         print(_sep('─'))
 
-        choice = input("  Choix [0-4] : ").strip()
+        choice = input("  Choix [0-6] : ").strip()
 
         if choice == "0":
             print()
@@ -1230,7 +1565,7 @@ def main_menu():
                 print("  → Phase C (restaurants) terminée")
                 print("  → Analyser les résultats ci-dessus (Q1→Q10 Methode_travail.md)")
                 print("  → Composite ≥ 0.82 ? AUC ≥ 0.85 ? F1 ≥ 0.80 ?")
-                print("  → Lance [3] amazon_google si satisfait")
+                print("  → Lance [3] amazon_google si satisfait, ou [5] Optuna restaurants")
 
         elif choice == "3":
             results = _run_training("amazon_google")
@@ -1240,6 +1575,7 @@ def main_menu():
                 print("  → Composite ≥ 0.75 ? AUC ≥ 0.78 ? F1 ≥ 0.72 ?")
                 print("  → Vectorizer pkl + composite sauvegardés")
                 print("  → Lance [4] pour le holdout dblp_acm (MIT L2)")
+                print("  → Lance [6] Optuna amazon_google pour améliorer les résultats")
 
         elif choice == "4":
             _run_holdout()
@@ -1249,8 +1585,22 @@ def main_menu():
             print("  → Delta ∈ [-0.15, -0.05] ? → acceptable")
             print("  → Delta < -0.15 ? → sur-apprentissage du domaine amazon")
 
+        elif choice == "5":
+            _run_optuna_and_tuned("restaurants")
+            print()
+            print("  → Optuna restaurants terminé")
+            print("  → Résultats tuned : results/restaurants/tuned/tfidf/")
+            print("  → Comparer composite tuned vs normal")
+
+        elif choice == "6":
+            _run_optuna_and_tuned("amazon_google")
+            print()
+            print("  → Optuna amazon_google terminé")
+            print("  → Résultats tuned : results/amazon_google/tuned/tfidf/")
+            print("  → Lance [4] holdout avec le modèle tuned si amélioration")
+
         else:
-            print("  [!!] Choix invalide — entrer 0, 1, 2, 3 ou 4")
+            print("  [!!] Choix invalide — entrer 0, 1, 2, 3, 4, 5 ou 6")
 
 
 # ==============================================================================

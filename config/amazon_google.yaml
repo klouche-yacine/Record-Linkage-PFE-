@@ -29,7 +29,7 @@ global:
 # ──────────────────────────────────────────────────────────────────────────────
 dataset:
   name: amazon_google
-  pos_neg_ratio: 2.0            # déséquilibré intentionnel
+  pos_neg_ratio: 4.0            # v3 : 2.0 → 4.0 (plus de négatifs → tâche plus difficile → convergence réelle)
   files:
     source_a: data/amazon_google/Amazon.csv
     source_b: data/amazon_google/GoogleProducts.csv
@@ -91,7 +91,7 @@ losses:
     gamma: 2.0
     label_smoothing: 0.005
   contrastive:
-    margin: 0.8                  # paires plus ambiguës → margin plus serré
+    margin: 1.5                  # v3 : 0.8 → 1.5 (séparation plus forte → réduit TN=0 sur cross-domain)
     l2_normalize: true
   triplet:
     margin: 0.5
@@ -115,7 +115,7 @@ training_defaults:
   warmup_epochs:   5
   warmup_start_lr: 1.0e-6
   scheduler: cosine_warm_restarts
-  cosine_T0:    20
+  cosine_T0:    40             # v3 : 20 → 40 (moins de restarts → convergence stable)
   cosine_T_mult: 2
   min_delta:               1.0e-4
   nan_guard:               true
@@ -192,7 +192,7 @@ plots:
 # Timeouts ×2 vs restaurants → dataset plus grand
 # ──────────────────────────────────────────────────────────────────────────────
 tuning:
-  enabled:          false
+  enabled:          true
   n_trials:         50
   n_startup_trials: 10
   direction:        maximize
@@ -343,16 +343,16 @@ models:
       vocab_type:   text
       emb_dim:      0
       hidden_dim:   256
-      dropout:      0.3
-      lr:           1.0e-3
+      dropout:      0.5          # v3 : 0.3 → 0.5 (plus de régularisation → moins de mémorisation)
+      lr:           3.0e-4      # v3 : 1e-3 → 3e-4 (convergence plus lente → apprentissage progressif)
       batch_size:   64
-      weight_decay: 1.0e-4     # v2 : 1e-5 → 1e-4 (régularisation L2 plus forte)
-      epochs_bce:         60
-      epochs_contrastive: 50
-      epochs_triplet:     60   # v2 : 40 → 60 (plus de temps pour triplet)
-      patience_bce:         30
-      patience_contrastive: 20
-      patience_triplet:     20  # v2 : 10 → 20 (patience plus longue)
+      weight_decay: 1.0e-4
+      epochs_bce:         120   # v3 : 60 → 120
+      epochs_contrastive: 80    # v3 : 50 → 80
+      epochs_triplet:     80    # v3 : 60 → 80
+      patience_bce:         40  # v3 : 30 → 40
+      patience_contrastive: 30  # v3 : 20 → 30
+      patience_triplet:     30  # v3 : 20 → 30
       scheduler:          null
       warmup_epochs:      0
       warmup_start_lr:    0.0
@@ -366,6 +366,7 @@ models:
       # sigmoid(2.0 × cosine) ≥ 0.8  ↔  cosine ≥ 0.693
       # Réduit drastiquement les FP cross-domain (851 → cible < 300)
       temperature_init: 2.0    # v2 : 5.0 → 2.0
+      use_deep_mlp:     true   # deep residual MLP (vocab→2h→h→h + skip) vs 2 couches
     tuning_best:
       bce_focal:   {}
       contrastive: {}

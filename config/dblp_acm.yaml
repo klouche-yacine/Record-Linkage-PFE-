@@ -90,10 +90,18 @@ preprocessor:
 # MIT L2 : généralisation → modèle entraîné sur amazon appliqué à dblp
 # ──────────────────────────────────────────────────────────────────────────────
 cross_dataset:
-  source_dataset:     amazon_google
+  source_dataset:     amazon_google          # source primaire (backward compat)
   source_vocab_dir:   results/amazon_google/cache/
   source_results_dir: results/amazon_google/
   delta_log: true     # log delta = composite_dblp - composite_amazon
+
+  # [FIX-B8] Sources supplémentaires pour delta multi-domaine
+  # Le trainer évaluera dblp avec le modèle restaurants EN PLUS du modèle amazon
+  # → preuve cross-domain plus forte pour le jury MIT L2
+  additional_sources:
+    - dataset:           restaurants
+      source_vocab_dir:  results/restaurants/cache/
+      source_results_dir: results/restaurants/
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 5 — LOSSES
@@ -369,6 +377,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      use_deep_mlp:       true   # deep residual MLP (vocab→2h→h→h + skip) vs 2 couches
     tuning_best:
       bce_focal:   {}
       contrastive: {}

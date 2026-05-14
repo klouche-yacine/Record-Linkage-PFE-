@@ -373,6 +373,21 @@ class Tuner:
         # MIT L1 — deepcopy OBLIGATOIRE — zéro pollution entre trials
         trial_config = copy.deepcopy(self.config)
 
+        # BUG-FIX #1 — restreindre aux losses de la stratégie
+        # Sans ce fix : chaque trial entraîne 4 losses × ~500s → timeout après 1 trial
+        strategy_losses = self.STRATEGY_LOSSES.get(strategy_name, [])
+        if strategy_losses:
+            trial_config._cfg["losses"]["enabled"] = list(strategy_losses)
+
+        # BUG-FIX #1 (suite) — réduire les epochs pour permettre plus de trials
+        # Facteur 0.25 → 1 trial ≈ 25% d'un run complet ≈ 90s → ~3 trials dans 300s
+        epoch_factor = 0.25
+        td = trial_config._cfg.get("training_defaults", {})
+        for epoch_key in ["epochs_bce", "epochs_focal", "epochs_contrastive", "epochs_triplet"]:
+            orig = td.get(epoch_key, 80)
+            td[epoch_key] = max(8, int(orig * epoch_factor))
+        trial_config._cfg.setdefault("training_defaults", {}).update(td)
+
         # Suggère et injecte les hyperparamètres
         self._suggest_hyperparams(trial, strategy_name, trial_config, model_name)
 
@@ -401,13 +416,24 @@ class Tuner:
         if not valid:
             raise TrialPruned()
 
-        best_loss_name = max(valid, key=lambda k: valid[k]["composite"])
-        best_composite = valid[best_loss_name]["composite"]
+        best_loss_name  = max(valid, key=lambda k: valid[k]["composite"])
+        best_composite  = valid[best_loss_name]["composite"]
+        best_metrics    = valid[best_loss_name]
 
         # Stocke infos dans le trial pour analyse post-hoc
         trial.set_user_attr("best_loss",  best_loss_name)
         trial.set_user_attr("composite",  best_composite)
         trial.set_user_attr("model_name", model_name)
+
+        # BUG-FIX #2 — stocker toutes les métriques pour log_trial_progress()
+        # Sans ce fix : tracker lit user_attrs mais ils ne contiennent que composite
+        trial.set_user_attr("auc",       float(best_metrics.get("auc",       0.0)))
+        trial.set_user_attr("f1",        float(best_metrics.get("f1",        0.0)))
+        trial.set_user_attr("gap",       float(best_metrics.get("gap",       0.0)))
+        trial.set_user_attr("status",    str(best_metrics.get("status",    "N/A")))
+        trial.set_user_attr("precision", float(best_metrics.get("precision", 0.0)))
+        trial.set_user_attr("recall",    float(best_metrics.get("recall",    0.0)))
+        trial.set_user_attr("accuracy",  float(best_metrics.get("accuracy",  0.0)))
 
         # MIT L2 — libère mémoire CPU entre trials
         gc.collect()
