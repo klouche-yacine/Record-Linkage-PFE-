@@ -6,3 +6,4 @@ mlruns/
 results/
 *.db
 *.pkl
+.venv/
