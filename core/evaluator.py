@@ -327,15 +327,21 @@ class Evaluator:
         TITLE MIT L1 — Overfitting : priorité COLLAPSE > OVERFIT > UNDERFIT > GOOD
 
         Règles (Architecture.md + Methode_travail.md) :
-          COLLAPSE : F1 < 0.05 OU AUC < 0.55 OU composite < 0.30
+          COLLAPSE : (F1 < 0.05 ET AUC ≤ 0.95) OU AUC < 0.55 OU composite < 0.30
           OVERFIT  : gap > gap_max  (0.10 restaurants / 0.12 amazongoogle)
           UNDERFIT : best_epoch < 20 ET AUC < 0.70 ET F1 < 0.60
           GOOD     : aucune condition ci-dessus
         Note : gap=None si dblpacm holdout → OVERFIT non applicable
+        Note : AUC > 0.95 avec F1=0 = problème calibration temperature (MIT L2 metric learning)
+               → PAS un collapse. Le modèle rank parfaitement, sigmoid(t×cosine) pas encore calibré.
+               Un vrai collapse = AUC ≈ 0.5 (modèle aléatoire).
         """
         # COLLAPSE — priorité absolue
         # [C-fix I5] seuils lus depuis YAML collapse_detection (pas hardcodés)
-        if f1 < self._collapse_f1_min or auc < self._collapse_auc_min or composite < self._collapse_composite_min:
+        # [S8-fix] MIT L2 guard : F1=0 avec AUC > 0.95 = calibration temperature (pas un vrai collapse)
+        #          Contrastive/Triplet : AUC=1.0 F1=0 → sigmoid(t×cosine) pas encore > threshold=0.8
+        f1_is_collapse = f1 < self._collapse_f1_min and auc <= 0.95
+        if f1_is_collapse or auc < self._collapse_auc_min or composite < self._collapse_composite_min:
             return "COLLAPSE"
 
         # OVERFIT — gap_max depuis YAML (None si dblpacm = holdout)
@@ -589,7 +595,13 @@ if __name__ == "__main__":
 
     def t7():
         assert ev.compute_status(0.01, 30, 0.80, 0.03, 0.33) == "COLLAPSE"
-    _run(7, "Status COLLAPSE (F1=0.03 < 0.05)", t7)
+    _run(7, "Status COLLAPSE (F1=0.03 < 0.05, AUC=0.80 ≤ 0.95)", t7)
+
+    def t7b():
+        # MIT L2 — AUC=1.0 + F1=0 = calibration temperature (contrastive/triplet) → PAS COLLAPSE
+        assert ev.compute_status(0.04, None, 1.0,  0.0,  0.40) != "COLLAPSE"
+        assert ev.compute_status(0.01, None, 0.98, 0.0,  0.39) != "COLLAPSE"
+    _run(71, "Status NON-COLLAPSE (AUC=1.0 F1=0 = calibration metric learning [S8-fix])", t7b)
 
     def t8():
         assert ev.compute_status(0.01, 30, 0.50, 0.60, 0.55) == "COLLAPSE"

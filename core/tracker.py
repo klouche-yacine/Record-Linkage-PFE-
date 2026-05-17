@@ -249,6 +249,10 @@ class Tracker:
             f"→ {datetime.now().strftime('%H:%M:%S')}"
         )
 
+        # [S8-fix] garde — un run resté actif (trial Optuna précédent crashé,
+        # exception non rattrapée) ferait échouer ou imbriquer start_run().
+        while mlflow.active_run() is not None:
+            mlflow.end_run()
         run = mlflow.start_run(run_name=self._model_name)
         self._parent_run_id = run.info.run_id
         self.info(f"Parent run démarré : {self._model_name} (run_id={self._parent_run_id[:8]}...)")
@@ -325,6 +329,12 @@ class Tracker:
 
         # E3 — ouvre logs/run_{loss}.log dédié
         self._open_loss_log(loss_name)
+
+        # [S8-fix] ferme un child run resté ouvert (loss précédente crashée)
+        # sans toucher au parent — sinon start_run(nested) s'empile.
+        active = mlflow.active_run()
+        if active is not None and active.info.run_id != self._parent_run_id:
+            mlflow.end_run()
 
         run_name = f"{self._model_name}_{loss_name}"
         run = mlflow.start_run(run_name=run_name, nested=True)
@@ -589,30 +599,85 @@ class Tracker:
         self.info(f"run_report.json sauvegardé → {path}")
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
-        """Console propre fin de chaque loss. (E6)"""
+        """Console propre fin de chaque loss. (E6) — [S8] enrichi : TP/TN/FP/FN + near_miss + explication gap"""
         comp   = metrics.get("composite", 0) or 0
         auc    = metrics.get("auc",       0) or 0
         f1     = metrics.get("f1",        0) or 0
         recall = metrics.get("recall",    0) or 0
         prec   = metrics.get("precision", 0) or 0
         acc    = metrics.get("accuracy",  0) or 0
-        gap    = metrics.get("gap") or 0   # or 0 guard — None en holdout (pas de train)
+        gap    = metrics.get("gap") or 0
         stat   = metrics.get("status", "N/A")
         best   = metrics.get("best_epoch", "N/A")
+        # [S8] détails supplémentaires
+        tp     = metrics.get("tp", "?")
+        tn     = metrics.get("tn", "?")
+        fp     = metrics.get("fp", "?")
+        fn     = metrics.get("fn", "?")
+        n_pos  = metrics.get("n_pos", "?")
+        n_neg  = metrics.get("n_neg", "?")
+        n_near = metrics.get("n_near_miss", 0) or 0
+        near_r = metrics.get("near_miss_range", "")
+        speed  = metrics.get("convergence_speed", "")
+        delta  = metrics.get("delta_generalization")
+
+        # [S8] Explication du gap : positif = overfit, négatif = test > train
+        if isinstance(gap, float):
+            if gap < 0:
+                gap_explain = f"(test > train val : dataset petit)"
+            elif gap > 0.10:
+                gap_explain = f"(⚠ overfit : train >> val)"
+            else:
+                gap_explain = f"(✓ bon équilibre train/val)"
+        else:
+            gap_explain = ""
+
+        # [S8] Décision locale par loss
+        if comp >= 0.85:
+            decision_loss = "✅ DEPLOY"
+        elif comp >= 0.75:
+            decision_loss = "⚠  REVIEW"
+        else:
+            decision_loss = "❌ REJECT"
 
         if _COLORAMA:
-            gc = Fore.GREEN if gap < 0.10 else Fore.YELLOW
+            gc  = Fore.GREEN if abs(gap) < 0.10 else Fore.YELLOW
+            sc  = Fore.GREEN if stat == "GOOD" else (Fore.RED if stat == "COLLAPSE" else Fore.YELLOW)
+            cc  = Fore.GREEN if comp >= 0.85 else (Fore.YELLOW if comp >= 0.75 else Fore.RED)
             print(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
-            print(Fore.WHITE + f"     composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}")
-            print(Fore.WHITE + f"     recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
-            print(gc + f"     gap={gap:.4f}  status={stat}  best_epoch={best}" + Style.RESET_ALL)
+            print(Fore.WHITE + f"     📊 Métriques test (données jamais vues pendant training)")
+            print(cc    + f"     composite={comp:.4f}  {decision_loss}" + Fore.WHITE
+                        + f"   ← 0.40×AUC + 0.40×F1 + 0.20×Recall")
+            print(Fore.WHITE + f"     auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}"
+                              + f"  precision={prec:.4f}  accuracy={acc:.4f}")
+            print(Fore.WHITE + f"     🎯 TP={tp}  TN={tn}  FP={fp}  FN={fn}"
+                              + f"  (pos={n_pos}, neg={n_neg})")
+            if n_near > 0:
+                print(Fore.YELLOW + f"     ⚡ Near-miss={n_near}  {near_r}" + Fore.WHITE
+                                  + f"  ← zone [0.75,0.85] à améliorer")
+            print(gc + f"     gap={gap:.4f}  {gap_explain}" + Fore.WHITE)
+            print(sc + f"     status={stat}  best_epoch={best}  convergence={speed}" + Fore.WHITE)
+            if delta is not None:
+                dc = Fore.GREEN if delta >= -0.05 else (Fore.YELLOW if delta >= -0.15 else Fore.RED)
+                print(dc + f"     delta_généralisation={delta:+.4f}"
+                          + f"  {'✅ excellent' if delta >= -0.05 else ('⚠ acceptable' if delta >= -0.15 else '❌ sur-apprentissage')}"
+                          + Style.RESET_ALL)
+            print(Style.RESET_ALL)
         else:
-            print(f"\nSUMMARY {loss_name}: composite={comp:.4f} auc={auc:.4f} f1={f1:.4f}")
-            print(f"  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
-            print(f"  gap={gap:.4f} status={stat} best_epoch={best}")
+            print(f"\nSUMMARY {loss_name}:")
+            print(f"  composite={comp:.4f} {decision_loss}  (0.40×AUC + 0.40×F1 + 0.20×Recall)")
+            print(f"  auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
+            print(f"  TP={tp}  TN={tn}  FP={fp}  FN={fn}  (pos={n_pos}, neg={n_neg})")
+            if n_near > 0:
+                print(f"  near_miss={n_near}  {near_r}")
+            print(f"  gap={gap:.4f} {gap_explain}  status={stat}  best_epoch={best}  convergence={speed}")
+            if delta is not None:
+                print(f"  delta_generalisation={delta:+.4f}")
         self._logger.info(
-            f"SUMMARY {loss_name}: composite={comp:.4f} recall={recall:.4f} "
-            f"precision={prec:.4f} accuracy={acc:.4f} gap={gap:.4f} status={stat}"
+            f"SUMMARY {loss_name}: composite={comp:.4f} {decision_loss} | "
+            f"auc={auc:.4f} f1={f1:.4f} recall={recall:.4f} precision={prec:.4f} | "
+            f"TP={tp} TN={tn} FP={fp} FN={fn} | gap={gap:.4f} {gap_explain} | "
+            f"status={stat} best_epoch={best}"
         )
 
 
@@ -676,16 +741,36 @@ class Tracker:
         gap  = metrics.get("gap", 0) or 0
         comp = metrics.get("composite_val", 0) or metrics.get("composite", 0) or 0
         stat = metrics.get("status", "")
+        # [S8] détails supplémentaires : AUC + recall + f1 + precision + accuracy
+        auc  = metrics.get("auc", 0) or 0
+        rec  = metrics.get("recall", 0) or 0
+        f1   = metrics.get("f1", 0) or 0
+        prec = metrics.get("precision", 0) or 0
+        acc  = metrics.get("accuracy", 0) or 0
+
+        # [S8] Détection calibration metric learning : AUC ↑ mais seuil pas encore atteint
+        _is_calibrating = (auc > 0.90 and f1 == 0.0 and
+                           self._current_loss in ("contrastive", "triplet"))
+        _hint = "  ⚡calibration" if _is_calibrating else ""
 
         if _COLORAMA:
-            gap_c = Fore.GREEN if gap < 0.10 else Fore.YELLOW
+            gap_c  = Fore.GREEN if gap < 0.10 else Fore.YELLOW
+            auc_c  = Fore.GREEN if auc >= 0.85 else Fore.YELLOW
+            rec_c  = Fore.GREEN if rec >= 0.70 else Fore.YELLOW
+            hint_c = Fore.MAGENTA if _is_calibrating else ""
             line = (
                 Fore.CYAN
                 + f"  [{self._current_loss} {self._loss_index}/{self._total_losses}]"
                 + f"  E{epoch:>3}/{epoch_max}{best}"
                 + f"  {bar} {pct:>3}%"
-                + f"  composite={comp:.4f}"
+                + f"  comp={comp:.4f}"
+                + auc_c + f"  auc={auc:.4f}" + Fore.CYAN
+                + rec_c + f"  rec={rec:.4f}" + Fore.CYAN
+                + f"  f1={f1:.4f}"
+                + f"  prec={prec:.4f}"
+                + f"  acc={acc:.4f}"
                 + gap_c + f"  gap={gap:.4f} {stat}"
+                + hint_c + _hint
                 + Fore.WHITE
                 + f"  Elapsed:{self._format_time(elapsed)}"
                 + f"  ETA:{self._format_time(eta)}"
@@ -698,7 +783,9 @@ class Tracker:
             if epoch % 10 == 0 or is_best:
                 print(
                     f"  [{self._current_loss}] E{epoch}/{epoch_max} "
-                    f"{pct}% composite={comp:.4f} gap={gap:.4f} {stat} "
+                    f"{pct}% comp={comp:.4f} auc={auc:.4f} rec={rec:.4f} f1={f1:.4f} "
+                    f"prec={prec:.4f} acc={acc:.4f} "
+                    f"gap={gap:.4f} {stat}{_hint} "
                     f"Elapsed:{self._format_time(elapsed)} ETA:{self._format_time(eta)}"
                 )
 
@@ -994,7 +1081,10 @@ class Tracker:
         Crée le dossier logs/ si absent.
         [FIX-B7] Ajoute tableau hyperparamètres avant le tableau d'entraînement.
         """
-        logs_dir = self._results_dir / "logs"
+        # [S8-2] logs/{model_name}/ — viz/plots.py lit via get_logs_dir(model_name=...)
+        # Sans le sous-dossier modèle, plots.py ne trouve pas le .jsonl
+        # → G01/G02/G14/G15 jamais générés.
+        logs_dir = self._results_dir / "logs" / self._model_name
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"run_{loss_name}.log"
         self._loss_log_fh = open(log_path, "w", encoding="utf-8")
@@ -1014,8 +1104,10 @@ class Tracker:
         self._logger.info(f"  Loss log ouvert : {log_path}")
 
         # Fichier JSON Lines séparé → lu par viz/plots.py _load_log()
+        # [S8-1] mode "w" — sinon les epochs s'accumulent entre runs successifs
+        # (le fix S7 avait corrigé le .log mais oublié le .jsonl).
         jsonl_path = logs_dir / f"run_{loss_name}.jsonl"
-        self._loss_jsonl_fh = open(jsonl_path, "a", encoding="utf-8")
+        self._loss_jsonl_fh = open(jsonl_path, "w", encoding="utf-8")
 
     def _write_hyperparams_header(self, loss_name: str) -> None:
         """

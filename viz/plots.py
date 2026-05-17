@@ -1041,7 +1041,7 @@ class Plotter:
         Le fichier .jsonl est écrit par tracker._write_jsonl() — séparé du .log humain.
         Retourne [] si absent ou vide.
         """
-        logs_dir = self.config.get_logs_dir(mode=self.mode)
+        logs_dir = self.config.get_logs_dir(mode=self.mode, model_name=self.model_name)
         # Priorité : .jsonl (nouveau format propre) → fallback .log (ancien format mixte)
         jsonl_path = logs_dir / f"run_{loss_name}.jsonl"
         log_path   = logs_dir / f"run_{loss_name}.log"

@@ -389,6 +389,7 @@ class Trainer:
 
         # ── Boucle epochs ────────────────────────────────────────────────────
         best_val_composite = -1.0
+        best_val_loss      = float("inf")   # [S8-4] tie-break quand composite sature
         best_state         = None
         best_epoch         = 0
         val_composite_history  = []
@@ -439,22 +440,53 @@ class Trainer:
             val_composite_history.append(val_composite)
             epoch_metrics_history.append({"composite_val": val_composite})
 
+            # [S8] MIT L2 — Metric learning calibration detection
+            # Contrastive/Triplet : AUC=1.0 + F1=0 = seuil pas encore calibré
+            # → utiliser -val_loss (décroît = amélioration) pour best+early_stop
+            # → évite de stopper au epoch 0 quand val composite est bloqué à 0.40
+            _val_f1  = float(metrics.get("f1",  0) or 0)
+            _val_auc = float(metrics.get("auc", 0) or 0)
+            _is_calibrating = (
+                loss_name in ("contrastive", "triplet")
+                and _val_f1 == 0.0
+                and _val_auc > 0.90
+            )
+            # val_metric : composite si normal, -val_loss si calibration metric learning
+            val_metric = -val_loss if _is_calibrating else val_composite
+            val_metric_history = getattr(self, "_val_metric_history", None)
+            if val_metric_history is None or epoch == 0:
+                self._val_metric_history = []
+                val_metric_history = self._val_metric_history
+            val_metric_history.append(val_metric)
+
+            # MIT L1 — Sauvegarde best model (deepcopy — jamais en train mode)
+            # [S8-4] Quand composite sature (ex: =1.0 dès E0), départager par
+            # val_loss : un val_loss plus bas = embeddings mieux séparés →
+            # modèle plus robuste. Évite de garder le modèle sous-entraîné.
+            _improved  = val_metric > best_val_composite
+            _tie_break = (
+                not _is_calibrating
+                and abs(val_metric - best_val_composite) < 1e-9
+                and val_loss < best_val_loss
+            )
+            _is_best = _improved or _tie_break
+
             # MIT L1 — Logging epoch
-            _is_best = val_composite > best_val_composite
             self.tracker.log_epoch_detail(epoch, epochs_max, metrics, is_best=_is_best)
             elapsed_e = time.time() - epoch_loop_start
             self.tracker.log_epoch_progress(epoch, epochs_max, elapsed_e, metrics, is_best=_is_best)
 
-            # MIT L1 — Sauvegarde best model (deepcopy — jamais en train mode)
-            if val_composite > best_val_composite:
-                best_val_composite = val_composite
+            if _is_best:
+                best_val_composite = max(val_metric, best_val_composite)
+                best_val_loss      = val_loss
                 best_epoch         = epoch
                 # MIT L2 — deepcopy state_dict
                 best_state = copy.deepcopy(model.state_dict())
 
-            # MIT L1 — Early stopping
-            if self._should_stop(val_composite_history, patience):
-                logger.info(f"[{loss_name}] Early stopping epoch {epoch}")
+            # MIT L1 — Early stopping (sur val_metric : composite ou -val_loss)
+            if self._should_stop(val_metric_history, patience):
+                logger.info(f"[{loss_name}] Early stopping epoch {epoch}"
+                            + (" [metric learning loss-based]" if _is_calibrating else ""))
                 break
 
         # ── Recharger best state ─────────────────────────────────────────────
@@ -544,10 +576,8 @@ class Trainer:
         """
         cross_info   = self.config.get_cross_dataset_info()
         primary_src  = cross_info.get("source_dataset", "amazon_google")
+        primary_vdir = cross_info.get("source_vocab_dir", "")
         add_sources  = cross_info.get("additional_sources", [])  # [FIX-B8]
-
-        batch_size  = self.config.get_training(self.model_name, "batch_size", default=32)
-        test_loader = self.dataset.get_test_loader(batch_size)
 
         output_dir = self.config.get_output_dir(
             self.model_name, loss_name, mode=self.mode, makedirs=True
@@ -555,7 +585,7 @@ class Trainer:
 
         # ── Évaluation source primaire ─────────────────────────────────────────
         metrics = self._evaluate_holdout_from_source(
-            model, loss_name, primary_src, test_loader, output_dir, save_predictions=True
+            model, loss_name, primary_src, primary_vdir, output_dir, save_predictions=True
         )
 
         # ── Évaluation sources supplémentaires [FIX-B8] ───────────────────────
@@ -564,8 +594,10 @@ class Trainer:
             if not extra_dataset:
                 continue
             try:
+                # [S8] vocab de la source → encodage dblp correct pour ce modèle
                 extra_metrics = self._evaluate_holdout_from_source(
-                    model, loss_name, extra_dataset, test_loader, output_dir, save_predictions=False
+                    model, loss_name, extra_dataset,
+                    extra.get("source_vocab_dir", ""), output_dir, save_predictions=False
                 )
                 # Ajoute delta supplémentaire dans les métriques principales
                 metrics[f"delta_{extra_dataset}"] = extra_metrics.get("delta_generalization")
@@ -632,18 +664,52 @@ class Trainer:
 
         return metrics
 
+    def _get_holdout_test_loader(self, source_vocab_dir: str):
+        """
+        [S8] Reconstruit le test_loader dblp_acm avec le vocab d'une source donnée.
+
+        Indispensable pour le holdout multi-source : un char_cnn entraîné sur
+        restaurants attend le vocab restaurants (idx char→token). Réutiliser le
+        loader encodé avec le vocab amazon donnerait des indices faux → résultats
+        invalides. Mémoïsé par source_vocab_dir (4 losses × 2 sources).
+        """
+        cache = getattr(self, "_holdout_loader_cache", None)
+        if cache is None:
+            cache = self._holdout_loader_cache = {}
+        if source_vocab_dir in cache:
+            return cache[source_vocab_dir]
+
+        batch_size = self.config.get_training(self.model_name, "batch_size", default=32)
+        primary_vdir = self.config.get_cross_dataset_info().get("source_vocab_dir", "")
+
+        # Source primaire → loader déjà construit dans __init__
+        if not source_vocab_dir or source_vocab_dir == primary_vdir:
+            loader = self.dataset.get_test_loader(batch_size)
+        else:
+            use_bos = self.config.get_training(self.model_name, "use_bos_eos", default=False)
+            prep_char  = Preprocessor.from_cross_dataset(
+                self.config, "char", use_bos_eos=use_bos, source_vocab_dir=source_vocab_dir)
+            prep_ngram = Preprocessor.from_cross_dataset(
+                self.config, "ngram", source_vocab_dir=source_vocab_dir)
+            loader = DatasetLoader(self.config, prep_char, prep_ngram).get_test_loader(batch_size)
+
+        cache[source_vocab_dir] = loader
+        return loader
+
     def _evaluate_holdout_from_source(
         self, model, loss_name: str, source_dataset: str,
-        test_loader, output_dir, save_predictions: bool = True
+        source_vocab_dir: str, output_dir, save_predictions: bool = True
     ) -> dict:
         """
         Charge le best_model depuis source_dataset et évalue sur dblp_acm test.
         [FIX-B8] Factorisé pour réutilisation sur sources multiples.
+        [S8] test_loader reconstruit avec le vocab de la source → encodage correct.
 
         Pour les modèles needs_fit=True (TF-IDF) : charge d'abord load_fitted_state()
         depuis la source AVANT load_state_dict() — les deux doivent être cohérents
         (même vocab_size → même dimension MLP input).
         """
+        test_loader     = self._get_holdout_test_loader(source_vocab_dir)
         source_cfg      = Config(source_dataset)
         best_model_path = source_cfg.get_model_path(self.model_name, loss_name, mode=self.mode)
 
@@ -671,11 +737,8 @@ class Trainer:
         test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
         metrics = self.evaluator.evaluate(test_scores, test_labels, loss_name)
 
-        if save_predictions:
-            self._save_predictions(texts_a, texts_b, test_scores, test_labels, output_dir, loss_name)
-            self._save_metrics(metrics, output_dir, loss_name)
-
         # MIT L2 — Delta généralisation cross-domain
+        # [S8-3] DOIT être calculé AVANT _save_metrics() — sinon delta jamais persisté
         source_metrics_path = source_cfg.get_metrics_path(self.model_name, loss_name, mode=self.mode)
         source_composite = None
         if Path(source_metrics_path).exists():
@@ -687,6 +750,10 @@ class Trainer:
             metrics["delta_generalization"] = delta
             metrics["source_composite"]     = source_composite
             metrics["source_dataset"]       = source_dataset
+
+        if save_predictions:
+            self._save_predictions(texts_a, texts_b, test_scores, test_labels, output_dir, loss_name)
+            self._save_metrics(metrics, output_dir, loss_name)
 
         return metrics
 
@@ -750,8 +817,11 @@ class Trainer:
 
             # MIT L2 — Gradient Accumulation (bilstm uniquement)
             if self.grad_accum > 1:
+                # [S8-fix] scheduler pas avancé pendant le warmup — sinon
+                # warmup manuel + cosine entrent en conflit (LR imprévisible)
                 stepped = self._apply_grad_accum(
-                    loss, step, self.grad_accum, optimizer, scheduler
+                    loss, step, self.grad_accum, optimizer, scheduler,
+                    do_scheduler_step=(epoch >= self.warmup_epochs)
                 )
             else:
                 # MIT L1 — Backpropagation standard
@@ -1007,10 +1077,14 @@ class Trainer:
         return (loss_task + loss2) / 2 + self.rdrop_alpha * kl
 
 
-    def _apply_grad_accum(self, loss, step, n_accum, optimizer, scheduler):
+    def _apply_grad_accum(self, loss, step, n_accum, optimizer, scheduler,
+                          do_scheduler_step=True):
         """
         MIT L2 — Gradient Accumulation : batch effectif = batch_size × n_accum
         Uniquement char_bilstm / ngram_bilstm (n_accum=4)
+
+        do_scheduler_step : False pendant le warmup — cohérent avec le chemin
+        standard qui ne fait scheduler.step() que `if epoch >= warmup_epochs`.
         """
         (loss / n_accum).backward()
 
@@ -1021,7 +1095,8 @@ class Trainer:
                 self.grad_clip
             )
             optimizer.step()
-            scheduler.step()
+            if do_scheduler_step:
+                scheduler.step()
             optimizer.zero_grad()
             return True
         return False
@@ -1087,7 +1162,11 @@ class Trainer:
 
     def _get_optimizer(self, model, lr: float):
         """MIT L1 — AdamW + Weight Decay L2"""
-        weight_decay = self.config.get("training_defaults", "weight_decay", 1e-5)
+        # [S8-fix] via get_training() — respecte un weight_decay par modèle
+        # (fallback training_defaults). Cohérent avec _get_hyperparams_dict().
+        weight_decay = self.config.get_training(
+            self.model_name, "weight_decay", default=1e-4
+        )
         return torch.optim.AdamW(
             model.parameters(),
             lr=lr,
@@ -1147,7 +1226,10 @@ class Trainer:
         if len(history) < patience:
             return False
         best_recent = max(history[-patience:])
-        best_before = max(history[:-patience]) if len(history) > patience else 0.0
+        # [S8-fix] fallback -inf et NON 0.0 : en mode calibration metric learning
+        # val_metric = -val_loss (négatif) → 0.0 serait > à toute valeur réelle
+        # → early-stop prématuré dès epoch == patience.
+        best_before = max(history[:-patience]) if len(history) > patience else float("-inf")
         return (best_recent - best_before) < min_delta
 
 

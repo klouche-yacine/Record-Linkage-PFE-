@@ -63,7 +63,7 @@ dataset:
 preprocessor:
   text_columns:       [title, authors, venue, year]  # C9 — aligné sur dataset.columns.text
   char_vocab_size:    100
-  max_len_char:       128
+  max_len_char:       192      # [S8] aligné sur amazon_google (holdout cross-domain)
   ngram_vocab_size:   5000
   max_len_ngram:      64
   ngram_range:        [2, 3]
@@ -247,6 +247,8 @@ validation:
     - plots
     - tuning
     - models
+    - training_defaults     # [S8] section présente mais non listée
+    - cross_dataset         # [S8] spécifique holdout dblp_acm
   required_models:
     - tfidf
     - char_cnn
@@ -364,10 +366,11 @@ models:
       vocab_type:   text
       emb_dim:      0
       hidden_dim:   256
-      dropout:      0.3
-      lr:           1.0e-3
+      dropout:      0.5            # [S8] aligné sur amazon_google (modèle source)
+      lr:           3.0e-4         # [S8] aligné sur amazon_google
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 1.0e-4         # [S8] aligné sur amazon_google
+      temperature_init:   2.0      # [S8] sinon fallback codé en dur 5.0 (851 FP)
       scheduler:          null
       warmup_epochs:      0
       warmup_start_lr:    0.0

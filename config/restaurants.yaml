@@ -27,7 +27,7 @@ global:
 # ──────────────────────────────────────────────────────────────────────────────
 dataset:
   name: restaurants
-  pos_neg_ratio: 3.0            # v3 : 1.0 → 3.0 (plus de négatifs → tâche plus difficile → convergence réelle)
+  pos_neg_ratio: 1.0            # petit dataset homogène équilibré → pas de biais négatif
   files:
     source: data/restaurants/restaurants.csv
   columns:

@@ -1,0 +1,134 @@
+# ==============================================================================
+#  Fichier : tests/smoke_test.py
+#  Rôle    : Test d'INTÉGRATION smoke — mini-run end-to-end par modèle.
+#
+#  Pourquoi : les 15 tests unitaires de chaque modèle vérifient le fichier
+#             ISOLÉ. Ils ne détectent PAS les bugs de CONTRAT inter-fichiers
+#             (signature de fonction, clé YAML, ordre d'appel) — historiquement
+#             ces bugs n'étaient trouvés que par audit manuel.
+#             Ce test exerce toute la chaîne Config → Preprocessor →
+#             DatasetLoader → Trainer → loss → Evaluator → Tracker → Plotter
+#             en 2 epochs sur restaurants → un bug de contrat crashe ici,
+#             automatiquement, en < 1 min.
+#
+#  Usage   : .venv/bin/python tests/smoke_test.py
+#            exit 0 = tous les modèles passent · exit 1 = au moins un échec
+#
+#  Étendre : ajouter chaque nouveau modèle dans MODELS ci-dessous.
+# ==============================================================================
+
+import os
+import sys
+import copy
+import shutil
+import traceback
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_ROOT))
+
+from core.config import Config
+from core.trainer import Trainer
+
+# ── Registry des modèles implémentés — à étendre à chaque nouveau modèle ──────
+import models.tfidf as _m_tfidf
+import models.char_cnn as _m_char_cnn
+
+MODELS = {
+    "tfidf":    (_m_tfidf.build_model,    "config/restaurants.yaml"),
+    "char_cnn": (_m_char_cnn.build_model, "config/restaurants.yaml"),
+}
+
+# ── Paramètres du smoke run ──────────────────────────────────────────────────
+SMOKE_DATASET = "restaurants"                      # petit, homogène, rapide
+SMOKE_LOSSES  = ["bce", "contrastive", "triplet"]  # 3 batch-computers distincts
+SMOKE_EPOCHS  = 2
+SMOKE_MLRUNS  = _ROOT / "results" / "_smoke_mlruns"
+
+
+def _make_smoke_config(model_name: str) -> Config:
+    """Config restaurants réduite : 2 epochs, 3 losses, MLflow isolé."""
+    cfg = copy.deepcopy(Config(SMOKE_DATASET))
+    raw = cfg._cfg
+
+    # Losses réduites aux 3 chemins de calcul distincts
+    raw["losses"]["enabled"] = SMOKE_LOSSES
+
+    # MLflow isolé → ne pollue pas mlruns/
+    raw.setdefault("mlflow", {})["tracking_uri"] = str(SMOKE_MLRUNS)
+
+    # Epochs/patience = 2 — écrits dans training_defaults ET le bloc training
+    # du modèle (get_training lit le bloc modèle en priorité).
+    targets = [raw.get("training_defaults", {})]
+    model_training = raw.get("models", {}).get(model_name, {}).get("training")
+    if model_training is not None:
+        targets.append(model_training)
+    for sect in targets:
+        for loss in ("bce", "focal", "contrastive", "triplet"):
+            sect[f"epochs_{loss}"]   = SMOKE_EPOCHS
+            sect[f"patience_{loss}"] = SMOKE_EPOCHS
+
+    return cfg
+
+
+def _check_results(results: dict) -> None:
+    """Vérifie que chaque loss a produit des métriques cohérentes."""
+    if not isinstance(results, dict) or not results:
+        raise AssertionError(f"run() n'a rien retourné : {results!r}")
+    for loss in SMOKE_LOSSES:
+        if loss not in results:
+            raise AssertionError(f"loss '{loss}' absente du résultat")
+        m = results[loss]
+        comp = m.get("composite")
+        if comp is None or not (0.0 <= float(comp) <= 1.0):
+            raise AssertionError(f"[{loss}] composite invalide : {comp!r}")
+
+
+def _cleanup(model_names) -> None:
+    """Supprime les artefacts 2-epochs du smoke (garde le cache dataset)."""
+    base = _ROOT / "results" / SMOKE_DATASET / "normal"
+    for model in model_names:
+        shutil.rmtree(base / model,          ignore_errors=True)
+        shutil.rmtree(base / "logs" / model, ignore_errors=True)
+    (base / "run_report.json").unlink(missing_ok=True)
+    shutil.rmtree(SMOKE_MLRUNS, ignore_errors=True)
+
+
+def main() -> int:
+    print("=" * 64)
+    print("  SMOKE TEST — intégration end-to-end")
+    print(f"  dataset={SMOKE_DATASET} · losses={SMOKE_LOSSES} · epochs={SMOKE_EPOCHS}")
+    print("=" * 64)
+
+    report = {}
+    for model_name, (build_fn, yaml_path) in MODELS.items():
+        print(f"\n── {model_name} ──")
+        try:
+            cfg = _make_smoke_config(model_name)
+            results = Trainer(cfg, build_fn, model_name, yaml_path, mode="normal").run()
+            _check_results(results)
+            report[model_name] = ("PASS", "")
+        except Exception as exc:               # noqa: BLE001 — on veut tout attraper
+            report[model_name] = ("FAIL", f"{type(exc).__name__}: {exc}")
+            traceback.print_exc()
+
+    _cleanup(MODELS.keys())
+
+    print("\n" + "=" * 64)
+    print("  RÉSULTAT")
+    print("=" * 64)
+    n_fail = 0
+    for model_name, (status, detail) in report.items():
+        icon = "✅" if status == "PASS" else "❌"
+        print(f"  {icon} {model_name:<14} {status}" + (f"  — {detail}" if detail else ""))
+        n_fail += (status == "FAIL")
+
+    if n_fail:
+        print(f"\n  ❌ {n_fail}/{len(MODELS)} modèle(s) en échec — contrat inter-fichiers cassé")
+        return 1
+    print(f"\n  ✅ {len(MODELS)}/{len(MODELS)} modèles — chaîne d'intégration saine")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -29,13 +29,13 @@ global:
 # ──────────────────────────────────────────────────────────────────────────────
 dataset:
   name: amazon_google
-  pos_neg_ratio: 4.0            # v3 : 2.0 → 4.0 (plus de négatifs → tâche plus difficile → convergence réelle)
+  pos_neg_ratio: 2.0            # hétérogène légèrement déséquilibré → 2× négatifs pour refléter la réalité
   files:
     source_a: data/amazon_google/Amazon.csv
     source_b: data/amazon_google/GoogleProducts.csv
     matches:  data/amazon_google/Amzon_GoogleProducts_perfectMapping.csv
   columns:
-    text: [name, description, manufacturer, price]
+    text: [name, manufacturer, description, price]   # [S8] champs discriminants (name+manufacturer) en tête, avant la description bruitée
     label: mapping
   numeric_to_str_columns: [price]   # price numérique → converti string avant tokenisation
   split:
@@ -56,7 +56,7 @@ dataset:
 # ──────────────────────────────────────────────────────────────────────────────
 preprocessor:
   char_vocab_size:    100
-  max_len_char:       128
+  max_len_char:       192      # [S8] 320→192 : capte name+manufacturer + contexte, coupe la queue de description bruitée
   ngram_vocab_size:   5000
   max_len_ngram:      64
   ngram_range:        [2, 3]

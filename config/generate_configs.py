@@ -81,8 +81,17 @@ MODEL_SPECIFIC_KEYS = {
     "char_transformer": ["num_heads", "num_layers", "dim_feedforward",
                          "pool_type", "use_bos_eos", "mining_start_epoch"],
     "char_phonetic":    ["phonetic_methods"],
-    "tfidf":            ["max_features", "analyzer", "ngram_range", "hidden_dim"],
+    # [S8-fix] tfidf : seules les clés réellement dans `training`. Les params
+    # du vectorizer (tfidf_*) vivent dans la section `preprocessor` — voir
+    # PREPROCESSOR_TFIDF_KEYS ci-dessous.
+    "tfidf":            ["hidden_dim", "temperature_init", "use_deep_mlp"],
 }
+
+# Clés TF-IDF attendues dans la section `preprocessor` (pas `training`)
+PREPROCESSOR_TFIDF_KEYS = [
+    "tfidf_vocab_size", "tfidf_analyzer", "tfidf_ngram_range",
+    "tfidf_min_df", "tfidf_sublinear_tf",
+]
 
 # Hard mining uniquement sur ces modèles
 HARD_MINING_MODELS = {"rnn_attention", "char_transformer"}
@@ -127,6 +136,16 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
     errors = 0
     models = cfg.get("models", {})
 
+    # [S8-fix] holdout (dblp_acm) n'entraîne pas → les clés epochs/patience
+    # et les hyperparamètres training ne sont pas requis.
+    is_holdout = cfg.get("global", {}).get("mode") == "holdout"
+    skip_keys = set()
+    if is_holdout:
+        skip_keys = {
+            "epochs_bce", "epochs_contrastive", "epochs_triplet",
+            "patience_bce", "patience_contrastive", "patience_triplet",
+        }
+
     for model_name in REQUIRED_MODELS:
         if model_name not in models:
             err(f"[{name}] Modèle manquant : '{model_name}'")
@@ -135,12 +154,16 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
 
         model = models[model_name]
         training = model.get("training", {})
+        model_errors = 0   # [S8-fix] compteur par modèle (l'affichage ✓ utilisait
+                           # le compteur global → masqué après la 1ère erreur)
 
         # Vérif clés obligatoires communes
         for key in REQUIRED_TRAINING_KEYS:
+            if key in skip_keys:
+                continue
             if key not in training:
                 err(f"[{name}][{model_name}] Clé manquante : '{key}'")
-                errors += 1
+                model_errors += 1
             elif verbose:
                 ok(f"[{name}][{model_name}] '{key}' = {training[key]}")
 
@@ -149,7 +172,15 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
         for key in specific:
             if key not in training:
                 err(f"[{name}][{model_name}] Clé spécifique manquante : '{key}'")
-                errors += 1
+                model_errors += 1
+
+        # [S8-fix] tfidf : clés du vectorizer dans la section `preprocessor`
+        if model_name == "tfidf":
+            prep = cfg.get("preprocessor", {})
+            for key in PREPROCESSOR_TFIDF_KEYS:
+                if key not in prep:
+                    err(f"[{name}][tfidf] Clé preprocessor manquante : '{key}'")
+                    model_errors += 1
 
         # Vérif hard_negative_mining cohérence
         hnm = training.get("hard_negative_mining", False)
@@ -162,10 +193,10 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
         if model_name in RDROP_MODELS:
             if "rdrop_alpha" not in training:
                 err(f"[{name}][{model_name}] rdrop_alpha manquant")
-                errors += 1
+                model_errors += 1
             if "gradient_accumulation" not in training:
                 err(f"[{name}][{model_name}] gradient_accumulation manquant")
-                errors += 1
+                model_errors += 1
 
         # Vérif BOS/EOS cohérence
         if model_name in BOS_EOS_MODELS:
@@ -176,8 +207,10 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
         if "tuning_best" not in model:
             warn(f"[{name}][{model_name}] tuning_best absent")
 
-        if errors == 0 and not verbose:
+        if model_errors == 0 and not verbose:
             ok(f"[{name}][{model_name}] ✓ toutes les clés présentes")
+
+        errors += model_errors
 
     return errors
 

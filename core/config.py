@@ -442,21 +442,24 @@ class Config:
         makedirs: bool = False
     ) -> Path:
         """
-        results/restaurants/normal/char_cnn/bce/graphs/
-        Utilisé par viz/plots.py pour sauvegarder les 13 graphiques
+        results/restaurants/normal/char_cnn/bce/plots/
+        [S8-fix] "plots" et non "graphs" — cohérent avec trainer.py et plots.py.
         """
-        path = self._build_run_dir(model_name, loss, mode) / "graphs"
+        path = self._build_run_dir(model_name, loss, mode) / "plots"
         if makedirs:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def get_logs_dir(self, mode: str = "normal", makedirs: bool = False) -> Path:
+    def get_logs_dir(self, mode: str = "normal", model_name: str = None,
+                     makedirs: bool = False) -> Path:
         """
-        results/{dataset}/{mode}/logs/
-        Répertoire des logs par loss écrits par tracker.py.
-        Utilisé par viz/plots.py _load_log() pour lire run_{loss}.log.
+        results/{dataset}/{mode}/logs/{model_name}/
+        Chaque modèle a son propre sous-dossier → logs tfidf vs char_cnn séparés.
+        model_name=None → results/{dataset}/{mode}/logs/ (racine, usage interne).
         """
         path = self.output_dir / mode / "logs"
+        if model_name:
+            path = path / model_name
         if makedirs:
             path.mkdir(parents=True, exist_ok=True)
         return path

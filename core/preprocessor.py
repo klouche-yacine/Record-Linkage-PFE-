@@ -16,6 +16,7 @@
 
 import re
 import json
+import hashlib
 import logging
 import unicodedata
 from pathlib import Path
@@ -286,12 +287,17 @@ class Preprocessor:
         """
         return self.cfg.get_cache_dir() / f"vocab_{self.vocab_type}.json"
 
-    def _vocab_hash(self) -> int:
+    def _vocab_hash(self) -> str:
         """
         Hash du vocab actuel pour détecter changements.
         MIT L2 : cache invalide si vocab change → rebuild automatique
+
+        [S8-fix] hashlib.md5 et NON hash() natif : hash() randomise les strings
+        par processus (PYTHONHASHSEED) → le cache .pt serait invalidé à chaque
+        run. md5 est déterministe — cohérent avec dataset._pairs_hash().
         """
-        return hash(str(sorted(self.token2idx.items())))
+        payload = str(sorted(self.token2idx.items())).encode("utf-8")
+        return hashlib.md5(payload).hexdigest()
 
     def _clear_cache(self) -> None:
         """
@@ -640,7 +646,8 @@ class Preprocessor:
         cls,
         cfg: Config,
         vocab_type: str = "char",
-        use_bos_eos: bool = False
+        use_bos_eos: bool = False,
+        source_vocab_dir: str = None
     ) -> "Preprocessor":
         """
         Crée un Preprocessor avec vocab chargé depuis un autre dataset.
@@ -664,7 +671,9 @@ class Preprocessor:
             )
 
         cross_info = cfg.get_cross_dataset_info()
-        source_dir = cross_info.get("source_vocab_dir", "")
+        # [S8] source_vocab_dir explicite → holdout multi-source (chaque source
+        # a son propre vocab ; encoder dblp avec le mauvais vocab = indices faux)
+        source_dir = source_vocab_dir or cross_info.get("source_vocab_dir", "")
         vocab_path = Path(source_dir) / f"vocab_{vocab_type}.json"
 
         if not vocab_path.exists():
