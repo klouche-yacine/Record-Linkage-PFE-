@@ -574,7 +574,7 @@ class Trainer:
 
         # E22 — mlflow.evaluate() sur le test set (dans le child run courant)
         try:
-            _thr = float(self.config.get("training_defaults", "threshold", default=0.8))
+            _thr = float(self.config.get_training(self.model_name, "threshold", default=0.8))
             self.tracker.log_mlflow_evaluation(
                 loss_name, test_scores, test_labels, threshold=_thr
             )
@@ -1232,7 +1232,10 @@ class Trainer:
         params = self.config.get_loss_params(loss_name)
 
         if loss_name == "bce":
-            return BCELoss()
+            return BCELoss(
+                label_smoothing=params.get("label_smoothing", 0.0),
+                pos_weight=params.get("pos_weight", None),
+            )
         elif loss_name == "focal":
             return FocalLoss(
                 alpha=params.get("alpha", 0.75),
@@ -1335,7 +1338,7 @@ class Trainer:
         Sauvegarde predictions_best.csv
         Colonnes : text_a, text_b, score, label, prediction
         """
-        threshold = self.config.get("metric", "threshold", 0.8)
+        threshold = float(self.config.get_training(self.model_name, "threshold", default=0.8))
         preds = [1 if s >= threshold else 0 for s in scores]
 
         df = pd.DataFrame({
@@ -1397,7 +1400,7 @@ class Trainer:
             "label_smoothing": self.label_smooth,
             # ── Reproductibilité ────────────────────────────────────────────
             "seed":          self.config.seed,
-            "threshold":     self.config.get("metric", "threshold", 0.8),
+            "threshold":     float(self.config.get_training(self.model_name, "threshold", default=0.8)),
             "dataset":       self.config.dataset_name,
             "mode":          self.mode,
         }

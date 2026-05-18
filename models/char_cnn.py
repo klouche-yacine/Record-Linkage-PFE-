@@ -126,6 +126,18 @@ class CharCNNEncoder(SiameseBase):
         self.kernel_sizes = list(_cfg_train(config, model_name, "kernel_sizes", [2, 3, 4, 5]))
         self.use_residual = bool(_cfg_train(config, model_name, "use_residual", True))
 
+        # ── pool_type lu depuis YAML — MIT L1 R05 : zéro valeur en dur ──────
+        # char_cnn supporte uniquement "mix_pool" (max+mean sur dim=2 Conv1d)
+        # ngram_cnn hérite la même contrainte
+        # Autres valeurs (concat_mean_max, attention, cls_token) → LSTM/Attention
+        self.pool_type = str(_cfg_train(config, model_name, "pool_type", "mix_pool"))
+        if self.pool_type != "mix_pool":
+            logger.warning(
+                f"[{model_name}] pool_type='{self.pool_type}' non supporté par CharCNN "
+                "→ fallback 'mix_pool' (Conv1d dim=2)"
+            )
+            self.pool_type = "mix_pool"
+
         # ── Embedding discret — premier dans le projet après tfidf ───────────
         # MIT L2 — PAD=0 : padding_idx=0 → gradient nul sur tokens PAD
         # MIT L1 — Embedding appris par backprop (kaiming à l'init)
@@ -438,6 +450,7 @@ class CharCNNEncoder(SiameseBase):
             "num_kernels":    self.num_kernels,
             "kernel_sizes":   self.kernel_sizes,
             "use_residual":   self.use_residual,
+            "pool_type":      self.pool_type,       # "mix_pool" — lu depuis YAML (R05)
             "concat_dim":     self._concat_dim,
             "vocab_size":         self.embedding.num_embeddings,
             # ── Temperature Scaling ───────────────────────────────────────────

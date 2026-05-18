@@ -14,7 +14,7 @@
 #              Metric Learning (L2-norm hypersphère, (cosine+1)/2),
 #              PAD mask (_apply_mask + _mean_pool),
 #              Embedding padding_idx=0 (PAD=0)
-#  STATUT    : ⏳ EN COURS
+#  STATUT    : ✅ FINAL v1.0
 #  CORRECTIONS : —
 #
 # ==============================================================================
@@ -44,7 +44,7 @@
 #  CAS SPÉCIAUX
 # ==============================================================================
 #  tfidf          : needs_fit=True, fit() obligatoire, vocab_type="text"
-#  char_phonetic  : vocab_type="text", fit()=no-op, features déterministes
+#  char_phonetic  : vocab_type="char", fit()=no-op, features déterministes
 #  char_bilstm    : use_rdrop=True, grad_accum=4 → géré par trainer
 #  ngram_bilstm   : use_rdrop=True, grad_accum=4 → géré par trainer
 #  char_transformer: BOS/EOS → get_max_len() retourne max_len+2

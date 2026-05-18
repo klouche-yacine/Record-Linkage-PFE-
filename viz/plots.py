@@ -16,7 +16,7 @@
 #  MIT L2    : Convergence speed (G09), Active Learning (G10),
 #              Généralisation cross-domain (G13), LR Warmup+Cosine (G14),
 #              Gap evolution overfit (G15)
-#  STATUT    : ⏳ EN COURS
+#  STATUT    : ✅ FINAL v1.1
 #  CORRECTIONS : —
 #
 # ==============================================================================
@@ -1132,7 +1132,7 @@ class Plotter:
         targets = {
             "restaurants":  0.82,
             "amazon_google":0.75,
-            "dblp_acm":     0.75,
+            "dblp_acm":     0.70,
         }
         return targets.get(self.config.dataset_name, 0.75)
 

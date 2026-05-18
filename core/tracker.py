@@ -2,7 +2,7 @@
 #  Fichier   : core/tracker.py
 #  Rôle      : Interface unique MLflow — parent/child runs, log params/metrics/
 #              artifacts/figures, logger unifié console + fichier run.log
-#  Version   : v1.2
+#  Version   : v1.4
 #  Dépend de : core/config.py, mlflow, logging, pathlib, colorama (optionnel)
 #  Utilisé   : core/trainer.py  ← seul appelant (PAS tuner.py)
 #  MIT L1    : Reproductibilité (run_id unique tracé), Empirical evaluation
@@ -10,7 +10,7 @@
 #              Overfitting SUIVI (gap logué — calculé par evaluator.py)
 #  MIT L2    : Généralisation cross-domain (delta logué), nested runs MLflow
 #  Note      : device non utilisé — tracker.py ne manipule pas de tenseurs
-#  STATUT    : ✅ COMPLETED
+#  STATUT    : ✅ FINAL v1.4
 #  [C1] tracker ≠ tuner — zéro dépendance (couche 3 indépendants)
 #  [C2] run.log → results/{dataset}/run.log (pas dans normal/ ni tuned/)
 #  [C3] finally: end_child_run() obligatoire dans trainer.py (validé T11)
@@ -32,6 +32,18 @@
 #   E13 — log_epoch_progress() → barre epoch overwrite \r + ETA
 #   E14 — log_batch_progress() → barre batch overwrite \r + ETA
 #   E15 — start/log_trial/end_optuna → barre + summary trial + summary final
+# ETAPES v1.4 (S10):
+#   E16 — MLflow run names : parent={model}_{mode}, child={model}_{loss}_{mode}
+#          → normal vs tuned clairement visibles dans l'UI MLflow
+#   E17 — log_epoch_metrics() : train_accuracy/precision/f1/composite loggués
+#          avec préfixe train_ → courbes comparatives train/val dans MLflow
+#   E18 — Log structuré en 3 parties séquentielles dans run_{loss}.log :
+#          PARTIE 1 — ENTRAÎNEMENT  : table Ep|L.train|Acc|Prec|F1|LR|Status
+#          PARTIE 2 — VALIDATION    : table Ep|Composite|AUC|F1|Rec|Prec|Acc|Lval|Gap|Status
+#          PARTIE 3 — TEST          : bloc final composite/AUC/F1/confusion/gap/décision
+#   E19 — log_test_section() : nouvelle méthode appelée par trainer.py après
+#          évaluation test — close PARTIE 1, flush PARTIE 2, write PARTIE 3
+#   E20 — print_loss_summary() : summary enrichi avec tableau final structuré
 # ==============================================================================
 
 import os
@@ -149,6 +161,20 @@ class Tracker:
         self._loss_log_fh:        Optional[object] = None
         self._loss_jsonl_fh:      Optional[object] = None   # JSON Lines séparé → viz/plots.py
 
+        # E18 — Buffers et état pour les 3 sections du log structuré
+        self._val_rows_buffer:          list = []   # lignes val accumulées jusqu'à log_test_section()
+        self._epoch_tables_initialized: bool = False  # True dès le 1er appel à log_epoch_detail()
+        self._train_table_closed:       bool = False  # True après écriture de TBL_TRAIN_BOT
+        self._test_section_written:     bool = False  # True après écriture de PARTIE 3
+
+        # E21 — MLflow Tracing : spans par epoch (onglet Traces de l'UI)
+        self._tracing_enabled:  bool = bool(cfg.get("mlflow", "tracing",    default=False))
+        self._loss_trace_cm:    Optional[object] = None   # context manager du span racine
+        self._loss_trace_span:  Optional[object] = None   # LiveSpan racine
+
+        # E22 — MLflow Evaluation : mlflow.evaluate() après test
+        self._evaluation_enabled: bool = bool(cfg.get("mlflow", "evaluation", default=False))
+
         # Logger unifié
         self._logger = self._build_logger()
 
@@ -253,9 +279,13 @@ class Tracker:
         # exception non rattrapée) ferait échouer ou imbriquer start_run().
         while mlflow.active_run() is not None:
             mlflow.end_run()
-        run = mlflow.start_run(run_name=self._model_name)
+        # E16 — run_name inclut le mode → normal vs tuned distincts dans l'UI MLflow
+        run = mlflow.start_run(run_name=f"{self._model_name}_{self._mode}")
         self._parent_run_id = run.info.run_id
-        self.info(f"Parent run démarré : {self._model_name} (run_id={self._parent_run_id[:8]}...)")
+        self.info(
+            f"Parent run démarré : {self._model_name}_{self._mode} "
+            f"(run_id={self._parent_run_id[:8]}...)"
+        )
         return self._parent_run_id
 
     def end_parent_run(self) -> None:
@@ -336,7 +366,8 @@ class Tracker:
         if active is not None and active.info.run_id != self._parent_run_id:
             mlflow.end_run()
 
-        run_name = f"{self._model_name}_{loss_name}"
+        # E16 — run_name inclut le mode → e.g. "char_cnn_bce_normal" vs "char_cnn_bce_tuned"
+        run_name = f"{self._model_name}_{loss_name}_{self._mode}"
         run = mlflow.start_run(run_name=run_name, nested=True)
         self._child_run_id = run.info.run_id
         self.info(f"  Child run démarré : {run_name} (run_id={self._child_run_id[:8]}...)")
@@ -493,9 +524,10 @@ class Tracker:
 
         MIT L1 — Empirical evaluation : métriques réelles par epoch
         MIT L1 — Overfitting tracking : gap logué (calculé par evaluator.py)
+        E17     — train_ métriques loggués pour comparaison train/val dans MLflow
 
         Args:
-            metrics : dict depuis evaluator.evaluate()
+            metrics : dict enrichi par trainer.py — val + train_ + loss/lr
             epoch   : epoch courante (step MLflow)
         """
         log_dict = {}
@@ -504,6 +536,15 @@ class Tracker:
         for key in ("composite", "auc", "f1", "recall", "precision", "accuracy"):
             if key in metrics and metrics[key] is not None:
                 log_dict[f"{key}_val"] = float(metrics[key])
+
+        # ── Métriques d'entraînement (préfixe train_) (E17) ──────────────
+        # Permet de tracer les courbes train vs val côte à côte dans MLflow.
+        for key in ("train_composite", "train_accuracy", "train_precision", "train_f1"):
+            if key in metrics and metrics[key] is not None:
+                try:
+                    log_dict[key] = float(metrics[key])
+                except (ValueError, TypeError):
+                    pass
 
         # ── Overfitting gap (MIT L1) ──────────────────────────────────────
         if "gap" in metrics and metrics["gap"] is not None:
@@ -1057,33 +1098,55 @@ class Tracker:
 
     # ── E3/E4 — Log dédié par loss ────────────────────────────────────────────
 
-    # ── Constantes table ──────────────────────────────────────────────────────
-    _TBL_TOP = (
-        "  ┌───────┬───────────┬───────┬───────┬────────┬───────────"
-        "┬──────────┬──────────┬──────────┬─────────┬────────────┐\n"
+    # ── Constantes sections et tables (E18) ──────────────────────────────────
+    _SEC_DIVIDER = "  " + "━" * 78 + "\n"
+
+    # PARTIE 1 — Entraînement (train metrics par epoch)
+    # Colonnes : Ep | L.train | Acc.train | Prec.train | F1.train | LR | Status
+    _TBL_TRAIN_TOP = (
+        "  ┌───────┬──────────┬───────────┬────────────"
+        "┬──────────┬──────────┬────────────┐\n"
     )
-    _TBL_HEAD = (
-        "  │  Ep   │ Composite │  AUC  │  F1   │ Recall │ Precision "
-        "│ L.train  │  L.val   │    LR    │   Gap   │   Status   │\n"
+    _TBL_TRAIN_HEAD = (
+        "  │  Ep   │ L.train  │ Acc.train │ Prec.train"
+        " │ F1.train │    LR    │   Status   │\n"
     )
-    _TBL_SEP = (
-        "  ├───────┼───────────┼───────┼───────┼────────┼───────────"
-        "┼──────────┼──────────┼──────────┼─────────┼────────────┤\n"
+    _TBL_TRAIN_SEP = (
+        "  ├───────┼──────────┼───────────┼────────────"
+        "┼──────────┼──────────┼────────────┤\n"
     )
-    _TBL_BOT = (
-        "  └───────┴───────────┴───────┴───────┴────────┴───────────"
-        "┴──────────┴──────────┴──────────┴─────────┴────────────┘\n"
+    _TBL_TRAIN_BOT = (
+        "  └───────┴──────────┴───────────┴────────────"
+        "┴──────────┴──────────┴────────────┘\n"
+    )
+
+    # PARTIE 2 — Validation (val metrics par epoch)
+    # Colonnes : Ep | Composite | AUC | F1 | Recall | Precision | Accuracy | L.val | Gap | Status
+    _TBL_VAL_TOP = (
+        "  ┌───────┬───────────┬───────┬───────┬────────"
+        "┬───────────┬──────────┬──────────┬─────────┬────────────┐\n"
+    )
+    _TBL_VAL_HEAD = (
+        "  │  Ep   │ Composite │  AUC  │  F1   │ Recall "
+        "│ Precision │ Accuracy │  L.val   │   Gap   │   Status   │\n"
+    )
+    _TBL_VAL_SEP = (
+        "  ├───────┼───────────┼───────┼───────┼────────"
+        "┼───────────┼──────────┼──────────┼─────────┼────────────┤\n"
+    )
+    _TBL_VAL_BOT = (
+        "  └───────┴───────────┴───────┴───────┴────────"
+        "┴───────────┴──────────┴──────────┴─────────┴────────────┘\n"
     )
 
     def _open_loss_log(self, loss_name: str) -> None:
         """
         Ouvre logs/run_{loss}.log dédié pour ce child run. (E3)
         Crée le dossier logs/ si absent.
-        [FIX-B7] Ajoute tableau hyperparamètres avant le tableau d'entraînement.
+        E18 — Log structuré 3 parties : header + hyperparams, puis sections
+              PARTIE 1/2/3 écrites dynamiquement (log_epoch_detail + log_test_section).
         """
         # [S8-2] logs/{model_name}/ — viz/plots.py lit via get_logs_dir(model_name=...)
-        # Sans le sous-dossier modèle, plots.py ne trouve pas le .jsonl
-        # → G01/G02/G14/G15 jamais générés.
         logs_dir = self._results_dir / "logs" / self._model_name
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"run_{loss_name}.log"
@@ -1094,20 +1157,21 @@ class Tracker:
             f"        Démarré : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"{'═'*80}\n"
         )
-        # [FIX-B7] Tableau hyperparamètres structuré avant les epochs
+        # Tableau hyperparamètres structuré (E18 — avant les sections)
         self._write_hyperparams_header(loss_name)
-        # En-tête du tableau d'entraînement
-        self._loss_log_fh.write(self._TBL_TOP)
-        self._loss_log_fh.write(self._TBL_HEAD)
-        self._loss_log_fh.write(self._TBL_SEP)
         self._loss_log_fh.flush()
         self._logger.info(f"  Loss log ouvert : {log_path}")
 
         # Fichier JSON Lines séparé → lu par viz/plots.py _load_log()
         # [S8-1] mode "w" — sinon les epochs s'accumulent entre runs successifs
-        # (le fix S7 avait corrigé le .log mais oublié le .jsonl).
         jsonl_path = logs_dir / f"run_{loss_name}.jsonl"
         self._loss_jsonl_fh = open(jsonl_path, "w", encoding="utf-8")
+
+        # Réinitialise l'état des 3 sections pour cette loss
+        self._val_rows_buffer          = []
+        self._epoch_tables_initialized = False
+        self._train_table_closed       = False
+        self._test_section_written     = False
 
     def _write_hyperparams_header(self, loss_name: str) -> None:
         """
@@ -1182,9 +1246,10 @@ class Tracker:
         )
         for xr in extra_rows:
             self._loss_log_fh.write(xr)
+        # E18 — ferme le bloc hyperparamètres ; les sections PARTIE 1/2/3
+        #       sont ajoutées dynamiquement par log_epoch_detail / log_test_section.
         self._loss_log_fh.write(
-            f"  └─────────────────────────────────────────────────────────────────────────┘\n\n"
-            f"  PROGRESSION ENTRAÎNEMENT\n"
+            f"  └─────────────────────────────────────────────────────────────────────────┘\n"
         )
         self._loss_log_fh.flush()
 
@@ -1194,76 +1259,259 @@ class Tracker:
         epoch_max: int,
         metrics: dict,
         is_best: bool = False,
+        train_metrics: Optional[dict] = None,
     ) -> None:
         """
-        Écrit bloc epoch complet dans run_{loss}.log + marqueur ★ BEST. (E4)
-        Fichier UNIQUEMENT — pas de console (log_epoch_progress gère la console).
-        MIT L1 — Empirical evaluation : trace complète par epoch dans fichier.
+        Écrit ligne epoch dans PARTIE 1 (train) et bufferise une ligne pour
+        PARTIE 2 (val). Fichier UNIQUEMENT — console gérée par log_epoch_progress.
 
-        C11 — Dual format :
-          1. Texte lisible (debug humain)
-          2. JSON line parseable par viz/plots.py _load_log()
+        MIT L1 — Empirical evaluation : trace complète par epoch dans fichier.
+        E18     — Log 3 sections : train écrit en direct, val bufferisé, test après.
+
+        Args:
+            epoch         : epoch courante (1-based)
+            epoch_max     : nombre total d'epochs
+            metrics       : dict évaluation val depuis evaluator.evaluate()
+                            (enrichi par trainer : loss_train/val, lr_current,
+                             train_composite, train_accuracy, train_precision, train_f1)
+            is_best       : True si meilleur checkpoint
+            train_metrics : dict evaluator.evaluate() sur données train (optionnel)
         """
         if self._loss_log_fh is None:
             return
 
-        best_marker = "  ★ BEST" if is_best else ""
-        comp        = metrics.get("composite", 0) or 0
-        auc         = metrics.get("auc", 0) or 0
-        f1          = metrics.get("f1", 0) or 0
-        recall      = metrics.get("recall", 0) or 0
-        prec        = metrics.get("precision", 0) or 0
-        gap         = metrics.get("gap", 0) or 0
-        status      = metrics.get("status", "N/A") or "N/A"
-        loss_v      = metrics.get("loss_val",   0) or 0
-        loss_t      = metrics.get("loss_train", 0) or 0
-        lr_cur      = metrics.get("lr_current", 0) or 0
-        comp_train  = metrics.get("train_composite", comp) or comp   # proxy si absent
+        # ── Extraction métriques validation ──────────────────────────────────
+        comp   = float(metrics.get("composite", 0) or 0)
+        auc    = float(metrics.get("auc",       0) or 0)
+        f1     = float(metrics.get("f1",        0) or 0)
+        recall = float(metrics.get("recall",    0) or 0)
+        prec   = float(metrics.get("precision", 0) or 0)
+        acc    = float(metrics.get("accuracy",  0) or 0)
+        gap_v  = float(metrics.get("gap",       0) or 0)
+        status = str(metrics.get("status", "N/A") or "N/A")
+        loss_v = float(metrics.get("loss_val",   0) or 0)
+        loss_t = float(metrics.get("loss_train", 0) or 0)
+        lr_cur = float(metrics.get("lr_current", 0) or 0)
 
-        # ── 1. Ligne tableau structuré ───────────────────────────────────────
-        star  = "★" if is_best else " "
-        ep_str   = f"{epoch:>4} {star}"          # "   4 ★" ou "   4  "
-        comp_str = f"{comp:>9.4f}"               # "   0.8667"
-        auc_str  = f"{auc:>5.3f}"               # "1.000"
-        f1_str   = f"{f1:>5.3f}"                # "0.667"
-        rec_str  = f"{recall:>6.3f}"            # " 1.000"
-        prec_str = f"{prec:>9.4f}"              # "   0.5000"
-        lt_str   = f"{loss_t:>8.4f}"            # "  0.6028"
-        lv_str   = f"{loss_v:>8.4f}"            # "  1.1132"
-        lr_str   = f"{lr_cur:>8.2e}"            # "9.46e-04"
+        # ── Extraction métriques train (depuis train_metrics ou metrics) ────
+        _tm     = train_metrics or {}
+        acc_t   = float(_tm.get("accuracy",  metrics.get("train_accuracy",  0)) or 0)
+        prec_t  = float(_tm.get("precision", metrics.get("train_precision", 0)) or 0)
+        f1_t    = float(_tm.get("f1",        metrics.get("train_f1",        0)) or 0)
+        status_t = str(_tm.get("status", status) or status)  # fallback sur val status
 
-        # Gap : None possible si holdout
-        gap_v    = gap if gap is not None else 0.0
-        gap_str  = f"{gap_v:>7.4f}"             # " 0.0000"
+        star = "★" if is_best else " "
 
-        # Status tronqué à 10 chars
-        stat_str = f"{str(status):^10}"         # "  GOOD    "
+        # ── PARTIE 1 — Initialisation au premier epoch ────────────────────────
+        if not self._epoch_tables_initialized:
+            self._write_loss_log(
+                f"\n{self._SEC_DIVIDER}"
+                f"  PARTIE 1 ─ ENTRAÎNEMENT (TRAIN — 70 %)\n"
+                f"{self._SEC_DIVIDER}\n"
+            )
+            self._write_loss_log(self._TBL_TRAIN_TOP)
+            self._write_loss_log(self._TBL_TRAIN_HEAD)
+            self._write_loss_log(self._TBL_TRAIN_SEP)
+            self._epoch_tables_initialized = True
 
-        row = (
-            f"  │{ep_str:>7}│{comp_str:>11}│{auc_str:>7}│{f1_str:>7}"
-            f"│{rec_str:>8}│{prec_str:>11}│{lt_str:>10}│{lv_str:>10}"
-            f"│{lr_str:>10}│{gap_str:>9}│{stat_str:^12}│\n"
+        # ── PARTIE 1 — Ligne train ────────────────────────────────────────────
+        # Colonnes : Ep(7) | L.train(10) | Acc.train(11) | Prec.train(12) | F1.train(10) | LR(10) | Status(12)
+        ep_str    = f"{epoch:>4} {star}"   # 6 chars
+        lt_str    = f"{loss_t:.4f}"        # "0.6028"
+        acc_t_str = f"{acc_t:.4f}"         # "0.8200"
+        prc_t_str = f"{prec_t:.4f}"        # "0.8100"
+        f1_t_str  = f"{f1_t:.4f}"          # "0.8000"
+        lr_str    = f"{lr_cur:.2e}"        # "3.00e-04"
+        stat_t_str = str(status_t)
+
+        train_row = (
+            f"  │{ep_str:>7}│{lt_str:>10}│{acc_t_str:>11}│{prc_t_str:>12}"
+            f"│{f1_t_str:>10}│{lr_str:>10}│{stat_t_str:^12}│\n"
         )
-        self._write_loss_log(row)
+        self._write_loss_log(train_row)
 
-        # ── 2. JSON line → fichier séparé run_{loss}.jsonl (viz/plots.py) ──
+        # ── PARTIE 2 — Ligne val (bufferisée, écrite par log_test_section) ───
+        # Colonnes : Ep(7) | Composite(11) | AUC(7) | F1(7) | Recall(8) | Precision(11) | Accuracy(10) | L.val(10) | Gap(9) | Status(12)
+        comp_str = f"{comp:.4f}"
+        auc_str  = f"{auc:.3f}"
+        f1_str   = f"{f1:.3f}"
+        rec_str  = f"{recall:.3f}"
+        prec_str = f"{prec:.4f}"
+        acc_str  = f"{acc:.4f}"
+        lv_str   = f"{loss_v:.4f}"
+        gap_str  = f"{gap_v:.4f}"
+        stat_str = str(status)
+
+        val_row = (
+            f"  │{ep_str:>7}│{comp_str:>11}│{auc_str:>7}│{f1_str:>7}"
+            f"│{rec_str:>8}│{prec_str:>11}│{acc_str:>10}│{lv_str:>10}"
+            f"│{gap_str:>9}│{stat_str:^12}│\n"
+        )
+        self._val_rows_buffer.append(val_row)
+
+        # ── JSON line → fichier séparé run_{loss}.jsonl (viz/plots.py) ────────
         import json as _json
         json_record = {
             "epoch":           epoch,
             "train_loss":      loss_t,
             "val_loss":        loss_v,
-            "train_composite": comp_train,
+            "train_composite": float(metrics.get("train_composite", 0) or 0),
+            "train_accuracy":  acc_t,
+            "train_precision": prec_t,
+            "train_f1":        f1_t,
             "composite":       comp,
             "auc":             auc,
             "f1":              f1,
             "recall":          recall,
             "precision":       prec,
-            "gap":             gap,
+            "accuracy":        acc,
+            "gap":             gap_v,
             "status":          status,
             "lr":              lr_cur,
             "is_best":         is_best,
         }
         self._write_jsonl(json_record)
+
+    # ── E19 — log_test_section (appelé par trainer.py après évaluation test) ──
+
+    def log_test_section(self, loss_name: str, final_metrics: dict) -> None:
+        """
+        Clôture PARTIE 1, écrit PARTIE 2 (val buffered), écrit PARTIE 3 (test).
+        Doit être appelé par trainer.py AVANT end_child_run() pour que le
+        fichier log soit encore ouvert.
+
+        E19 — Séquence log structuré :
+          PARTIE 1 fermée (TBL_TRAIN_BOT)
+          PARTIE 2 flushée depuis _val_rows_buffer
+          PARTIE 3 écrite depuis final_metrics (test)
+
+        Args:
+            loss_name     : "bce" | "focal" | "contrastive" | "triplet"
+            final_metrics : dict depuis evaluator.evaluate() sur test
+        """
+        if self._loss_log_fh is None:
+            return
+
+        # ── Fermer la table PARTIE 1 ─────────────────────────────────────────
+        if self._epoch_tables_initialized and not self._train_table_closed:
+            self._write_loss_log(self._TBL_TRAIN_BOT)
+            self._train_table_closed = True
+
+        # ── Écrire PARTIE 2 — VALIDATION ────────────────────────────────────
+        if self._val_rows_buffer:
+            self._write_val_section()
+
+        # ── Écrire PARTIE 3 — TEST ───────────────────────────────────────────
+        self._write_test_block(loss_name, final_metrics)
+        self._test_section_written = True
+
+    def _write_val_section(self) -> None:
+        """Écrit la section PARTIE 2 depuis _val_rows_buffer et vide le buffer."""
+        if not self._val_rows_buffer:
+            return
+        self._write_loss_log(
+            f"\n{self._SEC_DIVIDER}"
+            f"  PARTIE 2 ─ VALIDATION (VAL — 15 %)\n"
+            f"{self._SEC_DIVIDER}\n"
+        )
+        self._write_loss_log(self._TBL_VAL_TOP)
+        self._write_loss_log(self._TBL_VAL_HEAD)
+        self._write_loss_log(self._TBL_VAL_SEP)
+        for row in self._val_rows_buffer:
+            self._write_loss_log(row)
+        self._write_loss_log(self._TBL_VAL_BOT)
+        self._val_rows_buffer.clear()
+
+    def _write_test_block(self, loss_name: str, metrics: dict) -> None:
+        """
+        Écrit la section PARTIE 3 — TEST avec un tableau de métriques finales,
+        la matrice de confusion et la décision.
+
+        MIT L1 — Empirical evaluation : résultats complets sur données test.
+        MIT L2 — delta cross-domain loggué si disponible.
+        """
+        comp   = float(metrics.get("composite", 0) or 0)
+        auc    = float(metrics.get("auc",       0) or 0)
+        f1     = float(metrics.get("f1",        0) or 0)
+        recall = float(metrics.get("recall",    0) or 0)
+        prec   = float(metrics.get("precision", 0) or 0)
+        acc    = float(metrics.get("accuracy",  0) or 0)
+        gap    = float(metrics.get("gap",       0) or 0)
+        status = str(metrics.get("status", "N/A") or "N/A")
+        best   = metrics.get("best_epoch", "N/A")
+        tp     = metrics.get("tp", "?")
+        tn     = metrics.get("tn", "?")
+        fp     = metrics.get("fp", "?")
+        fn     = metrics.get("fn", "?")
+        n_pos  = metrics.get("n_pos", "?")
+        n_neg  = metrics.get("n_neg", "?")
+        n_samp = metrics.get("n_samples", "?")
+        thr    = metrics.get("threshold", 0.8)
+        n_near = int(metrics.get("n_near_miss", 0) or 0)
+        near_r = metrics.get("near_miss_range", "")
+        speed  = metrics.get("convergence_speed", "")
+        delta  = metrics.get("delta_generalization")
+
+        # Décision locale
+        if comp >= 0.85:
+            decision = "✅ DEPLOY"
+        elif comp >= 0.75:
+            decision = "⚠  REVIEW"
+        else:
+            decision = "❌ REJECT"
+
+        # Gap explication
+        if gap < 0:
+            gap_exp = "test > train val : dataset petit"
+        elif gap > 0.10:
+            gap_exp = "⚠ overfit : train >> val"
+        else:
+            gap_exp = "✓ bon équilibre train/val"
+
+        # ── Tableau métriques test ────────────────────────────────────────────
+        tbl_top  = "  ┌───────────┬──────────┬──────────┬──────────┬───────────┬──────────┐\n"
+        tbl_head = "  │ Composite │   AUC    │    F1    │  Recall  │ Precision │ Accuracy │\n"
+        tbl_sep  = "  ├───────────┼──────────┼──────────┼──────────┼───────────┼──────────┤\n"
+        tbl_data = (
+            f"  │{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{recall:>10.4f}"
+            f"│{prec:>11.4f}│{acc:>10.4f}│\n"
+        )
+        tbl_bot  = "  └───────────┴──────────┴──────────┴──────────┴───────────┴──────────┘\n"
+
+        self._write_loss_log(
+            f"\n{self._SEC_DIVIDER}"
+            f"  PARTIE 3 ─ TEST (15 %)\n"
+            f"{self._SEC_DIVIDER}\n"
+            f"  Métriques finales — données test jamais vues pendant l'entraînement\n"
+            f"  n_samples={n_samp}  threshold={thr}  loss={loss_name}\n\n"
+        )
+        self._write_loss_log(tbl_top + tbl_head + tbl_sep + tbl_data + tbl_bot)
+        self._write_loss_log(
+            f"\n"
+            f"  Matrice de confusion :\n"
+            f"    TP={tp}  TN={tn}  FP={fp}  FN={fn}  (positifs={n_pos}, négatifs={n_neg})\n"
+        )
+        if n_near > 0:
+            self._write_loss_log(
+                f"  Near-misses : {n_near}  {near_r}  ← zone [0.75, 0.85] à améliorer\n"
+            )
+        self._write_loss_log(
+            f"\n"
+            f"  Statut         : {status}   Best epoch : {best}   Convergence : {speed}\n"
+            f"  Gap train/val  : {gap:.4f}  ({gap_exp})\n"
+            f"  Décision       : {decision}   (0.40×AUC + 0.40×F1 + 0.20×Recall)\n"
+        )
+        if delta is not None:
+            if delta >= -0.05:
+                delta_v = "✅ EXCELLENT — généralise très bien"
+            elif delta >= -0.15:
+                delta_v = "⚠  ACCEPTABLE — légère dégradation cross-domain"
+            else:
+                delta_v = "❌ SURAPPRENTISSAGE — domaine source sur-spécialisé"
+            self._write_loss_log(
+                f"  Delta MIT L2   : {delta:+.4f}  {delta_v}\n"
+            )
+        self._write_loss_log(f"\n")
 
     def _write_loss_log(self, msg: str) -> None:
         """Écrit une ligne dans le fichier log dédié loss courant. (E3)"""
@@ -1361,20 +1609,257 @@ class Tracker:
         self._write_jsonl(json_record)
 
     def _close_loss_log(self) -> None:
-        """Ferme les fichiers log (.log + .jsonl) et remet les handles à None. (E3)"""
+        """
+        Ferme les fichiers log (.log + .jsonl) et remet les handles à None. (E3)
+        E18 — Guards : si log_test_section() n'a pas été appelé (ex: exception
+              pendant training, holdout sans epochs), on ferme proprement sans crash.
+        """
         if self._loss_log_fh is not None:
-            # Fermeture du tableau structuré
-            self._loss_log_fh.write(self._TBL_BOT)
+            # Guard PARTIE 1 : fermer la table train si ouverte
+            if self._epoch_tables_initialized and not self._train_table_closed:
+                self._loss_log_fh.write(self._TBL_TRAIN_BOT)
+                self._train_table_closed = True
+
+            # Guard PARTIE 2 : flusher le buffer val si non vidé
+            if self._val_rows_buffer:
+                self._write_val_section()
+
+            # Pied de page du fichier
             self._loss_log_fh.write(
-                f"{'═'*80}\n"
+                f"\n{'═'*80}\n"
                 f"  Terminé : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
                 f"{'═'*80}\n\n"
             )
             self._loss_log_fh.close()
             self._loss_log_fh = None
+
         if self._loss_jsonl_fh is not None:
             self._loss_jsonl_fh.close()
             self._loss_jsonl_fh = None
+
+        # Réinitialise l'état des sections
+        self._val_rows_buffer          = []
+        self._epoch_tables_initialized = False
+        self._train_table_closed       = False
+        self._test_section_written     = False
+
+    # ==========================================================================
+    # SECTION 9 — MLflow TRACING (E21) + EVALUATION (E22)
+    # ==========================================================================
+
+    # ── E21 — MLflow Tracing ──────────────────────────────────────────────────
+
+    def start_loss_trace(self, loss_name: str) -> None:
+        """
+        Ouvre le span racine MLflow Tracing pour la loss courante. (E21)
+        Chaque loss obtient sa propre trace dans l'onglet Traces de l'UI.
+        Le span reste ouvert jusqu'à end_loss_trace() — les epoch_spans
+        s'imbriquent dedans automatiquement.
+
+        MIT L1 — Reproductibilité : exécution tracée avec inputs/outputs.
+        Désactivé si tracing=false dans le YAML mlflow.
+        """
+        if not self._tracing_enabled:
+            return
+        try:
+            self._loss_trace_cm = mlflow.start_span(
+                name=f"{self._model_name}/{loss_name}/{self._mode}",
+                span_type="CHAIN",
+                attributes={
+                    "model":   self._model_name,
+                    "loss_fn": loss_name,
+                    "dataset": self._dataset,
+                    "mode":    self._mode,
+                },
+            )
+            self._loss_trace_span = self._loss_trace_cm.__enter__()
+            self._loss_trace_span.set_inputs({
+                "model":   self._model_name,
+                "loss_fn": loss_name,
+                "dataset": self._dataset,
+                "mode":    self._mode,
+            })
+            self.info(f"  [Tracing] span ouvert : {self._model_name}/{loss_name}/{self._mode}")
+        except Exception as _exc:
+            self.warning(f"  [Tracing] start_loss_trace() ignoré : {_exc}")
+            self._loss_trace_cm  = None
+            self._loss_trace_span = None
+
+    def log_epoch_span(
+        self,
+        epoch: int,
+        loss_name: str,
+        train_loss: float,
+        val_metrics: dict,
+        is_best: bool = False,
+    ) -> None:
+        """
+        Ajoute un sous-span par epoch dans le trace de la loss. (E21)
+        Inputs  : epoch, train_loss, loss_fn
+        Outputs : val_composite, AUC, F1, recall, precision, gap, status
+
+        MIT L1 — Empirical evaluation : chaque epoch est observable dans l'UI.
+        Appel silencieux si tracing=false ou span racine absent.
+        """
+        if not self._tracing_enabled or self._loss_trace_span is None:
+            return
+        try:
+            with mlflow.start_span(
+                name=f"epoch_{epoch:04d}",
+                span_type="RETRIEVER" if is_best else "LLM",
+                attributes={"best": str(is_best), "epoch": str(epoch)},
+            ) as ep_span:
+                ep_span.set_inputs({
+                    "epoch":      epoch,
+                    "train_loss": round(float(train_loss), 6),
+                    "loss_fn":    loss_name,
+                })
+                ep_span.set_outputs({
+                    "val_composite": round(float(val_metrics.get("composite", 0) or 0), 6),
+                    "val_auc":       round(float(val_metrics.get("auc",       0) or 0), 6),
+                    "val_f1":        round(float(val_metrics.get("f1",        0) or 0), 6),
+                    "val_recall":    round(float(val_metrics.get("recall",    0) or 0), 6),
+                    "val_precision": round(float(val_metrics.get("precision", 0) or 0), 6),
+                    "val_accuracy":  round(float(val_metrics.get("accuracy",  0) or 0), 6),
+                    "val_loss":      round(float(val_metrics.get("loss_val",  0) or 0), 6),
+                    "gap":           round(float(val_metrics.get("gap",       0) or 0), 6),
+                    "status":        str(val_metrics.get("status", "N/A")),
+                })
+        except Exception as _exc:
+            self.warning(f"  [Tracing] log_epoch_span() epoch={epoch} ignoré : {_exc}")
+
+    def end_loss_trace(self, loss_name: str, final_metrics: dict) -> None:
+        """
+        Ferme le span racine de la loss avec les métriques finales test. (E21)
+        Toujours appelé dans trainer.py — silencieux si tracing=false.
+        """
+        if not self._tracing_enabled or self._loss_trace_cm is None:
+            return
+        try:
+            if self._loss_trace_span is not None:
+                self._loss_trace_span.set_outputs({
+                    "test_composite": round(float(final_metrics.get("composite", 0) or 0), 6),
+                    "test_auc":       round(float(final_metrics.get("auc",       0) or 0), 6),
+                    "test_f1":        round(float(final_metrics.get("f1",        0) or 0), 6),
+                    "test_recall":    round(float(final_metrics.get("recall",    0) or 0), 6),
+                    "test_precision": round(float(final_metrics.get("precision", 0) or 0), 6),
+                    "test_accuracy":  round(float(final_metrics.get("accuracy",  0) or 0), 6),
+                    "best_epoch":     str(final_metrics.get("best_epoch", "N/A")),
+                    "status":         str(final_metrics.get("status", "N/A")),
+                })
+            self._loss_trace_cm.__exit__(None, None, None)
+            self.info(f"  [Tracing] span fermé : {self._model_name}/{loss_name}/{self._mode}")
+        except Exception as _exc:
+            self.warning(f"  [Tracing] end_loss_trace() ignoré : {_exc}")
+        finally:
+            self._loss_trace_cm   = None
+            self._loss_trace_span = None
+
+    # ── E22 — MLflow Evaluation ───────────────────────────────────────────────
+
+    def log_mlflow_evaluation(
+        self,
+        loss_name: str,
+        test_scores: list,
+        test_labels: list,
+        threshold: float = 0.8,
+    ) -> None:
+        """
+        Évalue formellement le modèle via mlflow.evaluate(). (E22)
+        Génère automatiquement dans l'UI MLflow :
+          - Métriques classifier sklearn (accuracy, f1, precision, recall, roc_auc)
+          - Métrique composite personnalisée (0.40×AUC + 0.40×F1 + 0.20×Recall)
+          - Artefacts : confusion_matrix.png, roc_curve.png, shap_feature_importance
+
+        MIT L1 — Empirical evaluation : évaluation formelle reproductible.
+        Désactivé si evaluation=false dans le YAML mlflow.
+
+        Args:
+            loss_name   : identifiant de la loss ("bce" | "focal" | ...)
+            test_scores : liste de scores bruts [0,1] du modèle sur le test set
+            test_labels : liste d'étiquettes binaires 0/1
+            threshold   : seuil de décision (default=0.8, lu depuis YAML trainer)
+        """
+        if not self._evaluation_enabled:
+            return
+        if not test_scores or not test_labels:
+            self.warning(f"  [Eval] log_mlflow_evaluation({loss_name}) : données vides — skippé")
+            return
+        if len(test_scores) != len(test_labels):
+            self.warning(f"  [Eval] log_mlflow_evaluation({loss_name}) : longueurs différentes — skippé")
+            return
+
+        import pandas as pd
+        from mlflow.metrics import make_metric, MetricValue
+
+        try:
+            from sklearn.metrics import roc_auc_score
+        except ImportError:
+            self.warning("  [Eval] sklearn absent — log_mlflow_evaluation() skippé")
+            return
+
+        # ── Préparation des données ──────────────────────────────────────────
+        scores_f = [float(s) for s in test_scores]
+        labels_i = [int(l) for l in test_labels]
+        preds    = [1 if s >= threshold else 0 for s in scores_f]
+
+        # ROC AUC calculé manuellement (besoin des scores continus — non fourni
+        # par le classifier evaluator MLflow quand on passe des prédictions binaires)
+        try:
+            roc_auc_val = roc_auc_score(labels_i, scores_f) if len(set(labels_i)) > 1 else 0.0
+        except Exception:
+            roc_auc_val = 0.0
+
+        eval_df = pd.DataFrame({
+            "score":      scores_f,
+            "label":      labels_i,
+            "prediction": preds,
+        })
+
+        # ── Métrique composite personnalisée ─────────────────────────────────
+        # Figée : 0.40×AUC + 0.40×F1 + 0.20×Recall — CLAUDE.md §3
+        # MLflow 3.x — utilise builtin_metrics (classifier evaluator: f1, recall, precision)
+        # roc_auc_val capturé depuis la fermeture (outer scope).
+        def _composite_eval_fn(eval_df: pd.DataFrame, builtin_metrics: dict) -> MetricValue:
+            try:
+                f1   = float(builtin_metrics.get("f1_score",     0.0))
+                rec  = float(builtin_metrics.get("recall_score", 0.0))
+                comp = round(0.40 * roc_auc_val + 0.40 * f1 + 0.20 * rec, 6)
+            except Exception:
+                comp = 0.0
+            return MetricValue(aggregate_results={"composite": comp})
+
+        composite_metric = make_metric(
+            eval_fn=_composite_eval_fn,
+            greater_is_better=True,
+            name="composite",
+        )
+
+        # ── mlflow.evaluate() dans le child run courant ───────────────────────
+        try:
+            eval_result = mlflow.evaluate(
+                data=eval_df,
+                targets="label",
+                predictions="prediction",
+                model_type="classifier",
+                extra_metrics=[composite_metric],
+                evaluator_config={"log_model_explainability": False},
+            )
+            # Log ROC AUC séparé (calculé depuis les scores bruts continus)
+            mlflow.log_metric(f"eval_{loss_name}_roc_auc", roc_auc_val)
+
+            comp_val = float(eval_result.metrics.get("composite", 0.0))
+            f1_val   = float(eval_result.metrics.get("f1_score",  0.0))
+            self.info(
+                f"  [Eval] mlflow.evaluate({loss_name}) → "
+                f"composite={comp_val:.4f}  roc_auc={roc_auc_val:.4f}  "
+                f"f1={f1_val:.4f}  "
+                f"TP={eval_result.metrics.get('true_positives', '?')}  "
+                f"FP={eval_result.metrics.get('false_positives', '?')}  "
+                f"FN={eval_result.metrics.get('false_negatives', '?')}"
+            )
+        except Exception as _exc:
+            self.warning(f"  [Eval] mlflow.evaluate({loss_name}) échoué : {_exc}")
 
     # ── Barres & temps ────────────────────────────────────────────────────────
 

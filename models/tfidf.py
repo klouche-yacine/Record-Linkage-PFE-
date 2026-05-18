@@ -25,7 +25,7 @@
 #               Siamese poids partagés (forward hérité SiameseBase)
 #               Généralisation : tfidf_min_df=2 (ignore termes rares)
 #               Cross-domain : holdout dblp_acm, delta généralisation
-#  STATUT     : ⏳ Phase B — EN COURS
+#  STATUT     : ✅ FINAL v1.3
 #  Corrections: C1 — MLP construit lazy dans _build_mlp() après fit()
 #                    (real_vocab_size peut être < max_features)
 #               C2 — _run_holdout() chemin model.pt corrigé (M9 alignement)
@@ -162,6 +162,10 @@ class TFIDFEncoder(SiameseBase):
         # ── Lecture YAML via config — MIT L1 : zéro valeur en dur ─────────
         # helpers compatibles Config object (trainer réel) et dict brut (tests)
         self.model_name   = model_name
+        # API consistency avec SiameseBase : tous les modèles exposent emb_dim et vocab_type
+        # tfidf n'a pas d'embedding discret → emb_dim=0 (YAML confirme : emb_dim: 0)
+        self.emb_dim      = 0
+        self.vocab_type   = str(_cfg_train(config, model_name, "vocab_type", "text"))
         self.vocab_size   = _cfg_prep(config, "tfidf_vocab_size",   10000)
         self.analyzer     = _cfg_prep(config, "tfidf_analyzer",     "char_wb")
         self.ngram_range  = tuple(_cfg_prep(config, "tfidf_ngram_range", [2, 4]))
@@ -502,6 +506,8 @@ class TFIDFEncoder(SiameseBase):
         )
         return {
             "model_name":         self.model_name,
+            "emb_dim":            self.emb_dim,          # 0 — tfidf, pas d'embedding discret
+            "vocab_type":         self.vocab_type,        # "text" — texte brut (TF-IDF, pas ids)
             "needs_fit":          self.needs_fit,
             "use_deep_mlp":       self.use_deep_mlp,    # C_deep — architecture choisie
             "mlp_architecture":   mlp_arch,              # description lisible
