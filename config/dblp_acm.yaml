@@ -177,6 +177,8 @@ mlflow:
   experiment_name: record_linkage_dblp_acm
   tracking_uri: mlruns/
   log_best_only: true
+  tracing: true       # E21 — MLflow Tracing : spans par epoch → onglet Traces UI
+  evaluation: true    # E22 — mlflow.evaluate() sur test set → artifacts évaluation
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 9 — RESULTS
@@ -900,8 +902,8 @@ models:
   # MIT L1 : Soundex/Metaphone, features symboliques vs neural
   char_phonetic:
     training:
-      vocab_type:       text    # [C-fix Y2] cohérent avec restaurants + amazon_google (était char)
-      emb_dim:          0       # [C-fix Y2] text → pas d'embedding (était 64)
+      vocab_type:       char    # [C-fix] modèle char-vocab : EmbeddingBag sur char ids
+      emb_dim:          64      # char_dim = phonetic_dim = hidden_dim // 2
       phonetic_methods: [soundex, metaphone]
       hidden_dim:       128
       dropout:          0.3

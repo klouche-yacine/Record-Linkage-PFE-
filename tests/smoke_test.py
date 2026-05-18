@@ -75,6 +75,10 @@ def _make_smoke_config(model_name: str) -> Config:
     # MLflow isolé → ne pollue pas mlruns/
     raw.setdefault("mlflow", {})["tracking_uri"] = str(SMOKE_MLRUNS)
 
+    # num_workers=0 — évite l'épuisement de ressources multiprocessing sur Mac
+    # (11 modèles back-to-back avec 4 workers chacun → UnpicklingError / semaphore leak)
+    raw.setdefault("global", {})["num_workers"] = 0
+
     # Epochs/patience = 2 — écrits dans training_defaults ET le bloc training
     # du modèle (get_training lit le bloc modèle en priorité).
     targets = [raw.get("training_defaults", {})]

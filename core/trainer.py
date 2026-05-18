@@ -10,7 +10,7 @@
 #  MIT L2    : BPTT, Gradient Clipping, PAD mask, Warmup LR,
 #              CosineAnnealingWarmRestarts, Contrastive Loss, Triplet Loss,
 #              Metric Learning, Gradient Accumulation, R-Drop, Holdout
-#  STATUT    : ⏳ EN COURS
+#  STATUT    : ✅ FINAL v1.5
 #  CORRECTIONS : C5 — log_epoch_metrics() appelé après evaluate() dans boucle epoch
 #                C6 — _should_stop() lit min_delta depuis config (MIT L1 Early Stopping)
 #                C_temp — _compute_contrastive/_triplet_batch : scores via
@@ -232,6 +232,28 @@ class Trainer:
         self.grad_clip = config.get_training(model_name, "gradient_clip",
                          config.get("training_defaults", "gradient_clip", 1.0))
 
+        # MIT L1 — nan_guard : lu depuis YAML training.nan_guard (fallback training_defaults)
+        # True  → skip batch si loss=NaN/Inf (robuste, recommandé)
+        # False → laisser backward sur NaN (debug — crash volontaire)
+        self.nan_guard = bool(
+            config.get_training(model_name, "nan_guard",
+            config.get("training_defaults", "nan_guard", True))
+        )
+
+        # MIT L1 — confidence_threshold : seuil de confiance par modèle (optionnel, YAML)
+        # null → utilise metric.confidence.low global (0.20)
+        # float → override evaluator._confidence_low pour ce modèle
+        # Utilisé par : evaluator → near_miss G10, confidence G11, active learning Phase 3
+        _conf_thresh = config.get_training(model_name, "confidence_threshold", default=None)
+        self.confidence_threshold = float(_conf_thresh) if _conf_thresh is not None else None
+        if self.confidence_threshold is not None:
+            # Met à jour l'instance evaluator déjà créée — safe car 1 evaluator par Trainer
+            self.evaluator._confidence_low = self.confidence_threshold
+            logger.info(
+                f"[{model_name}] confidence_threshold={self.confidence_threshold} "
+                "→ evaluator._confidence_low mis à jour"
+            )
+
 
     # ==========================================================================
     #  ÉTAPE 1 — run() : lance les 4 losses
@@ -370,6 +392,9 @@ class Trainer:
         hyperparams = self._get_hyperparams_dict(loss_name)
         self.tracker.log_params(hyperparams)
 
+        # E21 — Ouvre le span MLflow Tracing pour cette loss
+        self.tracker.start_loss_trace(loss_name)
+
         # ── Cas spécial dblp_acm holdout ─────────────────────────────────────
         if self.is_holdout:
             return self._run_holdout(model, loss_name)
@@ -422,11 +447,17 @@ class Trainer:
             metrics = self.evaluator.evaluate(val_scores, val_labels, loss_name)
             # Gap en temps réel — composite train disponible dès l'epoch
             # Sans ça gap=None→0 dans le live log jusqu'à la fin de la boucle
+            train_eval_ep: dict = {}
             try:
                 train_eval_ep      = self.evaluator.evaluate(train_scores, train_labels, loss_name)
                 composite_train_ep = float(train_eval_ep.get("composite", 0.0))
                 composite_val_ep   = float(metrics.get("composite", 0.0))
                 metrics["gap"]     = abs(composite_train_ep - composite_val_ep)
+                # E17 — enrichir metrics avec métriques train_ → MLflow + PARTIE 1 log
+                metrics["train_composite"] = composite_train_ep
+                metrics["train_accuracy"]  = float(train_eval_ep.get("accuracy",  0) or 0)
+                metrics["train_precision"] = float(train_eval_ep.get("precision", 0) or 0)
+                metrics["train_f1"]        = float(train_eval_ep.get("f1",        0) or 0)
             except Exception:
                 pass  # guard — si evaluate() échoue sur train_scores
             # C11 — enrichir metrics pour log détaillé + viz/plots.py
@@ -470,8 +501,16 @@ class Trainer:
             )
             _is_best = _improved or _tie_break
 
-            # MIT L1 — Logging epoch
-            self.tracker.log_epoch_detail(epoch, epochs_max, metrics, is_best=_is_best)
+            # MIT L1 — Logging epoch (E18 : train_metrics → PARTIE 1, metrics → PARTIE 2)
+            self.tracker.log_epoch_detail(
+                epoch, epochs_max, metrics,
+                is_best=_is_best,
+                train_metrics=train_eval_ep or None,
+            )
+            # E21 — Span MLflow Tracing par epoch
+            self.tracker.log_epoch_span(
+                epoch, loss_name, train_loss, metrics, is_best=_is_best
+            )
             elapsed_e = time.time() - epoch_loop_start
             self.tracker.log_epoch_progress(epoch, epochs_max, elapsed_e, metrics, is_best=_is_best)
 
@@ -526,6 +565,27 @@ class Trainer:
                     self.tracker.log_artifact(str(fpath))
         except Exception as _art_err:
             logger.warning(f"[mlflow] artefacts non-graphiques non loggués : {_art_err}")
+
+        # E19 — PARTIE 3 dans le fichier de log (avant end_child_run qui ferme le fichier)
+        try:
+            self.tracker.log_test_section(loss_name, final_metrics)
+        except Exception as _log_test_err:
+            logger.warning(f"[tracker] log_test_section échoué : {_log_test_err}")
+
+        # E22 — mlflow.evaluate() sur le test set (dans le child run courant)
+        try:
+            _thr = float(self.config.get("training_defaults", "threshold", default=0.8))
+            self.tracker.log_mlflow_evaluation(
+                loss_name, test_scores, test_labels, threshold=_thr
+            )
+        except Exception as _eval_err:
+            logger.warning(f"[tracker] log_mlflow_evaluation échoué : {_eval_err}")
+
+        # E21 — Ferme le span MLflow Tracing de cette loss
+        try:
+            self.tracker.end_loss_trace(loss_name, final_metrics)
+        except Exception as _trace_err:
+            logger.warning(f"[tracker] end_loss_trace échoué : {_trace_err}")
 
         # Sauvegarder l'ID du child run avant fermeture (pour logguer les plots après)
         _saved_child_id = self.tracker._child_run_id
@@ -807,10 +867,15 @@ class Trainer:
             else:
                 raise TrainerError(f"Loss inconnue : {loss_name}")
 
-            # NaN guard
-            if torch.isnan(loss):
-                logger.warning(f"[{loss_name}] NaN loss à epoch={epoch} step={step} — break")
-                break
+            # MIT L1 — nan_guard : skip batch si loss=NaN/Inf (lu depuis YAML training.nan_guard)
+            # continue (pas break) : saute CE batch et continue l'epoch
+            # optimizer.zero_grad() obligatoire → évite accumulation gradients corrompus
+            if self.nan_guard and (torch.isnan(loss) or torch.isinf(loss)):
+                logger.warning(
+                    f"[{loss_name}] NaN/Inf loss epoch={epoch} step={step} — batch skippé"
+                )
+                optimizer.zero_grad()
+                continue
 
             # MIT L2 — R-Drop KL (bilstm uniquement)
             if self.use_rdrop and loss_name in ("bce", "focal"):
@@ -882,9 +947,25 @@ class Trainer:
                         model, ids_a, mask_a, ids_b, mask_b, labels, loss_fn, batch
                     )
                     if result is None:
+                        # MIT L2 — batch trop déséquilibré pour un triplet
+                        # (< 2 pos ou < 2 neg) : la loss triplet est incalculable,
+                        # mais les PAIRES restent évaluables via forward().
+                        # On scize quand même → évite all_scores vide quand TOUS
+                        # les batches val sont skippés (crash evaluator tableau vide).
+                        if self.vocab_type == "text" and batch is not None:
+                            scores = model.forward(batch["text_a"], batch["text_b"])
+                        else:
+                            scores = model.forward(ids_a, mask_a, ids_b, mask_b)
+                        all_scores.extend(scores.view(-1).cpu().tolist())
+                        all_labels.extend(labels.view(-1).cpu().tolist())
                         continue
                     loss, scores = result
 
+                # MIT L1 — nan_guard val : skip si loss=NaN/Inf (pas de backward ici,
+                # mais NaN corrompt avg_loss → métriques val fausses)
+                if self.nan_guard and (torch.isnan(loss) or torch.isinf(loss)):
+                    logger.warning(f"[val/{loss_name}] NaN/Inf loss — batch skippé")
+                    continue
                 total_loss += loss.item()
                 all_scores.extend(scores.view(-1).cpu().tolist())
                 all_labels.extend(labels.view(-1).cpu().tolist())
