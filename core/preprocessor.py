@@ -135,6 +135,11 @@ class Preprocessor:
         )
         self._columns = cfg.get("dataset", "columns.text", default=[])
 
+        # Cleaning flags — dataset-spécifiques (MIT L1 : nettoyage adapté au contenu)
+        self._normalize_phone  = cfg.get("preprocessor", "cleaning.normalize_phone",  default=False)
+        self._strip_html       = cfg.get("preprocessor", "cleaning.strip_html",       default=False)
+        self._min_token_length = cfg.get("preprocessor", "cleaning.min_token_length", default=1)
+
         # Cache
         self._cache_enabled = cfg.get(
             "preprocessor", "cache.enabled", default=True
@@ -181,23 +186,39 @@ class Preprocessor:
     # ──────────────────────────────────────────────────────────────────────────
     def _clean_text(self, text) -> str:
         """
-        Normalise un texte.
-        MIT L1 : lowercase + strip + collapse spaces + ponctuation
+        Normalise un texte selon les flags dataset-spécifiques du YAML.
+        MIT L1 : lowercase + NFC + ponctuation + cleaning flags par dataset
         Garde chiffres → "32GB" crucial pour amazon_google
-        [FIX-B6] NFC Unicode normalization → é/ñ/ü traités uniformément,
-                 évite la fragmentation du vocabulaire char/ngram.
+        [FIX-B6] NFC Unicode → é/ñ/ü traités uniformément
         """
         if text is None:
             return ""
         text = str(text)
-        # [FIX-B6] Normalisation Unicode NFC avant tout traitement
+
+        # MIT L1 : NFC avant tout — évite fragmentation vocab char/ngram
         text = unicodedata.normalize("NFC", text)
+
+        # Option : strip_html (amazon_google — descriptions peuvent avoir des balises)
+        if self._strip_html:
+            text = re.sub(r'<[^>]+>', ' ', text)
+
         text = text.lower().strip()
+
+        # Option : normalize_phone (restaurants — "(800) 555-1234" → "8005551234")
+        if self._normalize_phone:
+            text = re.sub(r'[\(\)\-\.\s]', '', text)
+
         # Ponctuation → espace (garde lettres + chiffres + espace)
         text = re.sub(r'[^\w\s]', ' ', text)
-        # Collapse espaces multiples
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text
+
+        # Option : min_token_length — filtre tokens trop courts (bruit)
+        if self._min_token_length > 1:
+            tokens = text.split()
+            text = ' '.join(t for t in tokens if len(t) >= self._min_token_length)
+        else:
+            text = re.sub(r'\s+', ' ', text).strip()
+
+        return text.strip()
 
     def _concat_columns(self, row) -> str:
         """

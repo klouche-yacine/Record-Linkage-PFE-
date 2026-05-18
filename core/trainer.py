@@ -212,9 +212,8 @@ class Trainer:
         )
 
         # MIT L1 — Label smoothing
-        # [C-fix I2] label_smoothing lu depuis losses.bce/focal (pas training_defaults)
-        self.label_smooth = config.get("losses", f"bce.label_smoothing",
-                            config.get("training_defaults", "label_smoothing", 0.005))
+        # [C-fix I2] label_smoothing lu depuis losses.bce (fallback 0.005)
+        self.label_smooth = config.get("losses", "bce.label_smoothing", default=0.005)
 
         # MIT L2 — Warmup
         # [C-fix I6] get_training() → valeur par modèle, fallback training_defaults
@@ -735,7 +734,11 @@ class Trainer:
         model.load_state_dict(torch.load(best_model_path, map_location=device))
 
         test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
-        metrics = self.evaluator.evaluate(test_scores, test_labels, loss_name)
+        # threshold de la SOURCE (amazon ou restaurants) — cohérence avec le delta
+        src_threshold = source_cfg.get_training(self.model_name, "threshold", default=0.8)
+        metrics = self.evaluator.evaluate(
+            test_scores, test_labels, loss_name, threshold_override=src_threshold
+        )
 
         # MIT L2 — Delta généralisation cross-domain
         # [S8-3] DOIT être calculé AVANT _save_metrics() — sinon delta jamais persisté

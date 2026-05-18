@@ -39,7 +39,7 @@ ZÉRO DATA LEAKAGE       → split RECORDS avant génération des paires
 ZÉRO DUPLICATION        → core/trainer.py = chef d'orchestre unique
 TESTS ESSENTIELS        → 15 tests MIT obligatoires par modèle
 MIT PARTOUT             → chaque ligne de code mappée à un concept MIT
-REPRODUCTIBILITÉ        → seed=42 partout, threshold=0.8 JAMAIS modifié
+REPRODUCTIBILITÉ        → seed=42 partout, threshold par modèle (lu YAML, jamais en dur)
 ```
 
 ### Règle d'or
@@ -48,14 +48,19 @@ REPRODUCTIBILITÉ        → seed=42 partout, threshold=0.8 JAMAIS modifié
 > 2. Validé que tous les tests passent [OK]
 > 3. Effectué le git commit
 
-### Seule valeur absolument fixe
+### Valeurs structurelles fixes
 
 ```
-threshold = 0.8   → LU DEPUIS YAML UNIQUEMENT
-                    JAMAIS modifié dans le code
-                    JAMAIS passé en argument
-                    Tout le reste (lr, hidden_dim, dropout,
-                    patience, epochs, temperature...) est ajustable
+seed = 42         → torch, numpy, random, DataLoader — reproductibilité totale
+composite         → 0.40×AUC + 0.40×F1 + 0.20×Recall — pondération immuable
+PAD/UNK/BOS/EOS   → 0/1/2/3 — ordre fixe
+
+threshold         → par modèle, models.{model}.training.threshold (S9)
+                    restaurants 0.80 · amazon 0.75 · dblp 0.75 (char_transformer 0.85)
+                    LU DEPUIS YAML UNIQUEMENT — jamais en dur dans le code
+                    holdout : evaluator applique le threshold de la SOURCE
+                    Tout le reste (lr, hidden_dim, dropout, patience,
+                    epochs, temperature...) est ajustable
 ```
 
 ---

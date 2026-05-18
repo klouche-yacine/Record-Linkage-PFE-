@@ -161,6 +161,7 @@ class Evaluator:
         loss_name:             str,
         epoch_metrics_history: Optional[List[Dict]] = None,
         composite_train:       Optional[float]      = None,
+        threshold_override:    Optional[float]      = None,
     ) -> Dict:
         """
         Calcule toutes les métriques pour un run complet.
@@ -176,6 +177,7 @@ class Evaluator:
             dict 30 clés — compatible tracker.py end_child_run()
         """
         # TITLE MIT L1 — Empirical Loss : métriques calculées sur données réelles
+        # threshold_override : fourni par trainer.py holdout → threshold de la source
         assert loss_name in _VALID_LOSSES, f"loss_name doit être dans {_VALID_LOSSES}"
 
         # ── Conversion numpy ──
@@ -197,9 +199,9 @@ class Evaluator:
         else:
             auc = float(roc_auc_score(labels_np, scores_np))
 
-        # ── Décisions binaires — threshold=0.8 JAMAIS modifié ──
-        # TITLE MIT L1 — threshold=0.8 règle absolue projet
-        preds = (scores_np >= self._threshold).astype(int)
+        # ── Décisions binaires — threshold par modèle (ou source pour holdout) ──
+        threshold = threshold_override if threshold_override is not None else self._threshold
+        preds = (scores_np >= threshold).astype(int)
 
         # ── Métriques sklearn ──
         precision, recall, f1, _ = precision_recall_fscore_support(
@@ -284,7 +286,7 @@ class Evaluator:
             "near_miss_range":      near_miss_range,
             # Méta
             "loss_name":            loss_name,
-            "threshold":            self._threshold,
+            "threshold":            threshold,  # valeur réellement utilisée (peut être override holdout)
             "best_threshold_info":  best_thresh_info,
             "n_samples":            n_samples,
             "n_pos":                n_pos,

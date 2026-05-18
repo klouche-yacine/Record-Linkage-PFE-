@@ -60,7 +60,7 @@
 #     → hidden_dim : sauf vocab_type="text"
 #                    char_transformer → compatible num_heads
 #     → margin     : contrastive [0.5,2.0] / triplet [0.1,1.0]
-#     → Injecte dans trial_config._data uniquement
+#     → Injecte dans trial_config._cfg uniquement
 #
 #  [ÉTAPE 5] Helpers
 #     → _get_strategies()      : force_loss → réduit stratégies
@@ -454,53 +454,60 @@ class Tuner:
     ) -> None:
         """
         Suggère les hyperparamètres selon le modèle et la stratégie.
-        MIT L1 — Hyperparameter Tuning : TPE explore l'espace
+        MIT L1 — Hyperparameter Tuning : TPE explore l'espace depuis YAML
+        Lit tuning_search_space du YAML si présent — fallback sur defaults hardcodés.
         Injecte dans trial_config._cfg uniquement — zéro effet sur self.config
         """
-        vocab_type = self.config.get_training(model_name, "vocab_type", "char")
-        is_bilstm  = model_name in ("char_bilstm", "ngram_bilstm")
+        vocab_type     = self.config.get_training(model_name, "vocab_type", "char")
+        is_bilstm      = model_name in ("char_bilstm", "ngram_bilstm")
         is_transformer = model_name == "char_transformer"
-        is_text    = vocab_type == "text"
+        is_text        = vocab_type == "text"
+
+        # Lit tuning_search_space depuis YAML si défini — MIT L1 : config-driven
+        ss = (self.config._cfg.get("models", {})
+                              .get(model_name, {})
+                              .get("tuning_search_space", {}))
 
         # ── lr — tous les modèles ─────────────────────────────────────────────
-        # MIT L1 — Learning Rate : paramètre le plus impactant
-        lr = trial.suggest_float("lr", 1e-4, 1e-2, log=True)
+        lr_range = ss.get("lr", [1e-4, 1e-2])
+        lr = trial.suggest_float("lr", lr_range[0], lr_range[1], log=True)
         trial_config._cfg["models"][model_name]["training"]["lr"] = lr
 
         # ── dropout — sauf text ───────────────────────────────────────────────
-        # MIT L1 — Dropout : régularisation
         if not is_text:
-            dropout = trial.suggest_float("dropout", 0.1, 0.5)
+            do_range = ss.get("dropout", [0.1, 0.5])
+            dropout = trial.suggest_float("dropout", do_range[0], do_range[1])
             trial_config._cfg["models"][model_name]["training"]["dropout"] = dropout
 
         # ── batch_size ────────────────────────────────────────────────────────
-        # MIT L2 — bilstm : grad_accum×4 → batch effectif limité
-        batch_choices = [16, 32] if is_bilstm else [16, 32, 64]
+        default_batch = [16, 32] if is_bilstm else [16, 32, 64]
+        batch_choices = ss.get("batch_size", default_batch)
         batch_size = trial.suggest_categorical("batch_size", batch_choices)
         trial_config._cfg["models"][model_name]["training"]["batch_size"] = batch_size
 
         # ── hidden_dim — sauf text ────────────────────────────────────────────
-        # MIT L1 — Architecture : dimension embeddings
         if not is_text:
             if is_transformer:
                 # MIT L2 — num_heads doit diviser hidden_dim
                 num_heads  = self.config.get_training(model_name, "num_heads", 4)
-                valid_dims = [d for d in [64, 128, 256] if d % num_heads == 0]
-                if not valid_dims:
-                    valid_dims = [128]
-                hidden_dim = trial.suggest_categorical("hidden_dim", valid_dims)
+                default_dims = [d for d in [64, 128, 256] if d % num_heads == 0]
+                valid_dims = ss.get("hidden_dim", default_dims) or [128]
+                valid_dims = [d for d in valid_dims if d % num_heads == 0] or [128]
             else:
-                hidden_dim = trial.suggest_categorical("hidden_dim", [64, 128, 256])
+                valid_dims = ss.get("hidden_dim", [64, 128, 256])
+            hidden_dim = trial.suggest_categorical("hidden_dim", valid_dims)
             trial_config._cfg["models"][model_name]["training"]["hidden_dim"] = hidden_dim
 
         # ── margin — contrastive et triplet ───────────────────────────────────
         # MIT L2 — Metric Learning : margin structure l'espace embedding
         if strategy_name == "contrastive":
-            margin = trial.suggest_float("margin", 0.5, 2.0)
+            m_range = ss.get("margin_contrastive", [0.5, 2.0])
+            margin = trial.suggest_float("margin", m_range[0], m_range[1])
             trial_config._cfg["losses"]["contrastive"]["margin"] = margin
 
         elif strategy_name == "triplet":
-            margin = trial.suggest_float("margin", 0.1, 1.0)
+            m_range = ss.get("margin_triplet", [0.1, 1.0])
+            margin = trial.suggest_float("margin", m_range[0], m_range[1])
             trial_config._cfg["losses"]["triplet"]["margin"] = margin
 
 
@@ -644,22 +651,36 @@ class Tuner:
     def _build_search_space(self, strategy_name: str, model_name: str) -> dict:
         """
         Construit le dict espace de recherche pour l'affichage tracker.
-        Cohérent avec _suggest_hyperparams() — même paramètres.
+        Lit tuning_search_space du YAML si présent — cohérent avec _suggest_hyperparams().
         """
         vocab_type = self.config.get_training(model_name, "vocab_type", "char")
         is_text    = vocab_type == "text"
         is_bilstm  = model_name in ("char_bilstm", "ngram_bilstm")
 
-        space = {"lr": "[1e-4 → 1e-2] log"}
+        ss = (self.config._cfg.get("models", {})
+                              .get(model_name, {})
+                              .get("tuning_search_space", {}))
+
+        lr_range = ss.get("lr", [1e-4, 1e-2])
+        space = {"lr": f"[{lr_range[0]:.0e} → {lr_range[1]:.0e}] log"}
+
         if not is_text:
-            space["dropout"]    = "[0.1 → 0.5]"
-            space["hidden_dim"] = "[64, 128, 256]"
-        batch_choices = "[16, 32]" if is_bilstm else "[16, 32, 64]"
-        space["batch_size"] = batch_choices
+            do_range = ss.get("dropout", [0.1, 0.5])
+            space["dropout"]    = f"[{do_range[0]} → {do_range[1]}]"
+            hd = ss.get("hidden_dim", [64, 128, 256])
+            space["hidden_dim"] = str(hd)
+
+        default_batch = [16, 32] if is_bilstm else [16, 32, 64]
+        batch = ss.get("batch_size", default_batch)
+        space["batch_size"] = str(batch)
+
         if strategy_name == "contrastive":
-            space["margin"] = "[0.5 → 2.0]"
+            m = ss.get("margin_contrastive", [0.5, 2.0])
+            space["margin"] = f"[{m[0]} → {m[1]}]"
         elif strategy_name == "triplet":
-            space["margin"] = "[0.1 → 1.0]"
+            m = ss.get("margin_triplet", [0.1, 1.0])
+            space["margin"] = f"[{m[0]} → {m[1]}]"
+
         return space
 
 

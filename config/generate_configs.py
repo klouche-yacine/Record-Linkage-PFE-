@@ -53,9 +53,9 @@ REQUIRED_MODELS = [
 
 # Clés critiques identiques dans les 3 YAML
 CROSS_YAML_IDENTICAL = [
-    ("metric", "threshold"),
     ("global", "seed"),
     ("global", "device"),
+    # metric.threshold : global fallback — peut différer par dataset (restaurants=0.80, amazon=0.75)
 ]
 
 # Clés obligatoires dans chaque bloc training
@@ -65,13 +65,13 @@ REQUIRED_TRAINING_KEYS = [
     "patience_bce", "patience_contrastive", "patience_triplet",
     "gradient_clip", "warmup_epochs", "warmup_start_lr",
     "hard_negative_mining", "confidence_threshold",
-    "nan_guard", "empty_batch_skip",
+    "nan_guard", "empty_batch_skip", "threshold",
 ]
 
 # Clés spécifiques par modèle
 MODEL_SPECIFIC_KEYS = {
-    "char_cnn":         ["num_kernels", "kernel_sizes", "pool_type", "use_residual"],
-    "ngram_cnn":        ["num_kernels", "kernel_sizes", "pool_type", "use_residual"],
+    "char_cnn":         ["num_kernels", "kernel_sizes", "pool_type", "use_residual", "temperature_init"],
+    "ngram_cnn":        ["num_kernels", "kernel_sizes", "pool_type", "use_residual", "temperature_init"],
     "char_lstm":        ["num_layers", "pool_type"],
     "ngram_lstm":       ["num_layers", "pool_type"],
     "char_bilstm":      ["num_layers", "pool_type", "gradient_accumulation", "rdrop_alpha"],
@@ -221,13 +221,13 @@ def validate_models(cfg: dict, name: str, verbose: bool) -> int:
 def validate_critical_values(cfg: dict, name: str) -> int:
     errors = 0
 
-    # threshold = 0.8 obligatoire
+    # metric.threshold : présent et numérique (0.70-0.90)
     threshold = cfg.get("metric", {}).get("threshold")
-    if threshold != 0.8:
-        err(f"[{name}] metric.threshold = {threshold} → doit être 0.8")
+    if threshold is None or not isinstance(threshold, (int, float)):
+        err(f"[{name}] metric.threshold = {threshold!r} → doit être un nombre")
         errors += 1
     else:
-        ok(f"[{name}] metric.threshold = 0.8 ✓")
+        ok(f"[{name}] metric.threshold = {threshold} ✓")
 
     # seed = 42 obligatoire
     seed = cfg.get("global", {}).get("seed")

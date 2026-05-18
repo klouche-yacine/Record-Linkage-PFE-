@@ -4,7 +4,7 @@
 > **Encadrant :** —
 > **Institution :** Université d'Oran 1 Ahmed Ben Bella — Master 2 Informatique
 > **Année :** 2025–2026
-> **Version :** v2.0 · 2026-05-11
+> **Version :** v2.1 · 2026-05-18 — YAML V3 (cleaning par dataset + tuning_search_space), threshold par modèle
 
 ---
 
@@ -244,7 +244,7 @@ Phase E — Commit    : git commit + mise à jour CLAUDE.md
 ┌─────────────────────────────────────────────────────────────────┐
 │                         YAML (config/)                          │
 │     restaurants.yaml · amazon_google.yaml · dblp_acm.yaml      │
-│           threshold=0.8 · seed=42 · device=cpu                 │
+│        threshold par modèle · seed=42 · device=cpu            │
 └────────────────────────────┬────────────────────────────────────┘
                              │ Config (core/config.py)
                              │ (seul fichier qui lit les YAML)
@@ -419,10 +419,12 @@ EOS_IDX = 3   # fin séquence   (char_transformer uniquement)
 ### 7.4 Constantes globales
 
 ```python
-threshold  = 0.8                         # JAMAIS modifié — lu YAML uniquement
 seed       = 42                          # partout : torch, numpy, random, DataLoader
 composite  = 0.40×AUC + 0.40×F1 + 0.20×Recall   # pondération immuable
-device     = "cpu"
+device     = "cpu"                        # override possible : env TORCH_DEVICE=cuda
+threshold  = par modèle                   # models.{model}.training.threshold (S9)
+                                          # restaurants 0.80 · amazon 0.75 · dblp 0.75
+                                          # jamais en dur — lu YAML uniquement
 ```
 
 ---
@@ -469,7 +471,8 @@ Ratio    : pos_neg_ratio = 2.0 (plus de non-matches → déséquilibré)
 Conv     : price numérique → string avant concaténation
 Semi-hard: field = manufacturer
 Focal    : alpha=0.85 · gamma=2.0 (plus agressif sur dataset déséquilibré)
-Margin   : contrastive=0.8 (paires plus ambiguës)
+Margin   : contrastive=1.5 (séparation forte → réduit TN=0 en cross-domain)
+Cleaning : strip_html=true · min_token_length=2 (filtre balises + bruit 1-char)
 
 Rôle     : grand, bruité, hétérogène → teste la robustesse réelle
            descriptions longues, prix variables, formats différents
@@ -880,7 +883,9 @@ Pondération justifiée :
   F1     → équilibre précision et recall (critique pour jury)
   Recall → favorise la détection des matches (penalty faux-négatifs)
 
-Seuil  : threshold = 0.8 — JAMAIS modifié
+Seuil  : threshold par modèle (models.{model}.training.threshold) — lu YAML, jamais en dur
+         restaurants 0.80 · amazon 0.75 · dblp 0.75 (char_transformer monte à 0.85)
+         holdout : evaluator applique le threshold de la SOURCE (threshold_override)
 ```
 
 ### 13.2 Seuils de performance par dataset
@@ -909,10 +914,10 @@ COLLAPSE  → F1 < 0.1 OU AUC < 0.55  (détecté en priorité)
     # Performance
     "composite": float,         # métrique principale
     "auc": float,               # Area Under ROC Curve
-    "f1": float,                # F1-score à threshold=0.8
-    "recall": float,            # Recall à threshold=0.8
-    "precision": float,         # Precision à threshold=0.8
-    "accuracy": float,          # Accuracy à threshold=0.8
+    "f1": float,                # F1-score au threshold du modèle
+    "recall": float,            # Recall au threshold du modèle
+    "precision": float,         # Precision au threshold du modèle
+    "accuracy": float,          # Accuracy au threshold du modèle
     "average_precision": float, # AUC-PR
 
     # Matrice de confusion
@@ -936,7 +941,7 @@ COLLAPSE  → F1 < 0.1 OU AUC < 0.55  (détecté en priorité)
 
     # Méta
     "loss_name": str,
-    "threshold": float,         # toujours 0.8
+    "threshold": float,         # threshold réellement utilisé (par modèle, ou source en holdout)
     "best_threshold_info": dict,# informatif seulement
     "n_samples": int,
     "n_pos": int,
@@ -1019,19 +1024,29 @@ Optuna TPE   → apprend quels hyperparamètres explorer
 
 ### 15.3 Espace de recherche
 
-```python
-lr         : log-uniform [1e-4, 1e-2]
-dropout    : uniform     [0.1, 0.5]
-batch_size : categorical [16, 32, 64]
-hidden_dim : categorical [64, 128, 256]
-margin     : uniform     [0.1, 0.9]  (contrastive/triplet)
+Depuis S9, l'espace de recherche vit dans le YAML (`models.{model}.tuning_search_space`) —
+`tuner.py` le lit par modèle, plus aucun range en dur. Fallback sur les défauts si absent.
+Les bornes sont adaptées au dataset (ex. `batch_size` restaurants `[8,16,32]` / amazon `[32,64,128]`).
+
+```yaml
+# models.char_cnn.tuning_search_space (restaurants.yaml)
+lr:                 [1.0e-4, 1.0e-2]   # log-uniform
+dropout:            [0.1, 0.5]         # uniform
+batch_size:         [8, 16, 32]        # categorical — adapté à la taille du dataset
+hidden_dim:         [64, 128, 256]     # categorical
+margin_contrastive: [0.5, 2.0]         # uniform — stratégie contrastive
+margin_triplet:     [0.1, 1.0]         # uniform — stratégie triplet
 ```
+
+Le résultat de chaque run Optuna remplit `models.{model}.tuning_best` (structuré en
+champs `null` tant que non tuné, 3 stratégies : `bce_focal`, `contrastive`, `triplet`).
 
 ### 15.4 Paramètres JAMAIS modifiés par Optuna
 
 ```
 threshold, seed, device, num_workers
 focal_alpha, focal_gamma  (fixés par dataset dans YAML)
+cleaning flags            (normalize_phone, strip_html, min_token_length — par dataset)
 ```
 
 ### 15.5 Résultats sauvegardés

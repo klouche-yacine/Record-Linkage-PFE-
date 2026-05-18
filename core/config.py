@@ -7,7 +7,7 @@
 #  Utilisé par: core/preprocessor.py, core/dataset.py, core/losses.py,
 #               core/trainer.py, core/evaluator.py, core/tracker.py,
 #               models/*.py, viz/plots.py
-#  MIT L1     : seed=42, threshold=0.8, Confidence Score,
+#  MIT L1     : seed=42, threshold par modèle, Confidence Score,
 #               Empirical Loss, Early Stopping, Dropout, Weight Decay
 #  MIT L2     : PAD mask, Contrastive, Triplet, Hard Mining, R-Drop,
 #               Gradient Clipping, Gradient Accumulation, Warmup,
@@ -167,13 +167,19 @@ class Config:
                 hint="MIT L1 : seed=42 → reproductibilité totale"
             )
 
-        # threshold = 0.8 obligatoire
+        # metric.threshold présent et numérique
         threshold = self._cfg.get("metric", {}).get("threshold")
-        if threshold != 0.8:
+        if threshold is None:
             raise ConfigError(
-                f"metric.threshold = {threshold} → doit être 0.8",
+                "metric.threshold absent",
                 yaml_file=str(self._yaml_path),
-                hint="threshold = seule valeur fixe — ne pas modifier"
+                hint="Ajouter metric.threshold (ex: 0.8) dans le YAML"
+            )
+        if not isinstance(threshold, (int, float)):
+            raise ConfigError(
+                f"metric.threshold = {threshold!r} → doit être un nombre",
+                yaml_file=str(self._yaml_path),
+                hint="Valeurs typiques : 0.75, 0.80, 0.85"
             )
 
     def _resolve_dot(self, data: dict, key: str, default: Any = None) -> Any:
@@ -214,8 +220,8 @@ class Config:
 
     @property
     def device(self) -> str:
-        """'cpu' | 'cuda'"""
-        return self._cfg["global"]["device"]
+        """'cpu' | 'cuda' — env var TORCH_DEVICE override le YAML (multi-machine)"""
+        return os.getenv("TORCH_DEVICE", self._cfg["global"]["device"])
 
     # ──────────────────────────────────────────────────────────────────────────
     # LECTURE GÉNÉRIQUE

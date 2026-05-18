@@ -18,7 +18,7 @@
 # ──────────────────────────────────────────────────────────────────────────────
 global:
   seed: 42
-  device: cpu
+  device: cpu              # Mac M1 : cpu | Dell NVIDIA : override via TORCH_DEVICE=cuda
   num_workers: 4
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -72,6 +72,11 @@ preprocessor:
     clear_on_start: false
     clear_on_vocab_change: true
     cache_format: pt
+  cleaning:
+    # MIT L1 : nettoyage spécifique au contenu textuel du dataset
+    normalize_phone:  true   # "(800) 555-1234" → "8005551234" — tel/adresses restaurants
+    strip_html:       false  # texte brut, pas de balises HTML
+    min_token_length: 1      # garde les initiales et numéros courts
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 4 — LOSSES
@@ -119,6 +124,7 @@ training_defaults:
   empty_batch_skip:        true
   optuna_catch_exceptions: true
   mlflow_silent_fail:      true
+  threshold:               0.80   # fallback global — overridden par models.{model}.training.threshold
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 6 — METRIC
@@ -129,7 +135,7 @@ metric:
     auc:    0.40
     f1:     0.40
     recall: 0.20
-  threshold: 0.8              # SEULE VALEUR FIXE — jamais modifiée
+  threshold: 0.8              # global fallback — overridden par models.{model}.training.threshold
   confidence:
     low:  0.20                # |score - 0.5| < 0.20 → incertain
     high: 0.80                # score > 0.80 ou < 0.20 → confiant
@@ -199,7 +205,6 @@ tuning:
   timeout_triplet:     150
   force_loss:       null
   immutable_params:
-    - threshold
     - seed
     - device
     - num_workers
@@ -367,10 +372,26 @@ models:
       use_bos_eos:        false
       temperature_init: 2.0    # v2 : 5.0 → 2.0 (moins de FP cross-domain)
       use_deep_mlp:     true   # deep residual MLP (vocab→2h→h→h + skip) vs 2 couches
+      threshold:        0.80   # restaurants équilibré → seuil standard
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      batch_size: [8, 16, 32]         # restaurants : petit dataset
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning
+      margin_triplet:     [0.1, 1.0]
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        batch_size: null
+      contrastive:
+        lr:         null
+        batch_size: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        batch_size: null
+        margin:     null
 
   # ── [2] CHAR CNN ─────────────────────────────────────────────────────────────
   # MIT L1+L2 : Conv1D, BatchNorm, MaxPool, mix_pool, use_residual
@@ -383,7 +404,7 @@ models:
       kernel_sizes: [2, 3, 4, 5]
       pool_type:    mix_pool
       use_residual: true
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           1.0e-3
       batch_size:   32
       weight_decay: 1.0e-5
@@ -394,7 +415,7 @@ models:
       patience_contrastive: 20
       patience_triplet:     10
       scheduler:          null
-      warmup_epochs:      3
+      warmup_epochs:      2  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -402,10 +423,35 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      temperature_init:   2.0  # [S9] manquait — identique à tfidf, clamp [0.1,5]
+      threshold:          0.75 # CNN char : représentation compacte → seuil plus permissif
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [3] NGRAM CNN ────────────────────────────────────────────────────────────
   # MIT L1+L2 : idem char_cnn + vocab n-gram
@@ -418,7 +464,8 @@ models:
       kernel_sizes: [2, 3, 4, 5]
       pool_type:    mix_pool
       use_residual: true
-      dropout:      0.3
+      temperature_init: 2.0  # MIT L1 : temperature scaling sigmoid(t×cosine) — clone char_cnn
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           1.0e-3
       batch_size:   32
       weight_decay: 1.0e-5
@@ -429,7 +476,7 @@ models:
       patience_contrastive: 20
       patience_triplet:     10
       scheduler:          null
-      warmup_epochs:      3
+      warmup_epochs:      2  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -437,10 +484,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.75 # ngram CNN : idem char_cnn — seuil permissif
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [4] CHAR LSTM ────────────────────────────────────────────────────────────
   # MIT L2 : BPTT, PAD mask, CosineAnnealing, Gradient Clipping
@@ -451,7 +522,7 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           1.0e-3
       batch_size:   32
       weight_decay: 1.0e-5
@@ -464,7 +535,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -472,10 +543,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.80 # LSTM char : séquentiel + PAD mask → seuil standard
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [5] NGRAM LSTM ───────────────────────────────────────────────────────────
   # MIT L2 : idem char_lstm + vocab n-gram
@@ -486,7 +581,7 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           1.0e-3
       batch_size:   32
       weight_decay: 1.0e-5
@@ -499,7 +594,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -507,10 +602,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.80 # ngram LSTM : idem char_lstm
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [6] CHAR BILSTM ──────────────────────────────────────────────────────────
   # MIT L2 : BiLSTM, R-Drop KL, Gradient Accumulation ×4
@@ -521,7 +640,7 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           5.0e-4
       batch_size:   16
       gradient_accumulation: 4  # batch effectif = 16×4 = 64
@@ -536,7 +655,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-7
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -544,10 +663,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.80 # BiLSTM char + R-Drop → régularisé → seuil standard
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16]              # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [7] NGRAM BILSTM ─────────────────────────────────────────────────────────
   # MIT L2 : idem char_bilstm + vocab n-gram
@@ -558,7 +701,7 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           5.0e-4
       batch_size:   16
       gradient_accumulation: 4
@@ -573,7 +716,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-7
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -581,10 +724,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.80 # ngram BiLSTM : idem char_bilstm
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16]              # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [8] NGRAM RNN (GRU) ──────────────────────────────────────────────────────
   # MIT L2 : GRU, variant léger LSTM, compromis efficacité/performance
@@ -596,7 +763,7 @@ models:
       num_layers:   2
       rnn_type:     gru
       pool_type:    concat_mean_max
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           1.0e-3
       batch_size:   32
       weight_decay: 1.0e-5
@@ -609,7 +776,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -617,10 +784,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.80 # GRU léger → seuil standard
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [9] RNN ATTENTION ────────────────────────────────────────────────────────
   # MIT L2 : BiLSTM + Self-Attention QKV, Hard Negative Mining activé
@@ -632,7 +823,7 @@ models:
       num_layers:   2
       num_heads:    4
       pool_type:    attention
-      dropout:      0.3
+      dropout:      0.4  # restaurants : petit dataset, régularisation forte
       lr:           5.0e-4
       batch_size:   32
       weight_decay: 1.0e-5
@@ -645,7 +836,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      3  # restaurants : petit dataset, warmup court
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: true
@@ -654,10 +845,34 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.85 # Attention + HNM → représentation précise → seuil élevé
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      dropout:    [0.1, 0.5]          # MIT L1 : régularisation
+      batch_size: [8, 16, 32]          # restaurants : petit dataset
+      hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
+      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [10] CHAR TRANSFORMER ────────────────────────────────────────────────────
   # MIT L2 : Multi-Head Attention, Positional Encoding, BOS/EOS, Warmup long
@@ -671,7 +886,7 @@ models:
       dim_feedforward: 256
       pool_type:       cls_token
       use_bos_eos:     true
-      dropout:         0.3
+      dropout:         0.4  # restaurants : petit dataset, régularisation forte
       lr:              3.0e-4
       batch_size:      16
       weight_decay:    1.0e-4
@@ -692,10 +907,34 @@ models:
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
+      threshold:          0.85 # Transformer + HNM → meilleure précision → seuil élevé
+    tuning_search_space:
+      # MIT L2 : hidden_dim ∈ [64,128,256] tous divisibles par num_heads=4
+      lr:         [1.0e-4, 1.0e-2]
+      dropout:    [0.1, 0.5]
+      batch_size: [16, 32, 64]
+      hidden_dim: [64, 128, 256]      # 64%4=0, 128%4=0, 256%4=0 ✅
+      margin_contrastive: [0.5, 2.0]
+      margin_triplet:     [0.1, 1.0]
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        dropout:    null   # MIT L1 : régularisation optimale
+        batch_size: null
+        hidden_dim: null   # MIT L1 : capacité optimale
+      contrastive:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        dropout:    null
+        batch_size: null
+        hidden_dim: null
+        margin:     null
 
   # ── [11] CHAR PHONETIC ───────────────────────────────────────────────────────
   # MIT L1 : Soundex/Metaphone, features symboliques vs neural
@@ -724,7 +963,23 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
+      threshold:          0.75 # Phonétique → matching approximatif → seuil permissif
+    tuning_search_space:
+      # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
+      lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
+      batch_size: [8, 16, 32]         # restaurants : petit dataset
+      margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning
+      margin_triplet:     [0.1, 1.0]
     tuning_best:
-      bce_focal:   {}
-      contrastive: {}
-      triplet:     {}
+      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      bce_focal:
+        lr:         null   # meilleur lr trouvé par TPE
+        batch_size: null
+      contrastive:
+        lr:         null
+        batch_size: null
+        margin:     null   # MIT L2 : meilleure marge métrique
+      triplet:
+        lr:         null
+        batch_size: null
+        margin:     null
