@@ -30,13 +30,31 @@ sys.path.insert(0, str(_ROOT))
 from core.config import Config
 from core.trainer import Trainer
 
-# ── Registry des modèles implémentés — à étendre à chaque nouveau modèle ──────
-import models.tfidf as _m_tfidf
-import models.char_cnn as _m_char_cnn
+# ── Registry des modèles implémentés — 11/11 modèles ─────────────────────────
+import models.tfidf           as _m_tfidf
+import models.char_cnn        as _m_char_cnn
+import models.ngram_cnn       as _m_ngram_cnn
+import models.char_lstm       as _m_char_lstm
+import models.ngram_lstm      as _m_ngram_lstm
+import models.char_bilstm     as _m_char_bilstm
+import models.ngram_bilstm    as _m_ngram_bilstm
+import models.ngram_rnn       as _m_ngram_rnn
+import models.rnn_attention   as _m_rnn_attention
+import models.char_transformer as _m_char_transformer
+import models.char_phonetic   as _m_char_phonetic
 
 MODELS = {
-    "tfidf":    (_m_tfidf.build_model,    "config/restaurants.yaml"),
-    "char_cnn": (_m_char_cnn.build_model, "config/restaurants.yaml"),
+    "tfidf":            (_m_tfidf.build_model,            "config/restaurants.yaml"),
+    "char_cnn":         (_m_char_cnn.build_model,         "config/restaurants.yaml"),
+    "ngram_cnn":        (_m_ngram_cnn.build_model,        "config/restaurants.yaml"),
+    "char_lstm":        (_m_char_lstm.build_model,        "config/restaurants.yaml"),
+    "ngram_lstm":       (_m_ngram_lstm.build_model,       "config/restaurants.yaml"),
+    "char_bilstm":      (_m_char_bilstm.build_model,      "config/restaurants.yaml"),
+    "ngram_bilstm":     (_m_ngram_bilstm.build_model,     "config/restaurants.yaml"),
+    "ngram_rnn":        (_m_ngram_rnn.build_model,        "config/restaurants.yaml"),
+    "rnn_attention":    (_m_rnn_attention.build_model,    "config/restaurants.yaml"),
+    "char_transformer": (_m_char_transformer.build_model, "config/restaurants.yaml"),
+    "char_phonetic":    (_m_char_phonetic.build_model,    "config/restaurants.yaml"),
 }
 
 # ── Paramètres du smoke run ──────────────────────────────────────────────────
