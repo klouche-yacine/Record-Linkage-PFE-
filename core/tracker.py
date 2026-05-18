@@ -50,8 +50,10 @@ import os
 import sys
 sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
 
+import builtins
 import logging
 import json
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -87,6 +89,8 @@ _VALID_SOURCES = ("normal", "tuned")
 _BAR_WIDTH  = 20
 _BAR_FULL   = "█"
 _BAR_EMPTY  = "░"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mKGJ]")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -158,6 +162,7 @@ class Tracker:
         self._loss_index          = 0
 
         # E3 — fichier log dédié par loss (handle ouvert entre start/end_child_run)
+        self._console_log_fh:     Optional[object] = None  # miroir terminal complet
         self._loss_log_fh:        Optional[object] = None
         self._loss_jsonl_fh:      Optional[object] = None   # JSON Lines séparé → viz/plots.py
 
@@ -225,21 +230,33 @@ class Tracker:
     def info(self, msg: str) -> None:
         """Log INFO — vert console si colorama."""
         if _COLORAMA:
-            print(Fore.GREEN + f"[INFO]  {msg}")
+            self._tee(Fore.GREEN + f"[INFO]  {msg}")
         self._logger.info(msg)
 
     def warning(self, msg: str) -> None:
         """Log WARNING — jaune console si colorama."""
         if _COLORAMA:
-            print(Fore.YELLOW + f"[WARN]  {msg}")
+            self._tee(Fore.YELLOW + f"[WARN]  {msg}")
         self._logger.warning(msg)
 
     def error(self, msg: str) -> None:
         """Log ERROR — rouge console si colorama."""
         if _COLORAMA:
-            print(Fore.RED + f"[ERROR] {msg}")
+            self._tee(Fore.RED + f"[ERROR] {msg}")
         self._logger.error(msg)
 
+    def _tee(self, *args, **kwargs) -> None:
+        """self._tee() + miroir dans terminal_{model}_{mode}.log (sans codes ANSI)."""
+        builtins.print(*args, **kwargs)
+        if self._console_log_fh is not None:
+            text = kwargs.get("sep", " ").join(str(a) for a in args)
+            end  = kwargs.get("end", "\n")
+            clean = _ANSI_RE.sub("", text)
+            try:
+                self._console_log_fh.write(clean + end)
+                self._console_log_fh.flush()
+            except Exception:
+                pass
 
     # ── Parent Run ────────────────────────────────────────────────────────────
 
@@ -254,6 +271,18 @@ class Tracker:
         # E11 — timer global + affichage START
         # [C-fix I9] epochs_focal n'existe pas dans YAML → utiliser bce/contrastive/triplet
         self._global_start = time.time()
+
+        # Ouvre le miroir terminal (tout ce qui est printé ↔ sauvegardé)
+        try:
+            _console_dir = Path(self._cfg.get(
+                "results", f"{self._mode}_dir",
+                default=f"results/{self._dataset}/{self._mode}"
+            )).parent
+            _console_dir.mkdir(parents=True, exist_ok=True)
+            _console_path = _console_dir / f"terminal_{self._model_name}_{self._mode}.log"
+            self._console_log_fh = open(_console_path, "w", encoding="utf-8")
+        except Exception as _e:
+            self._console_log_fh = None
         _epoch_keys = {"bce": "epochs_bce", "focal": "epochs_bce",
                        "contrastive": "epochs_contrastive", "triplet": "epochs_triplet"}
         n_epochs = sum(
@@ -261,15 +290,15 @@ class Tracker:
             for l in _VALID_LOSSES
         )
         if _COLORAMA:
-            print(Fore.CYAN + Style.BRIGHT + "\n" + _SEP_THICK)
-            print(f"  🚀 START — {self._model_name} | {self._dataset} | {self._mode}")
-            print(f"  4 losses × ~{n_epochs} epochs total")
-            print(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
-            print(_SEP_THICK + Style.RESET_ALL)
+            self._tee(Fore.CYAN + Style.BRIGHT + "\n" + _SEP_THICK)
+            self._tee(f"  🚀 START — {self._model_name} | {self._dataset} | {self._mode}")
+            self._tee(f"  4 losses × ~{n_epochs} epochs total")
+            self._tee(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
+            self._tee(_SEP_THICK + Style.RESET_ALL)
         else:
-            print(f"\n{'='*64}")
-            print(f"  START — {self._model_name} | {self._dataset} | {self._mode}")
-            print(f"{'='*64}")
+            self._tee(f"\n{'='*64}")
+            self._tee(f"  START — {self._model_name} | {self._dataset} | {self._mode}")
+            self._tee(f"{'='*64}")
         self._logger.info(
             f"START {self._model_name}|{self._dataset}|{self._mode} "
             f"→ {datetime.now().strftime('%H:%M:%S')}"
@@ -292,6 +321,12 @@ class Tracker:
         """Ferme le parent run MLflow proprement."""
         mlflow.end_run()
         self.info(f"Parent run terminé : {self._model_name}")
+        if self._console_log_fh is not None:
+            try:
+                self._console_log_fh.close()
+            except Exception:
+                pass
+            self._console_log_fh = None
 
         # E11 — temps total + DONE
         elapsed = time.time() - self._global_start if self._global_start else 0.0
@@ -307,17 +342,17 @@ class Tracker:
         ) if self._all_results else "N/A"
 
         if _COLORAMA:
-            print(Fore.GREEN + Style.BRIGHT + "\n" + _SEP_THICK)
-            print(f"  ✅ DONE — {self._model_name} | {self._dataset} | {self._mode}")
-            print(f"  Temps total  : {self._format_time(elapsed)}")
-            print(f"  Best loss    : {best_loss}  composite={best_comp:.4f}")
-            print(f"  Decision     : {decision}")
-            print(_SEP_THICK + Style.RESET_ALL)
+            self._tee(Fore.GREEN + Style.BRIGHT + "\n" + _SEP_THICK)
+            self._tee(f"  ✅ DONE — {self._model_name} | {self._dataset} | {self._mode}")
+            self._tee(f"  Temps total  : {self._format_time(elapsed)}")
+            self._tee(f"  Best loss    : {best_loss}  composite={best_comp:.4f}")
+            self._tee(f"  Decision     : {decision}")
+            self._tee(_SEP_THICK + Style.RESET_ALL)
         else:
-            print(f"\n{'='*64}")
-            print(f"  DONE — {self._model_name} | Temps: {self._format_time(elapsed)}")
-            print(f"  Best: {best_loss} composite={best_comp:.4f}")
-            print(f"{'='*64}")
+            self._tee(f"\n{'='*64}")
+            self._tee(f"  DONE — {self._model_name} | Temps: {self._format_time(elapsed)}")
+            self._tee(f"  Best: {best_loss} composite={best_comp:.4f}")
+            self._tee(f"{'='*64}")
         self._logger.info(
             f"DONE {self._model_name} → total={self._format_time(elapsed)} "
             f"best={best_loss} composite={best_comp:.4f}"
@@ -386,7 +421,7 @@ class Tracker:
         elapsed_loss = time.time() - self._loss_start if self._loss_start else 0.0
         name = loss_name or self._current_loss or ""
         if _COLORAMA:
-            print(
+            self._tee(
                 Fore.YELLOW
                 + f"  ── {name} ✅ ──  "
                 + f"{self._format_time(elapsed_loss)}  "
@@ -685,35 +720,35 @@ class Tracker:
             gc  = Fore.GREEN if abs(gap) < 0.10 else Fore.YELLOW
             sc  = Fore.GREEN if stat == "GOOD" else (Fore.RED if stat == "COLLAPSE" else Fore.YELLOW)
             cc  = Fore.GREEN if comp >= 0.85 else (Fore.YELLOW if comp >= 0.75 else Fore.RED)
-            print(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
-            print(Fore.WHITE + f"     📊 Métriques test (données jamais vues pendant training)")
-            print(cc    + f"     composite={comp:.4f}  {decision_loss}" + Fore.WHITE
+            self._tee(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
+            self._tee(Fore.WHITE + f"     📊 Métriques test (données jamais vues pendant training)")
+            self._tee(cc    + f"     composite={comp:.4f}  {decision_loss}" + Fore.WHITE
                         + f"   ← 0.40×AUC + 0.40×F1 + 0.20×Recall")
-            print(Fore.WHITE + f"     auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}"
+            self._tee(Fore.WHITE + f"     auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}"
                               + f"  precision={prec:.4f}  accuracy={acc:.4f}")
-            print(Fore.WHITE + f"     🎯 TP={tp}  TN={tn}  FP={fp}  FN={fn}"
+            self._tee(Fore.WHITE + f"     🎯 TP={tp}  TN={tn}  FP={fp}  FN={fn}"
                               + f"  (pos={n_pos}, neg={n_neg})")
             if n_near > 0:
-                print(Fore.YELLOW + f"     ⚡ Near-miss={n_near}  {near_r}" + Fore.WHITE
+                self._tee(Fore.YELLOW + f"     ⚡ Near-miss={n_near}  {near_r}" + Fore.WHITE
                                   + f"  ← zone [0.75,0.85] à améliorer")
-            print(gc + f"     gap={gap:.4f}  {gap_explain}" + Fore.WHITE)
-            print(sc + f"     status={stat}  best_epoch={best}  convergence={speed}" + Fore.WHITE)
+            self._tee(gc + f"     gap={gap:.4f}  {gap_explain}" + Fore.WHITE)
+            self._tee(sc + f"     status={stat}  best_epoch={best}  convergence={speed}" + Fore.WHITE)
             if delta is not None:
                 dc = Fore.GREEN if delta >= -0.05 else (Fore.YELLOW if delta >= -0.15 else Fore.RED)
-                print(dc + f"     delta_généralisation={delta:+.4f}"
+                self._tee(dc + f"     delta_généralisation={delta:+.4f}"
                           + f"  {'✅ excellent' if delta >= -0.05 else ('⚠ acceptable' if delta >= -0.15 else '❌ sur-apprentissage')}"
                           + Style.RESET_ALL)
-            print(Style.RESET_ALL)
+            self._tee(Style.RESET_ALL)
         else:
-            print(f"\nSUMMARY {loss_name}:")
-            print(f"  composite={comp:.4f} {decision_loss}  (0.40×AUC + 0.40×F1 + 0.20×Recall)")
-            print(f"  auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
-            print(f"  TP={tp}  TN={tn}  FP={fp}  FN={fn}  (pos={n_pos}, neg={n_neg})")
+            self._tee(f"\nSUMMARY {loss_name}:")
+            self._tee(f"  composite={comp:.4f} {decision_loss}  (0.40×AUC + 0.40×F1 + 0.20×Recall)")
+            self._tee(f"  auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
+            self._tee(f"  TP={tp}  TN={tn}  FP={fp}  FN={fn}  (pos={n_pos}, neg={n_neg})")
             if n_near > 0:
-                print(f"  near_miss={n_near}  {near_r}")
-            print(f"  gap={gap:.4f} {gap_explain}  status={stat}  best_epoch={best}  convergence={speed}")
+                self._tee(f"  near_miss={n_near}  {near_r}")
+            self._tee(f"  gap={gap:.4f} {gap_explain}  status={stat}  best_epoch={best}  convergence={speed}")
             if delta is not None:
-                print(f"  delta_generalisation={delta:+.4f}")
+                self._tee(f"  delta_generalisation={delta:+.4f}")
         self._logger.info(
             f"SUMMARY {loss_name}: composite={comp:.4f} {decision_loss} | "
             f"auc={auc:.4f} f1={f1:.4f} recall={recall:.4f} precision={prec:.4f} | "
@@ -817,12 +852,12 @@ class Tracker:
                 + f"  ETA:{self._format_time(eta)}"
                 + Style.RESET_ALL
             )
-            print(line, end="\r", flush=True)
+            self._tee(line, end="\r", flush=True)
             if epoch == epoch_max or is_best:
-                print()
+                self._tee()
         else:
             if epoch % 10 == 0 or is_best:
-                print(
+                self._tee(
                     f"  [{self._current_loss}] E{epoch}/{epoch_max} "
                     f"{pct}% comp={comp:.4f} auc={auc:.4f} rec={rec:.4f} f1={f1:.4f} "
                     f"prec={prec:.4f} acc={acc:.4f} "
@@ -858,12 +893,12 @@ class Tracker:
                 + f"  ETA:{self._format_time(eta)}"
                 + Style.RESET_ALL
             )
-            print(line, end="\r", flush=True)
+            self._tee(line, end="\r", flush=True)
             if batch == batch_max:
-                print()
+                self._tee()
         else:
             if batch == batch_max:
-                print(
+                self._tee(
                     f"  Epoch {epoch}/{epoch_max} Batch {batch}/{batch_max} "
                     f"loss={loss_val:.4f}"
                 )
@@ -883,17 +918,17 @@ class Tracker:
         self._optuna_trials_log = []
 
         if _COLORAMA:
-            print(Fore.MAGENTA + Style.BRIGHT + "\n" + _SEP_THICK)
-            print(f"  🔍 OPTUNA — {self._model_name} | {strategy} | {n_trials} trials | timeout={timeout}s")
-            print(f"  Espace de recherche :")
+            self._tee(Fore.MAGENTA + Style.BRIGHT + "\n" + _SEP_THICK)
+            self._tee(f"  🔍 OPTUNA — {self._model_name} | {strategy} | {n_trials} trials | timeout={timeout}s")
+            self._tee(f"  Espace de recherche :")
             for param, bounds in search_space.items():
-                print(f"    {param:<14}: {bounds}")
-            print(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
-            print(_SEP_THICK + Style.RESET_ALL)
+                self._tee(f"    {param:<14}: {bounds}")
+            self._tee(f"  Démarré : {datetime.now().strftime('%H:%M:%S')}")
+            self._tee(_SEP_THICK + Style.RESET_ALL)
         else:
-            print(f"\nOPTUNA — {self._model_name} | {strategy} | {n_trials} trials")
+            self._tee(f"\nOPTUNA — {self._model_name} | {strategy} | {n_trials} trials")
             for param, bounds in search_space.items():
-                print(f"  {param}: {bounds}")
+                self._tee(f"  {param}: {bounds}")
 
         self._logger.info(
             f"OPTUNA START {self._model_name}|{strategy} "
@@ -930,8 +965,8 @@ class Tracker:
                 + f"  ETA:{self._format_time(eta)}"
                 + Style.RESET_ALL
             )
-            print(line, end="\r", flush=True)
-            print()
+            self._tee(line, end="\r", flush=True)
+            self._tee()
 
         comp      = metrics.get("composite", 0)
         auc       = metrics.get("auc", 0)
@@ -946,19 +981,19 @@ class Tracker:
 
         if is_best:
             if _COLORAMA:
-                print(Fore.GREEN + Style.BRIGHT
+                self._tee(Fore.GREEN + Style.BRIGHT
                       + f"  ┌─ Trial {trial_n:>3} ── ★ NEW BEST ─────────────────────────────┐")
-                print(f"  │  composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}  precision={precision:.4f}  │")
-                print(f"  │  lr={lr:.5f}  hidden_dim={hd}  dropout={dr:.2f}  batch={bs}      │")
-                print(f"  │  Status: {status:<8}  gap={gap:.4f}                              │")
-                print("  └─────────────────────────────────────────────────────────────┘"
+                self._tee(f"  │  composite={comp:.4f}  auc={auc:.4f}  f1={f1:.4f}  precision={precision:.4f}  │")
+                self._tee(f"  │  lr={lr:.5f}  hidden_dim={hd}  dropout={dr:.2f}  batch={bs}      │")
+                self._tee(f"  │  Status: {status:<8}  gap={gap:.4f}                              │")
+                self._tee("  └─────────────────────────────────────────────────────────────┘"
                       + Style.RESET_ALL)
             else:
-                print(f"  ★ Trial {trial_n} NEW BEST composite={comp:.4f} "
+                self._tee(f"  ★ Trial {trial_n} NEW BEST composite={comp:.4f} "
                       f"lr={lr:.5f} hidden={hd} drop={dr:.2f} batch={bs}")
         else:
             if _COLORAMA:
-                print(
+                self._tee(
                     Fore.WHITE
                     + f"  ── Trial {trial_n:>3}  composite={comp:.4f}  "
                     + f"lr={lr:.5f}  hidden={hd}  drop={dr:.2f}  batch={bs}  "
@@ -966,7 +1001,7 @@ class Tracker:
                     + Style.RESET_ALL
                 )
             else:
-                print(f"  Trial {trial_n} composite={comp:.4f} "
+                self._tee(f"  Trial {trial_n} composite={comp:.4f} "
                       f"lr={lr:.5f} hidden={hd} (best={best_so_far:.4f})")
 
         self._optuna_trials_log.append({
@@ -1024,52 +1059,52 @@ class Tracker:
             B = Style.BRIGHT
             Y = Fore.YELLOW
 
-            print(M + B + "\n" + _SEP_THICK)
-            print(f"  ✅ OPTUNA DONE — {self._model_name} | {strategy}")
-            print(f"  Trials : {n_trials}  |  Pruned : {n_pruned}  |  Durée : {self._format_time(elapsed)}")
-            print("  " + "═"*60)
-            print(G + B + f"  🏆 BEST TRIAL — #{best_n}")
-            print(W + f"     composite  = {best_comp:.4f}")
-            print(f"     auc        = {best_trial.get('auc', 0):.4f}")
-            print(f"     f1         = {best_trial.get('f1', 0):.4f}")
-            print(f"     precision  = {best_trial.get('precision', 0):.4f}")
-            print(f"     recall     = {best_trial.get('recall', 0):.4f}")
-            print(f"     accuracy   = {best_trial.get('accuracy', 0):.4f}")
+            self._tee(M + B + "\n" + _SEP_THICK)
+            self._tee(f"  ✅ OPTUNA DONE — {self._model_name} | {strategy}")
+            self._tee(f"  Trials : {n_trials}  |  Pruned : {n_pruned}  |  Durée : {self._format_time(elapsed)}")
+            self._tee("  " + "═"*60)
+            self._tee(G + B + f"  🏆 BEST TRIAL — #{best_n}")
+            self._tee(W + f"     composite  = {best_comp:.4f}")
+            self._tee(f"     auc        = {best_trial.get('auc', 0):.4f}")
+            self._tee(f"     f1         = {best_trial.get('f1', 0):.4f}")
+            self._tee(f"     precision  = {best_trial.get('precision', 0):.4f}")
+            self._tee(f"     recall     = {best_trial.get('recall', 0):.4f}")
+            self._tee(f"     accuracy   = {best_trial.get('accuracy', 0):.4f}")
             g  = best_trial.get("gap", 0)
             gc = Fore.GREEN if g < 0.10 else Fore.YELLOW
-            print(gc + f"     gap        = {g:.4f}  {'✅ GOOD' if g < 0.10 else '⚠️ OVERFIT'}" + W)
-            print(W + "  " + "─"*60)
-            print(G + "  🔧 BEST HYPERPARAMÈTRES :")
+            self._tee(gc + f"     gap        = {g:.4f}  {'✅ GOOD' if g < 0.10 else '⚠️ OVERFIT'}" + W)
+            self._tee(W + "  " + "─"*60)
+            self._tee(G + "  🔧 BEST HYPERPARAMÈTRES :")
             for k, v in best_params.items():
-                print(W + f"     {k:<14} = {v}")
-            print(W + "  " + "─"*60)
-            print(Y + "  📊 TOP 5 TRIALS :")
+                self._tee(W + f"     {k:<14} = {v}")
+            self._tee(W + "  " + "─"*60)
+            self._tee(Y + "  📊 TOP 5 TRIALS :")
             for t in top5:
                 p = t["params"]
-                print(W + f"     #{t['trial_n']:<3}  composite={t['composite']:.4f}"
+                self._tee(W + f"     #{t['trial_n']:<3}  composite={t['composite']:.4f}"
                       f"  lr={p.get('lr', 0):.5f}"
                       f"  hidden={p.get('hidden_dim', 0)}"
                       f"  drop={p.get('dropout', 0):.2f}"
                       f"  batch={p.get('batch_size', 0)}")
             if worst:
-                print(W + "  " + "─"*60)
-                print(Fore.RED + f"  📉 PIRE TRIAL : #{worst['trial_n']}"
+                self._tee(W + "  " + "─"*60)
+                self._tee(Fore.RED + f"  📉 PIRE TRIAL : #{worst['trial_n']}"
                       f"  composite={worst['composite']:.4f}" + W)
             if importance:
-                print(W + "  " + "─"*60)
-                print(Y + "  💡 IMPORTANCE HYPERPARAMÈTRES (fANOVA) :")
+                self._tee(W + "  " + "─"*60)
+                self._tee(Y + "  💡 IMPORTANCE HYPERPARAMÈTRES (fANOVA) :")
                 max_imp = max(importance.values()) if importance else 1
                 for k, v in sorted(importance.items(), key=lambda x: -x[1]):
                     filled = int(v / max_imp * _BAR_WIDTH)
                     bar = _BAR_FULL * filled + _BAR_EMPTY * (_BAR_WIDTH - filled)
-                    print(W + f"     {k:<14} {bar}  {int(v*100)}%")
-            print(M + _SEP_THICK + R)
+                    self._tee(W + f"     {k:<14} {bar}  {int(v*100)}%")
+            self._tee(M + _SEP_THICK + R)
         else:
-            print(f"\nOPTUNA DONE — {self._model_name} | {strategy}")
-            print(f"Durée: {self._format_time(elapsed)} | Trials: {n_trials} | Pruned: {n_pruned}")
-            print(f"BEST #{best_n} composite={best_comp:.4f}")
+            self._tee(f"\nOPTUNA DONE — {self._model_name} | {strategy}")
+            self._tee(f"Durée: {self._format_time(elapsed)} | Trials: {n_trials} | Pruned: {n_pruned}")
+            self._tee(f"BEST #{best_n} composite={best_comp:.4f}")
             for k, v in best_params.items():
-                print(f"  {k} = {v}")
+                self._tee(f"  {k} = {v}")
 
         self._logger.info(
             f"OPTUNA DONE {self._model_name}|{strategy} → "
