@@ -25,8 +25,8 @@
 #               F.normalize(p=2, dim=1) — metric learning hypersphère
 #               Siamese poids partagés (forward hérité SiameseBase)
 #               Cross-domain : holdout dblp_acm, delta généralisation
-#  STATUT     : ⏳ Phase B — EN COURS
-#  Corrections: —
+#  STATUT     : ✅ Phase B — FINAL v1.0
+#  Corrections: S9-F2 dim=1 cosine · S9-F3 temperature.data.clamp_ · S9-F4 NaN log · S9-F5 get_model_info temperature
 # ==============================================================================
 
 import os
@@ -314,6 +314,11 @@ class CharCNNEncoder(SiameseBase):
 
         # ── Guard NaN/Inf ─────────────────────────────────────────────────────
         if torch.isnan(proj).any() or torch.isinf(proj).any():
+            n_bad = (torch.isnan(proj) | torch.isinf(proj)).sum().item()
+            logger.warning(
+                f"[{self.model_name}] NaN/Inf détectés dans encode() "
+                f"({n_bad}/{proj.numel()} valeurs) — remplacement par 0."
+            )
             proj = torch.nan_to_num(proj, nan=0.0, posinf=1.0, neginf=-1.0)
 
         # ── L2-normalize → hypersphère unité ─────────────────────────────────
@@ -351,8 +356,9 @@ class CharCNNEncoder(SiameseBase):
             )
         emb_a = self.encode(ids_a, mask_a)
         emb_b = self.encode(ids_b, mask_b)
-        cosine = F.cosine_similarity(emb_a, emb_b)
+        cosine = F.cosine_similarity(emb_a, emb_b, dim=1)  # dim=1 explicite — robuste si batch=1
         t = self.temperature.clamp(0.1, 5.0)   # [S8] aligné sur tfidf.py
+        self.temperature.data.clamp_(0.1, 5.0)  # persiste la borne dans .data (MLflow/save cohérents)
         return torch.sigmoid(t * cosine)
 
     # ==========================================================================
@@ -436,7 +442,7 @@ class CharCNNEncoder(SiameseBase):
             "vocab_size":         self.embedding.num_embeddings,
             # ── Temperature Scaling ───────────────────────────────────────────
             "temperature_init":   self._temperature_init,
-            "temperature_current": float(self.temperature.data.item()),
+            "temperature_current": float(self.temperature.data.clamp(0.1, 5.0).item()),  # valeur réelle utilisée
             # ── MIT mapping ───────────────────────────────────────────────────
             "mit_l1":         "Conv1d multi-kernel, BatchNorm1d, ReLU, Kaiming init, Skip, Temperature Scaling",
             "mit_l2":         "PAD mask (padding_idx=0), mix_pool, L2-normalize, Siamese poids partagés",

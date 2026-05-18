@@ -277,6 +277,7 @@ class TFIDFEncoder(SiameseBase):
         #       C12 — max=5.0 combiné à temperature_init=2.0 → frontière cosine ≥ 0.46
         cosine = F.cosine_similarity(emb_a, emb_b, dim=1)           # [-1, 1]
         t      = self.temperature.clamp(min=0.1, max=5.0)            # C12 : max 10→5
+        self.temperature.data.clamp_(0.1, 5.0)  # persiste la borne dans .data (MLflow/save cohérents)
         score  = torch.sigmoid(t * cosine)                           # (0, 1)
         return score
 
@@ -354,9 +355,9 @@ class TFIDFEncoder(SiameseBase):
         # MIT L1 — Feature Engineering : TF-IDF transform (matrice sparse)
         sparse = self._vectorizer.transform(text)
 
-        # np.asarray(todense()) évite le warning numpy.matrix
+        # .toarray() retourne directement np.ndarray (todense() retourne np.matrix, deprecated)
         # float32 explicite pour PyTorch
-        dense = np.asarray(sparse.todense(), dtype=np.float32)
+        dense = sparse.toarray().astype(np.float32)
 
         # MIT L1 — Stabilité numérique : guard NaN/Inf
         if np.isnan(dense).any() or np.isinf(dense).any():
@@ -376,7 +377,7 @@ class TFIDFEncoder(SiameseBase):
         # Projection sur la sphère unité → cosine_similarity bien défini
         # Compatible avec Contrastive Loss et Triplet Loss
         # norm(emb, p=2, dim=1) = 1.0 pour chaque embedding
-        x = F.normalize(x, p=2, dim=1)
+        x = F.normalize(x, p=2, dim=1, eps=1e-8)  # eps=1e-8 : robustesse si vecteur nul (texte vide)
 
         return x   # [batch, hidden_dim]
 
@@ -493,7 +494,7 @@ class TFIDFEncoder(SiameseBase):
         Logué dans le Parent Run MLflow au démarrage de l'entraînement.
         """
         n_params = (sum(p.numel() for p in self.mlp.parameters())
-                    if self.mlp is not None else 0)
+                    if self.mlp is not None else 0) + 1  # +1 temperature parameter
         mlp_arch = (
             f"_ResidualMLP(vocab→{self.hidden_dim*2}→{self.hidden_dim}→{self.hidden_dim}+skip)"
             if self.use_deep_mlp
@@ -513,7 +514,7 @@ class TFIDFEncoder(SiameseBase):
             "hidden_dim":         self.hidden_dim,
             "dropout_rate":       self.dropout_rate,
             "n_params":           n_params,
-            "temperature":        float(self.temperature.item()),  # C3
+            "temperature":        float(self.temperature.data.clamp(0.1, 5.0).item()),  # valeur réelle utilisée
             "mit_l1": (
                 "TF-IDF char_wb ngram[2,4] + Deep ResidualMLP(3 couches + skip)"
                 " + Zéro leakage + seed=42"
@@ -747,7 +748,7 @@ def _run_tests() -> bool:
             "tfidf": {
                 "training": {
                     "hidden_dim":    64,
-                    "dropout_rate":  0.0,
+                    "dropout":       0.0,  # clé correcte (dropout_rate était ignoré)
                 }
             }
         },

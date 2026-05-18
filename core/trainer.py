@@ -997,7 +997,9 @@ class Trainer:
         neg_idx = (labels.squeeze() == 0).nonzero(as_tuple=True)[0]
 
         # Guard — skip si pas assez de pos ou neg
-        if len(pos_idx) < 1 or len(neg_idx) < 1:
+        # CRITIQUE : < 2 (pas < 1) — BatchNorm crash si encode() reçoit 1 seul sample
+        # en mode train() → "Expected more than 1 value per channel when training"
+        if len(pos_idx) < 2 or len(neg_idx) < 2:
             return None
 
         n = min(len(pos_idx), len(neg_idx))
