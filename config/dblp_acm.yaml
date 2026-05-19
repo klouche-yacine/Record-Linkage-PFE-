@@ -22,7 +22,7 @@
 global:
   seed: 42
   device: cpu              # Mac M1 : cpu | Dell NVIDIA : override via TORCH_DEVICE=cuda
-  num_workers: 4
+  num_workers: 0
   mode: holdout          # ← UNIQUE — signale à trainer : test only
 
 # ──────────────────────────────────────────────────────────────────────────────
