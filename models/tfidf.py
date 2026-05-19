@@ -25,7 +25,7 @@
 #               Siamese poids partagés (forward hérité SiameseBase)
 #               Généralisation : tfidf_min_df=2 (ignore termes rares)
 #               Cross-domain : holdout dblp_acm, delta généralisation
-#  STATUT     : ✅ FINAL v1.3
+#  STATUT     : ✅ FINAL v1.4
 #  Corrections: C1 — MLP construit lazy dans _build_mlp() après fit()
 #                    (real_vocab_size peut être < max_features)
 #               C2 — _run_holdout() chemin model.pt corrigé (M9 alignement)
@@ -39,6 +39,10 @@
 #                    → sigmoid sature → gradient ≈ 0 → collapse gradient
 #               C5 — _temperature_init depuis config (R01 zéro valeur en dur)
 #                    + reset propre dans reset_parameters() → reproductibilité
+#               C7 — [S13] Dual-vectorizer : char_wb [2,4] + word [1,2] → concat → MLP
+#                    Récupère les FN "apple remote"/"delphi 2006" que char seul rate
+#                    stop_words="english" sur word → filtre termes génériques → réduit FP
+#                    tfidf_use_dual: true/false dans YAML → zéro valeur en dur [R05]
 # ==============================================================================
 
 import os
@@ -178,6 +182,18 @@ class TFIDFEncoder(SiameseBase):
         # use_deep_mlp=False → architecture originale 2 couches (maintenu par défaut)
         self.use_deep_mlp = bool(_cfg_train(config, model_name, "use_deep_mlp", True))
 
+        # C7 — [S13] Dual-vectorizer : char_wb [2,4] + word [1,2] → concat → MLP
+        # MIT L1 Feature Engineering : deux représentations complémentaires
+        #   char_wb capte la morphologie (sous-chaînes) → robustesse aux fautes/abréviations
+        #   word    capte la sémantique lexicale (tokens entiers)  → corrige FN "apple remote"
+        #   stop_words="english" sur word → filtre termes génériques → réduit FP cross-brand
+        self.use_dual        = bool(_cfg_prep(config, "tfidf_use_dual", False))
+        self.vocab_size_word = int(_cfg_prep(config, "tfidf_vocab_size_word", 8000))
+        self.ngram_range_word = tuple(_cfg_prep(config, "tfidf_ngram_range_word", [1, 2]))
+        _sw_raw              = _cfg_prep(config, "tfidf_stop_words_word", None)
+        # normalise null/"null"/"none"/"" → None Python
+        self.stop_words_word = _sw_raw if _sw_raw not in (None, "null", "none", "", "None") else None
+
         # ── TfidfVectorizer sklearn — non fitté à l'init ───────────────────
         # MIT L1 — Feature Engineering :
         #   analyzer='char_wb'    → sous-chaînes de caractères (word boundary)
@@ -191,6 +207,19 @@ class TFIDFEncoder(SiameseBase):
             min_df       = self.min_df,
             sublinear_tf = self.sublinear_tf,
         )
+        # C7 — Vectorizer word (dual uniquement)
+        self._vectorizer_word = None
+        self._real_vocab_word = 0      # 0 si use_dual=False → in_dim = _real_vocab seulement
+        if self.use_dual:
+            self._vectorizer_word = TfidfVectorizer(
+                max_features = self.vocab_size_word,
+                analyzer     = "word",
+                ngram_range  = self.ngram_range_word,
+                stop_words   = self.stop_words_word,
+                min_df       = self.min_df,
+                sublinear_tf = self.sublinear_tf,
+            )
+
         self._is_fitted   = False
         self._real_vocab  = None  # taille réelle après fit() — inconnue à l'init
 
@@ -222,7 +251,7 @@ class TFIDFEncoder(SiameseBase):
 
         self.to(device)
 
-    def _build_mlp(self, real_vocab_size: int) -> None:
+    def _build_mlp(self, real_vocab_size: int, real_vocab_word: int = 0) -> None:
         """
         Construit le MLP avec la vraie taille du vocabulaire TF-IDF.
         Appelé par fit() après vectorizer.fit() — jamais à l'init.
@@ -231,18 +260,21 @@ class TFIDFEncoder(SiameseBase):
         C1  : correction — real_vocab_size != max_features si corpus petit.
         C_deep : use_deep_mlp=True → _ResidualMLP (vocab→2h→h→h + skip)
                  use_deep_mlp=False → Sequential 2 couches (baseline)
+        C7  : dual → in_dim = real_vocab_char + real_vocab_word
         """
-        self._real_vocab = real_vocab_size
+        self._real_vocab      = real_vocab_size
+        self._real_vocab_word = real_vocab_word
+        in_dim = real_vocab_size + real_vocab_word  # C7 : concat char + word
 
         if self.use_deep_mlp:
             # ── Architecture profonde avec connexion résiduelle ──────────────
-            # vocab → 2×hidden → hidden → hidden  (branche main)
-            # vocab → hidden                        (branche skip, bias=False)
+            # [char+word] → 2×hidden → hidden → hidden  (branche main)
+            # [char+word] → hidden                        (branche skip, bias=False)
             # out = main(x) + skip(x)
             # MIT L1 — Skip connection : gradient stable même sur couche profonde
-            # MIT L1 — 3 couches : représentation plus riche que 2 couches
+            # C7 : in_dim = char_vocab + word_vocab (dual) ou char_vocab seul
             self.mlp = _ResidualMLP(
-                in_dim       = real_vocab_size,
+                in_dim       = in_dim,
                 hidden_dim   = self.hidden_dim,
                 dropout_rate = self.dropout_rate,
             ).to(device)
@@ -250,7 +282,7 @@ class TFIDFEncoder(SiameseBase):
             # ── Architecture originale 2 couches (compatibilité / ablation) ──
             # MIT L1 — MLP 2 couches : reference baseline
             self.mlp = nn.Sequential(
-                nn.Linear(real_vocab_size, self.hidden_dim),  # MIT L1 perceptron
+                nn.Linear(in_dim, self.hidden_dim),            # MIT L1 perceptron
                 nn.LayerNorm(self.hidden_dim),                 # MIT L1 Norm — LayerNorm (works batch_size=1)
                 nn.ReLU(),                                     # MIT L1 activation
                 nn.Dropout(self.dropout_rate),                 # MIT L1 Dropout
@@ -309,22 +341,34 @@ class TFIDFEncoder(SiameseBase):
                 hint="Vérifier que le DataLoader train contient des données."
             )
 
-        # MIT L1 — Feature Engineering : construction du vocabulaire TF-IDF
+        # MIT L1 — Feature Engineering : construction du vocabulaire TF-IDF char_wb
         self._vectorizer.fit(texts)
+        vocab_char = len(self._vectorizer.vocabulary_)
 
-        # C1 — MLP construit avec la VRAIE taille du vocab après fit()
-        # (peut être < max_features si le corpus est petit)
-        vocab_size_reel = len(self._vectorizer.vocabulary_)
-        self._build_mlp(vocab_size_reel)
+        # C7 — [S13] Dual : fit aussi le vectorizer word sur les MÊMES textes train
+        # Zéro leakage : les deux vectorizers voient UNIQUEMENT les textes train
+        vocab_word = 0
+        if self.use_dual and self._vectorizer_word is not None:
+            self._vectorizer_word.fit(texts)
+            vocab_word = len(self._vectorizer_word.vocabulary_)
+            logger.info(
+                f"[tfidf] fit() word — vocab word réel : {vocab_word} tokens "
+                f"(max_features={self.vocab_size_word}, stop_words={self.stop_words_word})"
+            )
+
+        # C1 — MLP construit avec les VRAIES tailles de vocab après fit()
+        # C7 — in_dim = vocab_char + vocab_word (dual) ou vocab_char seul
+        self._build_mlp(vocab_char, vocab_word)
         self._is_fitted = True
         logger.info(
             f"[tfidf] fit() terminé — {len(texts)} textes — "
-            f"vocab réel : {vocab_size_reel} tokens "
-            f"(max_features={self.vocab_size})"
+            f"vocab char : {vocab_char} | vocab word : {vocab_word} "
+            f"({'dual' if self.use_dual else 'char seul'})"
         )
         print(
             f"  [tfidf] fit() — {len(texts)} textes — "
-            f"vocab : {vocab_size_reel} tokens"
+            f"vocab char : {vocab_char}"
+            + (f" | word : {vocab_word} (dual)" if self.use_dual else "")
         )
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -356,12 +400,17 @@ class TFIDFEncoder(SiameseBase):
         if isinstance(text, str):
             text = [text]
 
-        # MIT L1 — Feature Engineering : TF-IDF transform (matrice sparse)
-        sparse = self._vectorizer.transform(text)
+        # MIT L1 — Feature Engineering : TF-IDF char_wb transform
+        sparse_char = self._vectorizer.transform(text)
+        dense_char  = sparse_char.toarray().astype(np.float32)
 
-        # .toarray() retourne directement np.ndarray (todense() retourne np.matrix, deprecated)
-        # float32 explicite pour PyTorch
-        dense = sparse.toarray().astype(np.float32)
+        # C7 — [S13] Dual : concat features char + word avant MLP
+        if self.use_dual and self._vectorizer_word is not None and self._real_vocab_word > 0:
+            sparse_word = self._vectorizer_word.transform(text)
+            dense_word  = sparse_word.toarray().astype(np.float32)
+            dense = np.concatenate([dense_char, dense_word], axis=1)  # [batch, char+word]
+        else:
+            dense = dense_char  # [batch, char]
 
         # MIT L1 — Stabilité numérique : guard NaN/Inf
         if np.isnan(dense).any() or np.isinf(dense).any():
@@ -404,9 +453,13 @@ class TFIDFEncoder(SiameseBase):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            "vectorizer": self._vectorizer,
-            "real_vocab": self._real_vocab,
-            "hidden_dim": self.hidden_dim,
+            "vectorizer":      self._vectorizer,
+            "real_vocab":      self._real_vocab,
+            "hidden_dim":      self.hidden_dim,
+            # C7 — [S13] Dual-vectorizer : sauvegardé avec le char pour cohérence pkl
+            "vectorizer_word": self._vectorizer_word,
+            "real_vocab_word": self._real_vocab_word,
+            "use_dual":        self.use_dual,
         }
         with open(path, "wb") as f:
             pickle.dump(payload, f)
@@ -429,14 +482,19 @@ class TFIDFEncoder(SiameseBase):
             payload = pickle.load(f)
 
         if isinstance(payload, dict):
-            self._vectorizer = payload["vectorizer"]
-            real_vocab       = payload["real_vocab"]
+            self._vectorizer      = payload["vectorizer"]
+            real_vocab            = payload["real_vocab"]
+            # C7 — [S13] Dual : charge le vectorizer word si présent dans le pkl
+            self._vectorizer_word = payload.get("vectorizer_word", None)
+            self._real_vocab_word = int(payload.get("real_vocab_word", 0) or 0)
         else:
-            # Ancien format : vectorizer seul
-            self._vectorizer = payload
-            real_vocab       = len(self._vectorizer.vocabulary_)
+            # Ancien format : vectorizer seul (rétro-compatibilité)
+            self._vectorizer      = payload
+            real_vocab            = len(self._vectorizer.vocabulary_)
+            self._vectorizer_word = None
+            self._real_vocab_word = 0
 
-        self._build_mlp(real_vocab)
+        self._build_mlp(real_vocab, self._real_vocab_word)
         self._is_fitted = True
         logger.info(f"[tfidf] vectorizer chargé ← {path}")
         print(f"  [tfidf] vectorizer chargé ← {path}")
@@ -473,7 +531,7 @@ class TFIDFEncoder(SiameseBase):
         _t_init = getattr(self, "_temperature_init", 5.0)
         self.temperature.data.fill_(_t_init)
 
-        # Recrée un vectorizer vierge — doit être refitté
+        # Recrée le vectorizer char vierge — doit être refitté
         self._vectorizer = TfidfVectorizer(
             max_features = self.vocab_size,
             analyzer     = self.analyzer,
@@ -481,11 +539,22 @@ class TFIDFEncoder(SiameseBase):
             min_df       = self.min_df,
             sublinear_tf = self.sublinear_tf,
         )
+        # C7 — [S13] Recrée le vectorizer word vierge si dual activé
+        if self.use_dual:
+            self._vectorizer_word = TfidfVectorizer(
+                max_features = self.vocab_size_word,
+                analyzer     = "word",
+                ngram_range  = self.ngram_range_word,
+                stop_words   = self.stop_words_word,
+                min_df       = self.min_df,
+                sublinear_tf = self.sublinear_tf,
+            )
+
         self._is_fitted = False
         # Si le vocab réel est connu, on reconstruit le MLP avec le seed
         # (Optuna : deepcopy + reset → même poids initiaux reproductibles)
         if self._real_vocab is not None:
-            self._build_mlp(self._real_vocab)
+            self._build_mlp(self._real_vocab, self._real_vocab_word or 0)
         else:
             self.mlp = None  # sera construit par fit() → _build_mlp()
 
@@ -499,38 +568,42 @@ class TFIDFEncoder(SiameseBase):
         """
         n_params = (sum(p.numel() for p in self.mlp.parameters())
                     if self.mlp is not None else 0) + 1  # +1 temperature parameter
+        in_dim   = (self._real_vocab or 0) + (self._real_vocab_word or 0)
         mlp_arch = (
-            f"_ResidualMLP(vocab→{self.hidden_dim*2}→{self.hidden_dim}→{self.hidden_dim}+skip)"
+            f"_ResidualMLP([char+word]={in_dim}→{self.hidden_dim*2}→{self.hidden_dim}→{self.hidden_dim}+skip)"
             if self.use_deep_mlp
-            else f"Sequential(vocab→{self.hidden_dim}→{self.hidden_dim})"
+            else f"Sequential([char+word]={in_dim}→{self.hidden_dim}→{self.hidden_dim})"
         )
         return {
-            "model_name":         self.model_name,
-            "emb_dim":            self.emb_dim,          # 0 — tfidf, pas d'embedding discret
-            "vocab_type":         self.vocab_type,        # "text" — texte brut (TF-IDF, pas ids)
-            "needs_fit":          self.needs_fit,
-            "use_deep_mlp":       self.use_deep_mlp,    # C_deep — architecture choisie
-            "mlp_architecture":   mlp_arch,              # description lisible
-            "tfidf_vocab_size":   self.vocab_size,
-            "tfidf_vocab_reel":   self._real_vocab,      # C1 — taille réelle après fit()
-            "tfidf_analyzer":     self.analyzer,
-            "tfidf_ngram_range":  str(self.ngram_range),
-            "tfidf_min_df":       self.min_df,
-            "tfidf_sublinear_tf": self.sublinear_tf,
-            "hidden_dim":         self.hidden_dim,
-            "dropout_rate":       self.dropout_rate,
-            "n_params":           n_params,
-            "temperature":        float(self.temperature.data.clamp(0.1, 5.0).item()),  # valeur réelle utilisée
+            "model_name":           self.model_name,
+            "emb_dim":              self.emb_dim,          # 0 — tfidf, pas d'embedding discret
+            "vocab_type":           self.vocab_type,        # "text" — texte brut (TF-IDF, pas ids)
+            "needs_fit":            self.needs_fit,
+            "use_deep_mlp":         self.use_deep_mlp,
+            "mlp_architecture":     mlp_arch,
+            # C7 — dual-vectorizer info
+            "tfidf_use_dual":       self.use_dual,
+            "tfidf_vocab_size":     self.vocab_size,
+            "tfidf_vocab_reel":     self._real_vocab,
+            "tfidf_vocab_size_word":self.vocab_size_word   if self.use_dual else 0,
+            "tfidf_vocab_reel_word":self._real_vocab_word  if self.use_dual else 0,
+            "tfidf_stop_words":     str(self.stop_words_word) if self.use_dual else "N/A",
+            "tfidf_analyzer":       self.analyzer,
+            "tfidf_ngram_range":    str(self.ngram_range),
+            "tfidf_ngram_range_word":str(self.ngram_range_word) if self.use_dual else "N/A",
+            "tfidf_min_df":         self.min_df,
+            "tfidf_sublinear_tf":   self.sublinear_tf,
+            "hidden_dim":           self.hidden_dim,
+            "dropout_rate":         self.dropout_rate,
+            "n_params":             n_params,
+            "temperature":          float(self.temperature.data.clamp(0.1, 5.0).item()),
             "mit_l1": (
-                "TF-IDF char_wb ngram[2,4] + Deep ResidualMLP(3 couches + skip)"
-                " + Zéro leakage + seed=42"
-                if self.use_deep_mlp else
-                "TF-IDF char_wb ngram[2,4] + MLP(Linear→BN→ReLU→Drop→Linear)"
-                " + Zéro leakage + seed=42"
+                "TF-IDF char_wb[2,4]+word[1,2](stop_words) + Deep ResidualMLP + Zéro leakage"
+                if self.use_dual else
+                "TF-IDF char_wb ngram[2,4] + Deep ResidualMLP(3 couches + skip) + Zéro leakage"
             ),
             "mit_l2": (
-                "F.normalize(p=2) L2 sphere + Siamese poids partagés"
-                " + min_df=2 généralisation"
+                "F.normalize(p=2) L2 sphere + Siamese poids partagés + min_df=2 généralisation"
             ),
         }
 

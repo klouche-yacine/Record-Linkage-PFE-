@@ -174,6 +174,20 @@ class Trainer:
         self.yaml_path      = yaml_path
         self.mode           = mode
 
+        # [S14-2] Snapshot de la base training/margins — sert de point de
+        # restauration AVANT chaque loss en mode tuned (zéro écrasement entre
+        # losses : chaque stratégie repart de la base puis applique SES params).
+        import copy as _copy
+        self._base_training = _copy.deepcopy(
+            config._cfg.get("models", {}).get(model_name, {}).get("training", {})
+        )
+        self._base_margins = {
+            "contrastive": config._cfg.get("losses", {})
+                                     .get("contrastive", {}).get("margin"),
+            "triplet":     config._cfg.get("losses", {})
+                                     .get("triplet", {}).get("margin"),
+        }
+
         # Vocab type — détermine quels champs du batch utiliser
         self.vocab_type = config.get_training(model_name, "vocab_type", default="char")
 
@@ -331,6 +345,49 @@ class Trainer:
 
 
     # ==========================================================================
+    #  [S14-2] _apply_loss_tuning() : injecte tuning_best PAR loss
+    # ==========================================================================
+
+    def _apply_loss_tuning(self, loss_name: str) -> None:
+        """
+        Restaure la base training/margins puis applique tuning_best.{stratégie}
+        de la loss courante. Mode normal (tuning_best vide) → simple no-op de
+        restauration. Garantit ZÉRO écrasement entre les 4 losses : chaque
+        stratégie (bce_focal / contrastive / triplet) repart de la même base.
+        """
+        import copy as _copy
+        from core.config import LOSS_TO_TUNING_KEY
+
+        models = (self.config._cfg.setdefault("models", {})
+                                  .setdefault(self.model_name, {}))
+
+        # 1. Restaure la base — annule les params de la loss précédente
+        models["training"] = _copy.deepcopy(self._base_training)
+        for _lk, _m in self._base_margins.items():
+            if _m is not None:
+                (self.config._cfg.setdefault("losses", {})
+                                 .setdefault(_lk, {}))["margin"] = _m
+
+        # 2. Applique tuning_best de la stratégie de CETTE loss
+        #    Les valeurs null du YAML (Optuna pas encore lancé) sont ignorées.
+        tkey    = LOSS_TO_TUNING_KEY.get(loss_name)
+        tb_raw  = (models.get("tuning_best", {}) or {}).get(tkey, {}) or {}
+        tb      = {k: v for k, v in tb_raw.items()
+                   if v is not None and k not in ("_best_value", "_strategy")}
+        for k, v in tb.items():
+            if k == "margin":
+                _lk = "contrastive" if loss_name == "contrastive" else "triplet"
+                (self.config._cfg.setdefault("losses", {})
+                                 .setdefault(_lk, {}))["margin"] = v
+            else:
+                models["training"][k] = v
+
+        if tb:
+            logger.info(f"[{loss_name}] tuning_best appliqué ({tkey}) : "
+                        f"{ {k: v for k, v in tb.items() if not k.startswith('_')} }")
+
+
+    # ==========================================================================
     #  ÉTAPE 2 — _run_one_loss() : entraîne pour UNE loss
     # ==========================================================================
 
@@ -339,6 +396,10 @@ class Trainer:
         Entraîne le modèle complet pour une loss donnée.
         MIT L1 — reset_parameters(42) → comparaison fair des 4 losses
         """
+        # [S14-2] Mode tuned : applique tuning_best.{strategie} de CETTE loss
+        # (repart de la base → bce/focal/contrastive/triplet indépendants).
+        self._apply_loss_tuning(loss_name)
+
         # MIT L1 — Reproductibilité : rebuild modèle propre avant chaque loss
         model = self.build_model_fn(self.config)
         model.reset_parameters(seed=42)

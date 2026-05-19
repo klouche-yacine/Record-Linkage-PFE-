@@ -42,6 +42,7 @@ Les 11 modèles : tfidf, char_cnn, ngram_cnn, char_lstm, ngram_lstm, char_bilstm
 ## 5. Points d'attention / pièges
 - **Valeurs immuables** (doivent rester identiques dans les 3 YAML) : `metric.threshold=0.8`, `global.seed=42`, `global.device=cpu`. `generate_configs.py` vérifie cette cohérence cross-YAML.
 - `tuning.enabled: true` ici — `generate_configs.py` émet un *warning* (et non une erreur) recommandant `false` en dev.
+- `tuning.n_startup_trials: 5` (S14, était 10) — TPE s'active dès le trial 6.
 - Les poids du composite ne changent JAMAIS : 0.40×AUC + 0.40×F1 + 0.20×Recall.
 - `char_transformer` : `emb_dim=128=hidden_dim` obligatoire (TransformerEncoder), `num_heads=4` → 128 % 4 = 0.
 - `tfidf` : `temperature_init=2.0` (v2 : était 5.0 → trop de FP cross-domain).

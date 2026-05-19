@@ -166,6 +166,9 @@ Exemple pour char_cnn :
                 gradient accumulation (n_accum=4)
 
 → Optuna : deepcopy(config) par trial → isolation complète
+           trials en epochs réduits (×0.25) écrits dans models.{model}.training
+           best_params → models.{model}.tuning_best.{stratégie}, appliqués
+           par loss au run tuné via Trainer._apply_loss_tuning() (zéro écrasement)
 ```
 
 ### A7 — Points d'attention avant de coder
@@ -176,7 +179,38 @@ Exemple pour char_cnn :
 → Tests prioritaires à écrire
 ```
 
-**→ "je valide" → ALORS on passe à Phase B**
+### A8 — Audit ultime pré-run (modèle par modèle)
+
+Avant de LANCER un modèle (ou de le re-lancer après modif), on audite TOUT ce qui
+impacte le résultat. Jamais de run à l'aveugle — un audit par modèle, à chaque fois.
+
+```
+HYPERPARAMÈTRES (models.{model}.training par dataset)
+  → lr            : trop haut → overfit rapide / collapse · trop bas → underfit
+  → weight_decay  : régularisation L2 — monter si overfit
+  → scheduler     : null / cosine — cosine lisse la fin de convergence
+  → warmup_epochs : évite la divergence epoch 1 (embeddings aléatoires)
+  → epochs_*      : par loss — assez pour converger, patience cohérente
+  → dropout       : adapté à la taille du dataset (petit → fort, grand → modéré)
+
+LES 4 LOSSES (section losses du YAML)
+  → bce          : pos_weight (déséquilibre de classes) · label_smoothing
+  → focal        : alpha (poids classe-dépendant α / 1-α) · gamma (focus erreurs)
+  → contrastive  : margin — structure l'espace métrique
+  → triplet      : margin — séparation ancre/positif/négatif
+
+YAML PAR DATASET
+  → cohérence cleaning, max_len, ratio pos/neg, cibles composite
+  → tuning_search_space si Optuna sera lancé
+
+ARCHITECTURE
+  → contrat SiameseBase respecté · cas limites (mask None, batch=1, NaN)
+```
+
+Sortie de l'audit : liste explicite de « ce que je dois améliorer avant de lancer ».
+On discute chaque point, l'utilisateur valide, ALORS seulement on modifie puis on lance.
+
+**→ "je valide" → ALORS on passe à Phase B (ou directement au run si le code existe)**
 
 ---
 
@@ -382,6 +416,29 @@ Q10 : Delta généralisation = composite_dblp - composite_amazon
      │          → hidden_dim ↓   temperature_init trop haute ?
   VALIDER ✅   → retester      → ajuster + retester
 ```
+
+### Grille de diagnostic — valider ou améliorer
+
+Après chaque run, le statut renvoyé par l'Evaluator tranche la décision :
+
+```
+GOOD      → composite ≥ cible, gap maîtrisé        → VALIDER (Phase E)
+OVERFIT   → gap composite_train - composite_val ↑  → dropout ↑ · weight_decay ↑
+                                                     scheduler cosine · warmup ↑
+UNDERFIT  → composite train ET val faibles         → epochs ↑ · lr ↑ · taille ↑
+COLLAPSE  → score plat / NaN / AUC ≈ 0.5           → temperature · grad_clip · NaN guard
+```
+
+Le diagnostic s'appuie sur deux skills :
+- **`evaluating-models`** : comparer les 4 losses, tester plusieurs seuils
+  (pas seulement 0.5/0.8), rapporter precision/recall/F1/AUC + nb paires candidates.
+- **`analyzing-errors`** : séparer TP/FP/FN, inspecter un échantillon de chaque,
+  classifier les types d'erreurs (bruit textuel, blocage, seuil mal calibré),
+  recalibrer le seuil sur la courbe F1.
+
+Règle : on ne valide jamais un modèle sans avoir regardé ses FP/FN. Un OVERFIT
+ou un COLLAPSE renvoie vers la Phase A8 (audit) → on ajuste les hyperparamètres
+ou les losses fautifs, puis on re-lance.
 
 ### Analyse spécifique — FP élevés cross-domain
 

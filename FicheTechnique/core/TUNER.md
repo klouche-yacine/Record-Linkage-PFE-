@@ -1,6 +1,7 @@
 # Fiche Technique — tuner.py
 
 > Chemin : `core/tuner.py` · Rôle : wrapper Optuna pur — optimise les hyperparamètres via TPE en déléguant tout à Trainer · Statut : ⏳ EN COURS
+> CORRECTIONS S14-1/2/3 : epochs trials dans `models.{model}.training` · `_apply_best_params` → `tuning_best.{stratégie}` · `n_startup_trials` 10→5.
 
 ## 1. Rôle
 
@@ -31,7 +32,7 @@ Vérifie `tuning.enabled` (log info si False, pas d'erreur) ; lève `TunerError`
 ### `_objective(trial, strategy, build_fn, model_name)`
 1. **`deepcopy(config)` OBLIGATOIRE** — zéro pollution entre trials.
 2. Restreint `losses.enabled` aux losses de la stratégie (BUG-FIX #1 — sinon 4 losses/trial → timeout).
-3. Réduit les epochs (`epoch_factor=0.25`, min 8) pour permettre plus de trials.
+3. Réduit les epochs (`epoch_factor=0.25`, min 8) pour permettre plus de trials. **[S14-1]** Les epochs réduits sont écrits dans `models.{model}.training` (et non `training_defaults`) : `get_training()` priorise le niveau modèle — écrire dans `training_defaults` était silencieusement ignoré dès qu'un modèle définit ses epochs (tfidf=120, char_cnn amazon=100), → trials en epochs pleins → timeout après 1-2 trials → TPE jamais atteint.
 4. `_suggest_hyperparams()` injecte dans `trial_config._cfg`.
 5. Instancie `Trainer(trial_config, ...)` → `run()`.
 6. Extrait le meilleur composite parmi les losses valides ; stocke les métriques dans `trial.user_attrs` ; `gc.collect()` ; retourne `best_composite`.
@@ -53,7 +54,7 @@ Vérifie `tuning.enabled` (log info si False, pas d'erreur) ; lève `TunerError`
 | `_suggest_hyperparams()` | espace de recherche TPE |
 | `_get_timeout()` | timeout YAML (bce_focal 300 / contrastive 240 / triplet 150) |
 | `_save_best_params / get_best_params` | persistance JSON |
-| `_apply_best_params()` | injecte best_params pour le run final |
+| `_apply_best_params()` | **[S14-2]** écrit best_params dans `models.{model}.tuning_best.{stratégie}` (une entrée par stratégie — pas d'écrasement entre bce_focal/contrastive/triplet) |
 | `_tracker_callback()` | transmet la progression au tracker |
 
 **Jamais modifiés par Optuna** : threshold, seed, device, num_workers, focal_alpha, focal_gamma.
@@ -69,6 +70,12 @@ Vérifie `tuning.enabled` (log info si False, pas d'erreur) ; lève `TunerError`
 - **`force_loss`** lu dans la section `tuning` du YAML → réduit à une seule stratégie.
 - **Importance fANOVA** dans un `try/except` : peut échouer si trop peu de trials complétés.
 - **Trial échoué** : toute exception du `Trainer` → `TrialPruned()` (le trial est pruné, pas un crash global).
+
+### Corrections S14 — Optuna atteignait-il vraiment l'optimisation ?
+
+- **[S14-1] Hiérarchie `get_training()`** : ordre `models.{model}.training` → `training_defaults` → défaut. Toute valeur (epochs, lr…) écrite dans `training_defaults` est masquée si le modèle la définit dans sa section `training`. La réduction d'epochs des trials doit donc viser `models.{model}.training`. Sans ce fix, les trials tournaient en epochs pleins, le `timeout` coupait le study après 1-2 trials et le TPE (actif seulement après `n_startup_trials`) n'était jamais atteint → recherche aléatoire tronquée.
+- **[S14-2] Un jeu de params par stratégie** : `_apply_best_params()` écrit dans `tuning_best.{stratégie}`. Au run tuné, `Trainer._apply_loss_tuning(loss_name)` restaure la base puis applique l'entrée `tuning_best` de la loss courante (bce/focal ↔ `bce_focal`, contrastive ↔ `contrastive`, triplet ↔ `triplet`). Les valeurs `null` du YAML sont ignorées ; mode normal = no-op. Avant : écriture à plat dans `training`, le dernier appel (triplet) écrasait les autres → un seul jeu pour les 4 losses.
+- **[S14-3] `n_startup_trials` 10→5** (restaurants + amazon) : TPE s'active dès le trial 6.
 
 ## 6. MIT mapping
 

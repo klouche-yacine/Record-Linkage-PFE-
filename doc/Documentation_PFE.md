@@ -1052,10 +1052,36 @@ cleaning flags            (normalize_phone, strip_html, min_token_length — par
 ### 15.5 Résultats sauvegardés
 
 ```
-results/{dataset}/optuna.db      → base SQLite tous trials
-results/{dataset}/normal/{model}/optuna_bce_focal.json
-results/{dataset}/normal/{model}/optuna_contrastive.json
-results/{dataset}/normal/{model}/optuna_triplet.json
+results/{dataset}/optuna.db                          → base SQLite tous trials
+results/{dataset}/{model}/tuned/best_params_bce_focal.json
+results/{dataset}/{model}/tuned/best_params_contrastive.json
+results/{dataset}/{model}/tuned/best_params_triplet.json
+```
+
+Chaque fichier contient les meilleurs hyperparamètres de la stratégie + les clés
+internes `_best_value` et `_strategy`.
+
+### 15.6 Du tuning au run tuné
+
+```
+1. tuner.run() lance les 3 stratégies. Chaque trial :
+   - deepcopy(config)  → isolation
+   - epochs réduits ×0.25 écrits dans models.{model}.training   [S14-1]
+     (et NON training_defaults — sinon ignorés par get_training,
+      trials en epochs pleins → timeout avant la phase TPE)
+   - TPESampler explore lr/dropout/batch_size/hidden_dim/margin
+   - objectif = val_composite
+
+2. _apply_best_params() écrit le résultat de CHAQUE stratégie dans
+   models.{model}.tuning_best.{stratégie}  → un jeu par stratégie,
+   aucun écrasement entre bce_focal / contrastive / triplet.       [S14-2]
+
+3. Run final mode="tuned" : Trainer._apply_loss_tuning(loss) restaure
+   la base puis applique tuning_best de la loss courante
+   (bce/focal ↔ bce_focal, contrastive ↔ contrastive, triplet ↔ triplet).
+   Les valeurs null sont ignorées ; en mode normal c'est un no-op.
+
+n_startup_trials = 5  → TPE actif dès le trial 6.                  [S14-3]
 ```
 
 ---

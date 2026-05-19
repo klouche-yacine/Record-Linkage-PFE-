@@ -72,6 +72,11 @@ preprocessor:
   tfidf_ngram_range:  [2, 4]
   tfidf_min_df:       2
   tfidf_sublinear_tf: true
+  # [S13] Dual-vectorizer désactivé : holdout uniquement, suit la config source (amazon/restaurants)
+  tfidf_use_dual:           false
+  tfidf_vocab_size_word:    8000
+  tfidf_ngram_range_word:   [1, 2]
+  tfidf_stop_words_word:    null
   special_tokens:
     PAD: 0
     UNK: 1
@@ -115,11 +120,11 @@ cross_dataset:
 losses:
   enabled: []   # ← VIDE — holdout = pas d'entraînement
   bce:
-    label_smoothing: 0.005
+    label_smoothing: 0.05     # [S13] 0.005 → 0.05 (holdout : non entraîné, cohérence config)
   focal:
-    alpha: 0.80
+    alpha: 0.80               # class-dépendant [S13] : positifs 0.80 / négatifs 0.20
     gamma: 1.5
-    label_smoothing: 0.005
+    label_smoothing: 0.05     # [S13] 0.005 → 0.05
   contrastive:
     margin: 1.0
     l2_normalize: true
@@ -179,6 +184,7 @@ mlflow:
   log_best_only: true
   tracing: true       # E21 — MLflow Tracing : spans par epoch → onglet Traces UI
   evaluation: true    # E22 — mlflow.evaluate() sur test set → artifacts évaluation
+  logged_model: true  # E23 — MLflow 3 LoggedModel : entité modèle par loss, métriques + dataset liés
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 9 — RESULTS

@@ -2,7 +2,7 @@
 #  Fichier   : core/tracker.py
 #  Rôle      : Interface unique MLflow — parent/child runs, log params/metrics/
 #              artifacts/figures, logger unifié console + fichier run.log
-#  Version   : v1.4
+#  Version   : v1.5
 #  Dépend de : core/config.py, mlflow, logging, pathlib, colorama (optionnel)
 #  Utilisé   : core/trainer.py  ← seul appelant (PAS tuner.py)
 #  MIT L1    : Reproductibilité (run_id unique tracé), Empirical evaluation
@@ -10,7 +10,7 @@
 #              Overfitting SUIVI (gap logué — calculé par evaluator.py)
 #  MIT L2    : Généralisation cross-domain (delta logué), nested runs MLflow
 #  Note      : device non utilisé — tracker.py ne manipule pas de tenseurs
-#  STATUT    : ✅ FINAL v1.4
+#  STATUT    : ✅ FINAL v1.5
 #  [C1] tracker ≠ tuner — zéro dépendance (couche 3 indépendants)
 #  [C2] run.log → results/{dataset}/run.log (pas dans normal/ ni tuned/)
 #  [C3] finally: end_child_run() obligatoire dans trainer.py (validé T11)
@@ -44,6 +44,17 @@
 #   E19 — log_test_section() : nouvelle méthode appelée par trainer.py après
 #          évaluation test — close PARTIE 1, flush PARTIE 2, write PARTIE 3
 #   E20 — print_loss_summary() : summary enrichi avec tableau final structuré
+# ETAPES v1.5 (S15):
+#   E23 — MLflow 3 LoggedModel (logged_model: true dans YAML) :
+#          start_child_run()    → mlflow.initialize_logged_model() → _current_model_id
+#          log_epoch_metrics()  → mlflow.log_metrics(..., model_id=_current_model_id)
+#          log_final_run_metrics() → mlflow.log_metrics(..., model_id=_current_model_id)
+#          log_mlflow_evaluation() → mlflow.data.from_pandas(eval_df, name="test_{ds}")
+#                                    + mlflow.log_metrics(..., model_id=, dataset=)
+#                                    + mlflow.log_input(test_dataset, context="test")
+#          end_child_run()      → _current_model_id = None
+#          Onglets MLflow 3 : "Models" (entités LoggedModel) + "Datasets" (test linkage)
+#          Silencieux si logged_model: false ou si trial Optuna (trial_{n})
 # ==============================================================================
 
 import os
@@ -137,9 +148,11 @@ class Tracker:
         self._tracking_uri    = cfg.get("mlflow", "tracking_uri",    default="./mlruns")
         self._experiment_name = cfg.get("mlflow", "experiment_name", default=f"record_linkage_{self._dataset}")
 
-        self._results_dir = Path(
-            cfg.get("results", f"{mode}_dir", default=f"results/{self._dataset}/{mode}/{model_name}")
-        )
+        # [S13] Nouvelle structure : results/{dataset}/{model}/normal|tuned/
+        # On lit output_dir depuis le YAML — le model_name et le mode sont ajoutés ici.
+        # Plus de lecture de normal_dir/tuned_dir (évite le bug run_report.json écrasé).
+        _base = Path(cfg.get("results", "output_dir", default=f"results/{self._dataset}"))
+        self._results_dir = _base / model_name / mode
         self._results_dir.mkdir(parents=True, exist_ok=True)
 
         # État runs
@@ -180,6 +193,12 @@ class Tracker:
         # E22 — MLflow Evaluation : mlflow.evaluate() après test
         self._evaluation_enabled: bool = bool(cfg.get("mlflow", "evaluation", default=False))
 
+        # E23 — MLflow 3 LoggedModel : 1 entité LoggedModel par loss
+        #   → métriques epoch + test liées à l'entité via model_id
+        #   → dataset de test lié via mlflow.log_input() dans log_mlflow_evaluation()
+        self._logged_model_enabled: bool = bool(cfg.get("mlflow", "logged_model", default=False))
+        self._current_model_id:     Optional[str] = None
+
         # Logger unifié
         self._logger = self._build_logger()
 
@@ -212,11 +231,10 @@ class Tracker:
             logger.addHandler(ch)
 
         # Handler fichier — results/{dataset}/run.log (E2/C2)
-        # [C-fix I8] run.log toujours dans results/{dataset}/ (pas mode-specific)
-        # C'est le log global du dataset, pas du mode normal/tuned
-        log_dir = Path(self._cfg.get("results", f"{self._mode}_dir",
-                       default=f"results/{self._dataset}/{self._mode}"))
-        log_dir = log_dir.parent  # remonte de normal/ ou tuned/ vers results/{dataset}/
+        # [C-fix I8] run.log toujours dans results/{dataset}/ (global, pas mode-specific)
+        # [S13] output_dir = results/{dataset}/ → pas besoin de .parent
+        log_dir = Path(self._cfg.get("results", "output_dir",
+                       default=f"results/{self._dataset}"))
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "run.log"
 
@@ -273,11 +291,12 @@ class Tracker:
         self._global_start = time.time()
 
         # Ouvre le miroir terminal (tout ce qui est printé ↔ sauvegardé)
+        # [S13] terminal_{model}_{mode}.log dans results/{dataset}/ (global)
         try:
             _console_dir = Path(self._cfg.get(
-                "results", f"{self._mode}_dir",
-                default=f"results/{self._dataset}/{self._mode}"
-            )).parent
+                "results", "output_dir",
+                default=f"results/{self._dataset}"
+            ))
             _console_dir.mkdir(parents=True, exist_ok=True)
             _console_path = _console_dir / f"terminal_{self._model_name}_{self._mode}.log"
             self._console_log_fh = open(_console_path, "w", encoding="utf-8")
@@ -406,6 +425,30 @@ class Tracker:
         run = mlflow.start_run(run_name=run_name, nested=True)
         self._child_run_id = run.info.run_id
         self.info(f"  Child run démarré : {run_name} (run_id={self._child_run_id[:8]}...)")
+
+        # E23 — LoggedModel entity : 1 entité par loss (hors trial Optuna)
+        self._current_model_id = None
+        if self._logged_model_enabled and not loss_name.startswith("trial_"):
+            try:
+                lm = mlflow.initialize_logged_model(
+                    name=f"{self._model_name}_{loss_name}",
+                    source_run_id=self._child_run_id,
+                    model_type="siamese_encoder",
+                    tags={
+                        "dataset": self._dataset,
+                        "loss":    loss_name,
+                        "mode":    self._mode,
+                    },
+                )
+                self._current_model_id = lm.model_id
+                self.info(
+                    f"  LoggedModel créé : {lm.name} "
+                    f"(model_id={self._current_model_id[:8]}...)"
+                )
+            except Exception as _exc:
+                self.warning(f"  [E23] initialize_logged_model() ignoré : {_exc}")
+                self._current_model_id = None
+
         return self._child_run_id
 
     def end_child_run(self, loss_name: str = "", final_metrics: Optional[dict] = None) -> None:
@@ -438,6 +481,9 @@ class Tracker:
 
         # E3 — ferme le log dédié loss
         self._close_loss_log()
+
+        # E23 — reset model_id (loss terminée)
+        self._current_model_id = None
 
         mlflow.end_run()
         self.info(f"  Child run terminé")
@@ -546,7 +592,11 @@ class Tracker:
                 pass
 
         if summary:
-            mlflow.log_metrics(summary)
+            # E23 — lie les métriques finales (test) à l'entité LoggedModel
+            if self._logged_model_enabled and self._current_model_id:
+                mlflow.log_metrics(summary, model_id=self._current_model_id)
+            else:
+                mlflow.log_metrics(summary)
         self.info(f"  log_final_run_metrics({loss_name}) : {len(summary)} clés")
 
 
@@ -596,7 +646,11 @@ class Tracker:
             log_dict["lr"] = float(metrics["lr_current"])
 
         if log_dict:
-            mlflow.log_metrics(log_dict, step=epoch)
+            # E23 — lie les métriques epoch à l'entité LoggedModel si activé
+            if self._logged_model_enabled and self._current_model_id:
+                mlflow.log_metrics(log_dict, step=epoch, model_id=self._current_model_id)
+            else:
+                mlflow.log_metrics(log_dict, step=epoch)
 
 
     # ── Log Artifacts ─────────────────────────────────────────────────────────
@@ -1181,8 +1235,9 @@ class Tracker:
         E18 — Log structuré 3 parties : header + hyperparams, puis sections
               PARTIE 1/2/3 écrites dynamiquement (log_epoch_detail + log_test_section).
         """
-        # [S8-2] logs/{model_name}/ — viz/plots.py lit via get_logs_dir(model_name=...)
-        logs_dir = self._results_dir / "logs" / self._model_name
+        # [S13] logs/ directement sous _results_dir = results/{ds}/{model}/normal/
+        # Plus de sous-dossier model_name (déjà dans le chemin)
+        logs_dir = self._results_dir / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_path = logs_dir / f"run_{loss_name}.log"
         self._loss_log_fh = open(log_path, "w", encoding="utf-8")
@@ -1880,9 +1935,6 @@ class Tracker:
                 extra_metrics=[composite_metric],
                 evaluator_config={"log_model_explainability": False},
             )
-            # Log ROC AUC séparé (calculé depuis les scores bruts continus)
-            mlflow.log_metric(f"eval_{loss_name}_roc_auc", roc_auc_val)
-
             comp_val = float(eval_result.metrics.get("composite", 0.0))
             f1_val   = float(eval_result.metrics.get("f1_score",  0.0))
             self.info(
@@ -1893,6 +1945,35 @@ class Tracker:
                 f"FP={eval_result.metrics.get('false_positives', '?')}  "
                 f"FN={eval_result.metrics.get('false_negatives', '?')}"
             )
+
+            # E23 — LoggedModel : lie ROC AUC + dataset de test à l'entité modèle
+            if self._logged_model_enabled and self._current_model_id:
+                try:
+                    test_dataset = mlflow.data.from_pandas(
+                        eval_df,
+                        name=f"test_{self._dataset}",
+                        targets="label",
+                    )
+                    # Lien métriques → LoggedModel → dataset (comme l'exemple MLflow 3)
+                    mlflow.log_metrics(
+                        {"eval_roc_auc": roc_auc_val, "eval_composite": comp_val},
+                        model_id=self._current_model_id,
+                        dataset=test_dataset,
+                    )
+                    # Enregistre le dataset dans l'onglet Datasets de l'UI MLflow
+                    mlflow.log_input(test_dataset, context="test")
+                    self.info(
+                        f"  [E23] LoggedModel lié au dataset test_{self._dataset} "
+                        f"(model_id={self._current_model_id[:8]}...)"
+                    )
+                except Exception as _exc_lm:
+                    self.warning(f"  [E23] log_input/log_metrics dataset ignoré : {_exc_lm}")
+                    # fallback : log ROC AUC sans liaison
+                    mlflow.log_metric(f"eval_{loss_name}_roc_auc", roc_auc_val)
+            else:
+                # Pas de LoggedModel — log classique
+                mlflow.log_metric(f"eval_{loss_name}_roc_auc", roc_auc_val)
+
         except Exception as _exc:
             self.warning(f"  [Eval] mlflow.evaluate({loss_name}) échoué : {_exc}")
 

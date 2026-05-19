@@ -1,6 +1,6 @@
 # Fiche Technique — tracker.py
 
-> Chemin : `core/tracker.py` · Rôle : interface unique MLflow + logger console/fichiers + progress bars · Statut : ✅ FINAL v1.2
+> Chemin : `core/tracker.py` · Rôle : interface unique MLflow + logger console/fichiers + progress bars · Statut : ✅ FINAL v1.5
 
 ## 1. Rôle
 
@@ -15,18 +15,25 @@
 
 ### Parent / Child runs
 1. `start_parent_run()` : timer global, ferme tout run actif résiduel, ouvre le run MLflow du modèle, affiche le bloc START.
-2. `start_child_run(loss_name)` : timer loss, numérotation 1-based, ouvre les logs dédiés (`_open_loss_log`), ferme un child run résiduel sans toucher au parent, ouvre le child run `nested=True`.
-3. `end_child_run()` : affiche durée/composite/statut, ferme les logs dédiés, `mlflow.end_run()`.
+2. `start_child_run(loss_name)` : timer loss, numérotation 1-based, ouvre les logs dédiés (`_open_loss_log`), ferme un child run résiduel sans toucher au parent, ouvre le child run `nested=True`. **[E23]** Si `logged_model: true` et hors trial Optuna : `mlflow.initialize_logged_model(name="{model}_{loss}", source_run_id, model_type="siamese_encoder", tags={dataset, loss, mode})` → stocke `_current_model_id`.
+3. `end_child_run()` : affiche durée/composite/statut, ferme les logs dédiés, **[E23]** reset `_current_model_id = None`, `mlflow.end_run()`.
 4. `end_parent_run()` : temps total, best loss, décision (DEPLOY ≥0.85 / REVIEW ≥0.75 / REJECT), `mlflow.end_run()`.
 
 ### Logging par epoch — format dual
-`log_epoch_metrics()` logue dans MLflow avec `step=epoch` (courbes : `composite_val`, `auc_val`, `f1_val`, `recall_val`, `precision_val`, `accuracy_val`, `gap`, `loss_val/train`, `lr`).
+`log_epoch_metrics()` logue dans MLflow avec `step=epoch` (courbes : `composite_val`, `auc_val`, `f1_val`, `recall_val`, `precision_val`, `accuracy_val`, `gap`, `loss_val/train`, `lr`). **[E23]** Si `_logged_model_enabled` : `mlflow.log_metrics(..., model_id=_current_model_id)` — chaque point de courbe est lié à l'entité LoggedModel.
 `log_epoch_detail()` écrit dans **les deux fichiers** :
 - `run_{loss}.log` : ligne de tableau structuré lisible (Ep, Composite, AUC, F1, Recall, Precision, L.train, L.val, LR, Gap, Status) + marqueur ★ BEST.
 - `run_{loss}.jsonl` : un objet JSON par ligne (epoch, train/val_loss, composite, auc, f1, recall, precision, gap, status, lr, is_best) — consommé par `viz/plots.py` pour G01/G02/G14/G15.
 
 ### Métriques finales / artefacts
-`log_final_run_metrics()` logue le résumé test (`test_*`, confusion matrix, best_epoch, final_gap, delta_generalization). `log_artifact` / `log_figure` / `log_all_figures` poussent `model.pt`, `metrics.json`, prédictions et PNG dans MLflow.
+`log_final_run_metrics()` logue le résumé test (`test_*`, confusion matrix, best_epoch, final_gap, delta_generalization). **[E23]** Si `_logged_model_enabled` : `mlflow.log_metrics(summary, model_id=_current_model_id)`. `log_artifact` / `log_figure` / `log_all_figures` poussent `model.pt`, `metrics.json`, prédictions et PNG dans MLflow.
+
+### [E23] MLflow 3 LoggedModel — dataset linkage
+`log_mlflow_evaluation()` : après `mlflow.evaluate()`, si `_logged_model_enabled` :
+1. `mlflow.data.from_pandas(eval_df, name="test_{dataset}", targets="label")` → `test_dataset`
+2. `mlflow.log_metrics({"eval_roc_auc": ..., "eval_composite": ...}, model_id=_current_model_id, dataset=test_dataset)` — lie les métriques d'évaluation à l'entité ET au dataset.
+3. `mlflow.log_input(test_dataset, context="test")` — enregistre le dataset dans l'onglet "Datasets" de l'UI MLflow 3.
+Résultat UI : onglet **"Models"** → liste des LoggedModels (`tfidf_bce`, `tfidf_focal`, ...) comparables ; onglet **"Datasets"** → lien direct modèle ↔ jeu de test.
 
 ### Rapport / progress / Optuna
 `save_run_report()` → `run_report.json` (best_loss + decision + 4 losses). `print_loss_summary()` : résumé console enrichi (TP/TN/FP/FN, near-miss, explication du gap, delta). `log_epoch_progress` / `log_batch_progress` : barres overwrite `\r` + ETA (console uniquement). `start_optuna` / `log_trial_progress` / `end_optuna` : header, summary par trial, summary final + Top 5 + importance fANOVA, sauvegarde `optuna_{strategy}.json`.
@@ -37,11 +44,12 @@
 |---------|------|
 | `TrackerError` | Exception unifiée (format `═══`) |
 | `start/end_parent_run` | Parent run MLflow (modèle) |
-| `start/end_child_run` | Child run imbriqué (loss) |
+| `start/end_child_run` | Child run imbriqué (loss) — E23 : crée/reset LoggedModel entity |
 | `log_params` | Hyperparamètres (chunked par 100) |
-| `log_epoch_metrics` | Courbes MLflow par epoch |
+| `log_epoch_metrics` | Courbes MLflow par epoch — E23 : `model_id` lié |
 | `log_epoch_detail` | Format dual `.log` + `.jsonl` |
-| `log_final_run_metrics` | Résumé test (`test_*`) |
+| `log_final_run_metrics` | Résumé test (`test_*`) — E23 : `model_id` lié |
+| `_current_model_id` | ID entité LoggedModel (None si disabled/trial) |
 | `log_artifact / log_all_figures` | Artefacts + PNG |
 | `_write_holdout_log` | Bloc résumé pour le holdout |
 | `save_run_report` | `run_report.json` |
@@ -59,11 +67,14 @@
 - **Console vs fichier** : si colorama disponible, le handler console du logger est supprimé pour éviter le triple affichage ; les progress bars `\r` n'écrivent que sur la console.
 - **Guard non-numériques** : `log_summary_metrics` / `log_final_run_metrics` ignorent les valeurs non castables en float (status, loss_name) via `try/except`.
 - **`end_child_run` dans `finally`** : trainer.py doit l'appeler en `finally` pour garantir la fermeture même en cas d'exception.
+- **[E23] `initialize_logged_model` silencieux sur trial Optuna** : `loss_name.startswith("trial_")` → pas de LoggedModel créé (ne pollue pas l'onglet Models avec 50+ entités trial). Activé uniquement pour les 4 losses normales/tunées.
+- **[E23] Fallback si `initialize_logged_model` échoue** : `try/except` dans `start_child_run` — `_current_model_id = None`, `log_epoch_metrics`/`log_final_run_metrics` tombent dans le chemin classique sans `model_id`.
+- **[E23] `eval_df` dataset** : contient `score`, `label`, `prediction` — 3 colonnes seulement. Le `mlflow.data.from_pandas` crée un dataset reproductible (hash SHA256) → même dataset reconnu entre re-runs.
 
 ## 6. MIT mapping
 
 - **L1** : Reproductibilité (run_id unique tracé, tous les hyperparamètres logués), Empirical evaluation (métriques par epoch), Early Stopping (best_epoch logué), Overfitting (gap logué — calculé par evaluator.py).
-- **L2** : Généralisation cross-domain (delta logué), nested runs MLflow (Parent → Child).
+- **L2** : Généralisation cross-domain (delta logué), nested runs MLflow (Parent → Child), LoggedModel entities (E23) — traçabilité complète modèle ↔ métriques ↔ dataset.
 
 ## 7. Tests
 

@@ -61,6 +61,12 @@ preprocessor:
   tfidf_ngram_range:  [2, 4]
   tfidf_min_df:       2
   tfidf_sublinear_tf: true
+  # [S13] Dual-vectorizer désactivé : restaurants homogène, char_wb [2,4] optimal
+  # focal 0.945 / triplet 0.988 → aucun bénéfice attendu du word vectorizer
+  tfidf_use_dual:           false
+  tfidf_vocab_size_word:    8000
+  tfidf_ngram_range_word:   [1, 2]
+  tfidf_stop_words_word:    null
   special_tokens:
     PAD: 0                    # TOUS les modèles
     UNK: 1                    # TOUS les modèles
@@ -85,11 +91,12 @@ preprocessor:
 losses:
   enabled: [bce, focal, contrastive, triplet]
   bce:
-    label_smoothing: 0.005
+    label_smoothing: 0.05     # [S13] 0.005 → 0.05 : régularisation réellement effective
+    # pas de pos_weight : restaurants équilibré (pos_neg_ratio=1.0)
   focal:
-    alpha: 0.75               # restaurants équilibré → alpha modéré
+    alpha: 0.75               # class-dépendant [S13] : positifs 0.75 / négatifs 0.25 — équilibré
     gamma: 1.0                # focus léger
-    label_smoothing: 0.005
+    label_smoothing: 0.05     # [S13] 0.005 → 0.05
   contrastive:
     margin: 1.0
     l2_normalize: true
@@ -162,6 +169,7 @@ mlflow:
   log_best_only: true
   tracing: true       # E21 — MLflow Tracing : spans par epoch → onglet Traces UI
   evaluation: true    # E22 — mlflow.evaluate() sur test set → artifacts évaluation
+  logged_model: true  # E23 — MLflow 3 LoggedModel : entité modèle par loss, métriques + dataset liés
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 8 — RESULTS
@@ -199,7 +207,7 @@ plots:
 tuning:
   enabled:          true
   n_trials:         50
-  n_startup_trials: 10
+  n_startup_trials: 5     # [S14-3] 10→5 : TPE s'active dès le trial 6 (avant 11)
   direction:        maximize
   storage:          sqlite:///results/restaurants/optuna.db
   timeout_bce_focal:   300

@@ -380,13 +380,21 @@ class Tuner:
             trial_config._cfg["losses"]["enabled"] = list(strategy_losses)
 
         # BUG-FIX #1 (suite) — réduire les epochs pour permettre plus de trials
-        # Facteur 0.25 → 1 trial ≈ 25% d'un run complet ≈ 90s → ~3 trials dans 300s
+        # Facteur 0.25 → 1 trial ≈ 25% d'un run complet → plusieurs trials/timeout
+        # [S14-1] Les epochs DOIVENT être écrits dans models.{model}.training :
+        #   get_training() priorise models.{model}.training SUR training_defaults.
+        #   Écrire dans training_defaults était silencieusement ignoré dès qu'un
+        #   modèle définit ses epochs (tfidf=120, char_cnn amazon=100) → les
+        #   trials tournaient en epochs PLEINS → timeout après 1-2 trials → TPE
+        #   jamais atteint (n_startup_trials random uniquement).
         epoch_factor = 0.25
-        td = trial_config._cfg.get("training_defaults", {})
-        for epoch_key in ["epochs_bce", "epochs_focal", "epochs_contrastive", "epochs_triplet"]:
-            orig = td.get(epoch_key, 80)
-            td[epoch_key] = max(8, int(orig * epoch_factor))
-        trial_config._cfg.setdefault("training_defaults", {}).update(td)
+        mtrain = (trial_config._cfg.setdefault("models", {})
+                                   .setdefault(model_name, {})
+                                   .setdefault("training", {}))
+        for epoch_key in ["epochs_bce", "epochs_focal",
+                          "epochs_contrastive", "epochs_triplet"]:
+            orig = self.config.get_training(model_name, epoch_key, default=60)
+            mtrain[epoch_key] = max(8, int(orig * epoch_factor))
 
         # Suggère et injecte les hyperparamètres
         self._suggest_hyperparams(trial, strategy_name, trial_config, model_name)
@@ -586,20 +594,33 @@ class Tuner:
         target_config: Config,
     ) -> None:
         """
-        Injecte best_params dans config pour le run final tuned.
-        Ignore les clés internes (_best_value, _strategy).
+        [S14-2] Injecte best_params dans models.{model}.tuning_best.{stratégie}.
+
+        Avant : écriture à plat dans models.{model}.training → appel sur les 3
+        stratégies écrasait lr/dropout/... (triplet écrasait bce_focal). Le run
+        tuned utilisait alors UN seul jeu pour les 4 losses.
+
+        Maintenant : chaque stratégie a son entrée tuning_best dédiée.
+        Trainer._apply_loss_tuning() applique la bonne entrée PAR loss
+        → bce/focal ↔ bce_focal, contrastive ↔ contrastive, triplet ↔ triplet.
+        Aucun écrasement entre stratégies.
         """
-        skip_keys = {"_best_value", "_strategy"}
-        for key, value in best_params.items():
-            if key in skip_keys:
-                continue
-            if key == "margin":
-                # margin → losses section
-                strategy = best_params.get("_strategy", "")
-                loss_key = "contrastive" if "contrastive" in strategy else "triplet"
-                target_config._cfg["losses"][loss_key]["margin"] = value
-            else:
-                target_config._cfg["models"][model_name]["training"][key] = value
+        strategy = best_params.get("_strategy", "")
+        if not strategy:
+            logger.warning("[Tuner] _apply_best_params : _strategy absent — skip")
+            return
+
+        clean = {
+            k: v for k, v in best_params.items()
+            if k not in ("_best_value", "_strategy")
+        }
+        tuning_best = (target_config._cfg
+                       .setdefault("models", {})
+                       .setdefault(model_name, {})
+                       .setdefault("tuning_best", {}))
+        existing = tuning_best.get(strategy) or {}
+        tuning_best[strategy] = {**existing, **clean}
+        logger.info(f"[Tuner] tuning_best.{strategy} ← {clean}")
 
 
     def _tracker_callback(self, study, trial) -> None:

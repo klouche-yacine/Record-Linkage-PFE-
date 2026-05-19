@@ -34,7 +34,7 @@
 #
 #  [✅ E1] LossError(Exception)     — format ═══ cohérent ConfigError
 #  [✅ E2] BCELoss(nn.Module)       — label_smoothing + pos_weight + clamp
-#  [✅ E3] FocalLoss(nn.Module)     — alpha/gamma par dataset + label_smoothing
+#  [✅ E3] FocalLoss(nn.Module)     — alpha (class-dépendant α_t) /gamma + label_smoothing
 #  [✅ E4] ContrastiveLoss(nn.Module)— cosine distance + normalisation L2
 #  [✅ E5] TripletLoss(nn.Module)   — cosine distance + guard shapes
 #  [✅ E6] build_loss(name, params) — factory stateless → nn.Module
@@ -170,13 +170,16 @@ class FocalLoss(nn.Module):
     Formule :
         p_t = ŷ     si y=1
               1-ŷ   si y=0
-        L = -α · (1 - p_t)^γ · log(p_t)
+        α_t = α     si y=1   (positif)      ← [S13] class-dépendant
+              1-α   si y=0   (négatif)
+        L = -α_t · (1 - p_t)^γ · log(p_t)
 
-    γ=0 → identique à BCE (test T4 le vérifie)
+    γ=0 → α_t·BCE pondéré par classe (test T4 vérifie γ=0)
     γ>0 → down-weight les exemples faciles, focus sur les cas difficiles
+    α   → équilibrage de classe : α haut favorise les positifs (recall)
 
     Paramètres par dataset (depuis YAML via build_loss) :
-        restaurants   : alpha=0.75, gamma=1.0
+        restaurants   : alpha=0.75, gamma=1.0   (équilibré → α modéré)
         amazon_google : alpha=0.85, gamma=2.0   ← déséquilibré pos_neg=2.0
         dblp_acm      : alpha=0.80, gamma=1.5
 
@@ -229,10 +232,15 @@ class FocalLoss(nn.Module):
         # p_t = ŷ si y=1 (MATCH), 1-ŷ si y=0 (NON-MATCH)
         p_t = torch.where(labels > 0.5, scores, 1.0 - scores)
 
-        # MIT L1 — Focal Loss : -α·(1-p_t)^γ·log(p_t)
-        log_pt      = torch.log(p_t)                      # stabilisé par clamp
+        # MIT L1 — Focal Loss : -α_t·(1-p_t)^γ·log(p_t)
+        # [S13] α class-dépendant : α_t = α si y=1, (1-α) si y=0
+        #   → c'est le VRAI class-balancing de Focal Loss (Lin et al. 2017).
+        #   Avant : α constant → ne faisait que scaler la loss, zéro équilibrage.
+        #   amazon α=0.85 → positifs 0.85, négatifs 0.15 → favorise le recall.
+        alpha_t      = torch.where(labels > 0.5, self.alpha, 1.0 - self.alpha)
+        log_pt       = torch.log(p_t)                     # stabilisé par clamp
         focal_weight = (1.0 - p_t).pow(self.gamma)        # down-weight faciles
-        loss         = -self.alpha * focal_weight * log_pt
+        loss         = -alpha_t * focal_weight * log_pt
 
         # MIT L1 — Empirical Loss
         if self.reduction == "mean":
@@ -523,13 +531,16 @@ if __name__ == "__main__":
     assert not torch.isnan(scores_g.grad).any(), "[!!] T3 gradient NaN"
     print(f"[T3][OK] BCELoss gradient présent et non-NaN  — MIT L1 Backprop")
 
-    # ── T4 : FocalLoss — gamma=0 ≡ BCE ───────────────────────────────────────
+    # ── T4 : FocalLoss — gamma=0, alpha=0.5 ≡ 0.5·BCE ────────────────────────
+    # [S13] α class-dépendant : avec α=0.5 → α_t=0.5 pour les 2 classes (neutre)
+    #   → Focal(γ=0, α=0.5) = 0.5·BCE par élément. γ=0 retire la modulation focale.
     scores_f = torch.rand(B).clamp(0.01, 0.99)
     labels_f = torch.randint(0, 2, (B,)).float()
-    val_focal0 = FocalLoss(alpha=1.0, gamma=0.0)(scores_f, labels_f).item()
+    val_focal0 = FocalLoss(alpha=0.5, gamma=0.0)(scores_f, labels_f).item()
     val_bce0   = BCELoss()(scores_f, labels_f).item()
-    assert abs(val_focal0 - val_bce0) < 1e-4, f"[!!] T4 Focal(gamma=0) ≠ BCE : {val_focal0:.5f} vs {val_bce0:.5f}"
-    print(f"[T4][OK] FocalLoss(gamma=0) ≡ BCE : {val_focal0:.5f} ≈ {val_bce0:.5f}  — MIT L1 Focal")
+    assert abs(val_focal0 - 0.5 * val_bce0) < 1e-4, \
+        f"[!!] T4 Focal(gamma=0, alpha=0.5) ≠ 0.5·BCE : {val_focal0:.5f} vs {0.5*val_bce0:.5f}"
+    print(f"[T4][OK] FocalLoss(gamma=0, alpha=0.5) ≡ 0.5·BCE : {val_focal0:.5f} ≈ {0.5*val_bce0:.5f}  — MIT L1 Focal")
 
     # ── T5 : FocalLoss — gamma=2 down-weight exemple facile ──────────────────
     focal2 = FocalLoss(alpha=1.0, gamma=2.0)

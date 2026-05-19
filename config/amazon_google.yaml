@@ -65,6 +65,13 @@ preprocessor:
   tfidf_ngram_range:  [2, 4]
   tfidf_min_df:       2
   tfidf_sublinear_tf: true
+  # [S13] Dual-vectorizer : char_wb [2,4] + word [1,2] → concat → MLP (MIT L1 Feature Eng.)
+  # Récupère les FN "apple remote" / "delphi 2006" que char seul rate
+  # stop_words="english" sur word → filtre "software","mac","windows" → réduit FP
+  tfidf_use_dual:           true
+  tfidf_vocab_size_word:    8000
+  tfidf_ngram_range_word:   [1, 2]
+  tfidf_stop_words_word:    "english"
   special_tokens:
     PAD: 0
     UNK: 1
@@ -90,11 +97,12 @@ preprocessor:
 losses:
   enabled: [bce, focal, contrastive, triplet]
   bce:
-    label_smoothing: 0.005
+    label_smoothing: 0.05      # [S13] 0.005 → 0.05 : régularisation réellement effective
+    pos_weight: 2.0            # [S13] compense pos_neg_ratio=2.0 → monte le recall BCE
   focal:
-    alpha: 0.85
+    alpha: 0.85                # class-dépendant [S13] : positifs 0.85 / négatifs 0.15
     gamma: 2.0
-    label_smoothing: 0.005
+    label_smoothing: 0.05      # [S13] 0.005 → 0.05
   contrastive:
     margin: 1.5                  # v3 : 0.8 → 1.5 (séparation plus forte → réduit TN=0 sur cross-domain)
     l2_normalize: true
@@ -165,6 +173,7 @@ mlflow:
   log_best_only: true
   tracing: true       # E21 — MLflow Tracing : spans par epoch → onglet Traces UI
   evaluation: true    # E22 — mlflow.evaluate() sur test set → artifacts évaluation
+  logged_model: true  # E23 — MLflow 3 LoggedModel : entité modèle par loss, métriques + dataset liés
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 8 — RESULTS
@@ -202,7 +211,7 @@ plots:
 tuning:
   enabled:          true
   n_trials:         50
-  n_startup_trials: 10
+  n_startup_trials: 5     # [S14-3] 10→5 : TPE s'active dès le trial 6 (avant 11)
   direction:        maximize
   storage:          sqlite:///results/amazon_google/optuna.db
   timeout_bce_focal:   600     # ×2 vs restaurants → dataset plus grand
@@ -351,18 +360,18 @@ models:
       emb_dim:      0
       hidden_dim:   256
       dropout:      0.5          # v3 : 0.3 → 0.5 (plus de régularisation → moins de mémorisation)
-      lr:           3.0e-4      # v3 : 1e-3 → 3e-4 (convergence plus lente → apprentissage progressif)
+      lr:           1.0e-4      # [S13] 3e-4 → 1e-4 : BCE/focal convergent trop vite (best_epoch=6), LR plus faible
       batch_size:   64
-      weight_decay: 1.0e-4
+      weight_decay: 5.0e-4      # [S13] 1e-4 → 5e-4 : régularisation L2 plus forte → réduit gap 0.47
       epochs_bce:         120   # v3 : 60 → 120
       epochs_contrastive: 80    # v3 : 50 → 80
       epochs_triplet:     80    # v3 : 60 → 80
       patience_bce:         40  # v3 : 30 → 40
       patience_contrastive: 30  # v3 : 20 → 30
       patience_triplet:     30  # v3 : 20 → 30
-      scheduler:          null
-      warmup_epochs:      0
-      warmup_start_lr:    0.0
+      scheduler:          cosine    # [S13] null → cosine : MIT L2, descente LR progressive
+      warmup_epochs:      10        # [S13] 0 → 10 : empêche convergence trop agressive epochs 1-6
+      warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
       confidence_threshold: null
@@ -405,17 +414,17 @@ models:
       pool_type:    mix_pool
       use_residual: true
       dropout:      0.25  # amazon : grand dataset, régularisation modérée
-      lr:           1.0e-3
+      lr:           1.0e-4      # [S13] 1e-3 → 1e-4 : convergeait epoch 3-4 → 3 losses OVERFIT
       batch_size:   64
-      weight_decay: 1.0e-5
-      epochs_bce:         60
+      weight_decay: 1.0e-4      # [S13] 1e-5 → 1e-4 : régularisation L2 (conv net → modéré vs tfidf 5e-4)
+      epochs_bce:         100   # [S13] 60 → 100 : lr abaissé → convergence plus lente
       epochs_contrastive: 50
       epochs_triplet:     40
-      patience_bce:         30
+      patience_bce:         40  # [S13] 30 → 40 : aligné sur epochs_bce
       patience_contrastive: 20
       patience_triplet:     10
-      scheduler:          null
-      warmup_epochs:      5  # amazon : dataset 5× plus grand, warmup progressif
+      scheduler:          cosine    # [S13] null → cosine : descente LR progressive (MIT L2)
+      warmup_epochs:      10        # [S13] 5 → 10 : empêche convergence trop agressive
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false

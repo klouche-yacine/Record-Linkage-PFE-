@@ -44,6 +44,7 @@ Ce fichier centralise TOUS les paramètres pour le dataset `amazon_google` (data
 - `numeric_to_str_columns: [price]` indispensable : `price` numérique doit être converti en chaîne avant tokenisation (sinon erreur de traitement texte).
 - `temperature_init: 2.0` critique : avec t=5.0 (ancien) → frontière cosine 0.277 → ~851 FP cross-domain. Si la clé manque, fallback codé en dur à 5.0.
 - `tuning.enabled: true` → `generate_configs.py` émet un warning (recommande false en dev).
+- `tuning.n_startup_trials: 5` (S14, était 10) — TPE s'active dès le trial 6.
 - Dataset hétérogène : `stratify_by_cluster` doit rester `false` (pas de cluster commun aux deux sources).
 
 ## 6. Notes utiles

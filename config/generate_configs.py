@@ -91,6 +91,9 @@ MODEL_SPECIFIC_KEYS = {
 PREPROCESSOR_TFIDF_KEYS = [
     "tfidf_vocab_size", "tfidf_analyzer", "tfidf_ngram_range",
     "tfidf_min_df", "tfidf_sublinear_tf",
+    # [S13] Dual-vectorizer : char_wb [2,4] + word [1,2] → concat → MLP
+    "tfidf_use_dual", "tfidf_vocab_size_word",
+    "tfidf_ngram_range_word", "tfidf_stop_words_word",
 ]
 
 # Hard mining uniquement sur ces modèles

@@ -556,6 +556,12 @@ Paramètres JAMAIS modifiés par Optuna :
   focal_alpha, focal_gamma  (fixés par dataset)
 
 deepcopy(config) OBLIGATOIRE avant chaque trial
+
+[S14] Trials en epochs réduits (x0.25) écrits dans models.{model}.training
+      (sinon ignorés par get_training → timeout avant la phase TPE).
+[S14] best_params → models.{model}.tuning_best.{stratégie}. Au run tuné,
+      Trainer._apply_loss_tuning() applique l'entrée de CHAQUE loss
+      (bce/focal->bce_focal, contrastive, triplet) — aucun écrasement.
 ```
 
 ### MLflow — Experiment Tracking

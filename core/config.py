@@ -364,7 +364,7 @@ class Config:
 
     # ──────────────────────────────────────────────────────────────────────────
     # CHEMINS RÉSULTATS
-    # Structure : results/<dataset>/normal|tuned/<model>/<loss>/
+    # Structure : results/<dataset>/<model>/normal|tuned/<loss>/
     # ──────────────────────────────────────────────────────────────────────────
     def _build_run_dir(
         self,
@@ -375,6 +375,10 @@ class Config:
         """
         Construit le chemin de base pour un run.
         mode = "normal" | "tuned"
+
+        Nouvelle structure (S13) : model en premier, puis mode.
+          results/{dataset}/{model}/normal/{loss}/
+          results/{dataset}/{model}/tuned/{loss}/
 
         Pour dblp_acm (holdout) : mode="tuned" est permis —
         cela indique que la source (amazon_google) est le modèle tuned,
@@ -390,7 +394,7 @@ class Config:
                 f"loss='{loss}' invalide",
                 hint=f"Valeurs valides : {VALID_LOSSES}"
             )
-        return self.output_dir / mode / model_name / loss
+        return self.output_dir / model_name / mode / loss
 
     def get_output_dir(
         self,
@@ -459,13 +463,14 @@ class Config:
     def get_logs_dir(self, mode: str = "normal", model_name: str = None,
                      makedirs: bool = False) -> Path:
         """
-        results/{dataset}/{mode}/logs/{model_name}/
-        Chaque modèle a son propre sous-dossier → logs tfidf vs char_cnn séparés.
-        model_name=None → results/{dataset}/{mode}/logs/ (racine, usage interne).
+        Nouvelle structure (S13) :
+          results/{dataset}/{model}/normal|tuned/logs/
+        model_name=None → results/{dataset}/{mode}/logs/ (fallback interne sans modèle).
         """
-        path = self.output_dir / mode / "logs"
         if model_name:
-            path = path / model_name
+            path = self.output_dir / model_name / mode / "logs"
+        else:
+            path = self.output_dir / mode / "logs"
         if makedirs:
             path.mkdir(parents=True, exist_ok=True)
         return path

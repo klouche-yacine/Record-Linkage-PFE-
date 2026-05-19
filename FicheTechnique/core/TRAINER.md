@@ -14,7 +14,7 @@
 ## 3. Déroulé — ce qui se passe
 
 ### `__init__()`
-Lit `vocab_type`, `rdrop_alpha` (→ `use_rdrop` si > 0), `gradient_accumulation`, `warmup_epochs`, `cosine_T0/T_mult`, `gradient_clip`, `label_smoothing` depuis la config. Instancie `Preprocessor` ×2 (char + ngram) — via `from_cross_dataset()` si holdout — puis `DatasetLoader`, `Evaluator`, `Tracker`.
+Lit `vocab_type`, `rdrop_alpha` (→ `use_rdrop` si > 0), `gradient_accumulation`, `warmup_epochs`, `cosine_T0/T_mult`, `gradient_clip`, `label_smoothing` depuis la config. Instancie `Preprocessor` ×2 (char + ngram) — via `from_cross_dataset()` si holdout — puis `DatasetLoader`, `Evaluator`, `Tracker`. **[S14-2]** Prend un snapshot `_base_training` (deepcopy de `models.{model}.training`) et `_base_margins` (margins contrastive/triplet) : point de restauration pour `_apply_loss_tuning()`.
 
 ### `run()` — orchestration des 4 losses
 1. Ferme tout run MLflow actif résiduel ; `tracker.start_parent_run()` ; logue les stats dataset via `log_params()`.
@@ -24,6 +24,7 @@ Lit `vocab_type`, `rdrop_alpha` (→ `use_rdrop` si > 0), `gradient_accumulation
 5. Génère les graphiques agrégés (G08, G09, G12, G13) via `Plotter`.
 
 ### `_run_one_loss(loss_name)` — boucle epoch (mode normal)
+0. **[S14-2]** `_apply_loss_tuning(loss_name)` : restaure la base `training`/`margins` puis applique `models.{model}.tuning_best.{stratégie}` de la loss courante (bce/focal ↔ `bce_focal`, contrastive ↔ `contrastive`, triplet ↔ `triplet`). Valeurs `null` ignorées ; mode normal = no-op. Garantit que chaque loss part de la même base → zéro écrasement entre stratégies.
 1. `build_model_fn(config)` → `reset_parameters(seed=42)` → comparaison équitable des 4 losses.
 2. Si `needs_fit` (TF-IDF) : `fit()` sur le train (concat amazon+google si hétérogène) puis `save_fitted_state()`.
 3. Instancie `loss_fn`, `optimizer` (AdamW), `scheduler` (CosineAnnealingWarmRestarts) ; `start_child_run()` ; logue les hyperparamètres via `_get_hyperparams_dict()`.
@@ -56,6 +57,7 @@ Lit `vocab_type`, `rdrop_alpha` (→ `use_rdrop` si > 0), `gradient_accumulation
 | `TrainerError` | Exception unifiée (format `===`) |
 | `run()` | Orchestre les 4 losses + parent run |
 | `_run_one_loss()` | Cycle complet pour 1 loss |
+| `_apply_loss_tuning()` | **[S14-2]** restaure la base puis applique `tuning_best.{stratégie}` de la loss (zéro écrasement entre losses) |
 | `_run_holdout()` | Holdout cross-domain multi-source |
 | `_evaluate_holdout_from_source()` | Charge un modèle source + delta |
 | `_get_holdout_test_loader()` | Test loader par vocab source (mémoïsé) |
@@ -77,7 +79,7 @@ Routes loss : `bce/focal` via `forward()` ; `contrastive` via `encode()` ×2 ; `
 - **grad_accum + warmup** : `_apply_grad_accum(do_scheduler_step=epoch >= warmup_epochs)` — le scheduler n'avance pas pendant le warmup, sinon warmup manuel et cosine entrent en conflit.
 - **Calibration metric learning** : contrastive/triplet peuvent avoir AUC≈1.0 mais F1=0 (sigmoid(t·cosine) pas encore calibré) — pas un collapse ; un BCE auxiliaire (`0.1·aux`) crée le chemin de gradient vers `temperature`.
 - **`triplet` skip silencieux** : `_compute_triplet_batch` retourne `None` si le batch n'a pas assez de positifs/négatifs.
-- **NaN loss** : warning + `break` propre de la boucle batch.
+- **NaN loss** (`nan_guard`, lu du YAML) : warning + `continue` + `optimizer.zero_grad()` → le batch fautif est sauté, pas toute l'epoch (corrigé S10-4/5, idem boucle val).
 - **Holdout multi-source** : impératif de reconstruire le test_loader avec le bon vocab — un `char_cnn` entraîné sur restaurants exige le vocab restaurants, sinon indices char faux.
 - Corrections historiques : B4/B5 (clés YAML `gradient_accumulation`/`rdrop_alpha`), B10 (`cosine_T_mult` lu du YAML), C_temp (temperature scaling val/test cohérent), C_df_train (concat amazon+google pour TF-IDF hétérogène), M1→M10 (signatures tracker).
 
