@@ -389,7 +389,11 @@ class Evaluator:
             for m in epoch_metrics_history
         ]
         n_epochs   = len(composites)
-        best_epoch = int(np.argmax(composites)) + 1  # 1-based
+        # np.argmax retourne le PREMIER max — on veut le DERNIER
+        # (tie-break trainer : même composite, val_loss plus bas → epoch plus tardive sauvée)
+        best_val_tmp = np.max(composites)
+        last_best_idx = int(np.where(np.array(composites) >= best_val_tmp - 1e-9)[0][-1])
+        best_epoch = last_best_idx + 1  # 1-based
         best_val   = composites[best_epoch - 1]
 
         # No convergence guard
