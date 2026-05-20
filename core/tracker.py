@@ -12,7 +12,7 @@
 #  Note      : device non utilisé — tracker.py ne manipule pas de tenseurs
 #  STATUT    : ✅ FINAL v1.5
 #  [C1] tracker ≠ tuner — zéro dépendance (couche 3 indépendants)
-#  [C2] run.log → results/{dataset}/run.log (pas dans normal/ ni tuned/)
+#  [C2] run.log → results/{dataset}/{model}/{mode}/run.log (propre à chaque modèle×mode)
 #  [C3] finally: end_child_run() obligatoire dans trainer.py (validé T11)
 #  [C4] get_params() → 5 clés tracker exactes définies
 #  [C5] Tracker LOGUE le gap — evaluator.py le CALCULE (doc MIT corrigée)
@@ -213,8 +213,8 @@ class Tracker:
     # ── Logger unifié ─────────────────────────────────────────────────────────
 
     def _build_logger(self) -> logging.Logger:
-        """Logger fichier (results/{dataset}/run.log) + console."""
-        logger = logging.getLogger(f"tracker.{self._dataset}.{self._model_name}")
+        """Logger fichier (results/{dataset}/{model}/{mode}/run.log) + console."""
+        logger = logging.getLogger(f"tracker.{self._dataset}.{self._model_name}.{self._mode}")
         logger.setLevel(logging.DEBUG)
         logger.propagate = False  # E1
 
@@ -230,13 +230,10 @@ class Tracker:
             ch.setFormatter(formatter)
             logger.addHandler(ch)
 
-        # Handler fichier — results/{dataset}/run.log (E2/C2)
-        # [C-fix I8] run.log toujours dans results/{dataset}/ (global, pas mode-specific)
-        # [S13] output_dir = results/{dataset}/ → pas besoin de .parent
-        log_dir = Path(self._cfg.get("results", "output_dir",
-                       default=f"results/{self._dataset}"))
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "run.log"
+        # Handler fichier — results/{dataset}/{model}/{mode}/run.log
+        # Chaque modèle×mode a son propre run.log, zéro écrasement entre modèles.
+        self._results_dir.mkdir(parents=True, exist_ok=True)
+        log_path = self._results_dir / "run.log"
 
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setLevel(logging.DEBUG)
@@ -291,14 +288,10 @@ class Tracker:
         self._global_start = time.time()
 
         # Ouvre le miroir terminal (tout ce qui est printé ↔ sauvegardé)
-        # [S13] terminal_{model}_{mode}.log dans results/{dataset}/ (global)
+        # results/{dataset}/{model}/{mode}/terminal.log — propre à chaque modèle×mode
         try:
-            _console_dir = Path(self._cfg.get(
-                "results", "output_dir",
-                default=f"results/{self._dataset}"
-            ))
-            _console_dir.mkdir(parents=True, exist_ok=True)
-            _console_path = _console_dir / f"terminal_{self._model_name}_{self._mode}.log"
+            self._results_dir.mkdir(parents=True, exist_ok=True)
+            _console_path = self._results_dir / "terminal.log"
             self._console_log_fh = open(_console_path, "w", encoding="utf-8")
         except Exception as _e:
             self._console_log_fh = None

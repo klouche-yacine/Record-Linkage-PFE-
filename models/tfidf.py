@@ -494,6 +494,11 @@ class TFIDFEncoder(SiameseBase):
             self._vectorizer_word = None
             self._real_vocab_word = 0
 
+        # Sync use_dual avec ce qui est réellement dans le pkl — indispensable pour
+        # le holdout cross-domain : le modèle est construit depuis la config dblp
+        # (use_dual=False) mais le pkl amazon a un word vectorizer (use_dual=True).
+        # Sans ce sync, encode() n'applique pas le word branch → shape mismatch MLP.
+        self.use_dual = (self._vectorizer_word is not None and self._real_vocab_word > 0)
         self._build_mlp(real_vocab, self._real_vocab_word)
         self._is_fitted = True
         logger.info(f"[tfidf] vectorizer chargé ← {path}")
@@ -1247,7 +1252,7 @@ def _run_optuna_and_tuned(dataset_name: str) -> None:
       TPE sampler + MedianPruner → best_params sauvegardés dans tuning_best YAML
     Étape 2 — Entraînement tuned :
       Trainer(mode="tuned") → lit tuning_best depuis YAML
-      Résultats sauvegardés dans results/{dataset}/tuned/tfidf/{loss}/
+      Résultats sauvegardés dans results/{dataset}/tfidf/tuned/{loss}/
     """
     from core.config  import Config
     from core.tracker import Tracker
@@ -1461,14 +1466,14 @@ def _run_holdout() -> None:
     # ── Détection modèles disponibles ────────────────────────────────────────
     def _has_mode(dataset: str, mode: str) -> bool:
         return any(
-            Path(f"results/{dataset}/{mode}/tfidf/{loss}/model.pt").exists()
+            Path(f"results/{dataset}/tfidf/{mode}/{loss}/model.pt").exists()
             for loss in ["bce", "focal", "contrastive", "triplet"]
         )
 
     def _best_composite_for_mode(dataset: str, mode: str) -> float:
         best = 0.0
         for loss in ["bce", "focal", "contrastive", "triplet"]:
-            mp = Path(f"results/{dataset}/{mode}/tfidf/{loss}/metrics.json")
+            mp = Path(f"results/{dataset}/tfidf/{mode}/{loss}/metrics.json")
             if mp.exists():
                 try:
                     with open(mp) as f:
@@ -1604,8 +1609,8 @@ def main_menu():
         print("  [6]  Optuna + tuned amazon_google           (prérequis : [3])")
         print("  [0]  Quitter → Phase D décision + git commit")
         print(_sep('─'))
-        print("  Logs     : results/{dataset}/normal/logs/run_{loss}.log")
-        print("  Tuned    : results/{dataset}/tuned/tfidf/{loss}/")
+        print("  Logs     : results/{dataset}/tfidf/{mode}/run.log  |  terminal.log")
+        print("  Loss logs: results/{dataset}/tfidf/{mode}/logs/run_{loss}.log")
         print("  MLflow   : http://localhost:5000")
         print(_sep('─'))
 

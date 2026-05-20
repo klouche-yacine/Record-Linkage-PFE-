@@ -501,7 +501,7 @@ def _print_logs_info(dataset_name: str) -> None:
 
 def _has_mode(dataset: str, mode: str) -> bool:
     return any(
-        Path(f"results/{dataset}/{mode}/ngram_cnn/{loss}/model.pt").exists()
+        Path(f"results/{dataset}/ngram_cnn/{mode}/{loss}/model.pt").exists()
         for loss in ["bce", "focal", "contrastive", "triplet"]
     )
 
@@ -510,7 +510,7 @@ def _best_composite_for_mode(dataset: str, mode: str) -> float:
     import json as _json
     best = 0.0
     for loss in ["bce", "focal", "contrastive", "triplet"]:
-        mp = Path(f"results/{dataset}/{mode}/ngram_cnn/{loss}/metrics.json")
+        mp = Path(f"results/{dataset}/ngram_cnn/{mode}/{loss}/metrics.json")
         if mp.exists():
             try:
                 with open(mp) as f:
@@ -1034,7 +1034,8 @@ def main_menu() -> None:
         print("  [6]  Optuna + tuned amazon_google")
         print("  [0]  Quitter → Phase D décision + git commit")
         print(_sep('─'))
-        print("  Logs   : results/{dataset}/normal/logs/run_{loss}.log")
+        print("  Logs   : results/{dataset}/ngram_cnn/{mode}/run.log  |  terminal.log")
+        print("  Loss logs: results/{dataset}/ngram_cnn/{mode}/logs/run_{loss}.log")
         print("  MLflow : http://localhost:5000")
         print(_sep('─'))
 

@@ -528,7 +528,7 @@ def _print_logs_info(dataset_name: str) -> None:
 
 def _has_mode(dataset: str, mode: str) -> bool:
     return any(
-        Path(f"results/{dataset}/{mode}/char_lstm/{loss}/model.pt").exists()
+        Path(f"results/{dataset}/char_lstm/{mode}/{loss}/model.pt").exists()
         for loss in ["bce", "focal", "contrastive", "triplet"]
     )
 
@@ -537,7 +537,7 @@ def _best_composite_for_mode(dataset: str, mode: str) -> float:
     import json as _json
     best = 0.0
     for loss in ["bce", "focal", "contrastive", "triplet"]:
-        mp = Path(f"results/{dataset}/{mode}/char_lstm/{loss}/metrics.json")
+        mp = Path(f"results/{dataset}/char_lstm/{mode}/{loss}/metrics.json")
         if mp.exists():
             try:
                 with open(mp) as f:

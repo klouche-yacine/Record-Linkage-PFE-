@@ -1091,7 +1091,7 @@ def _run_optuna_and_tuned(dataset_name: str) -> None:
       TPE sampler + MedianPruner → best_params sauvegardés dans tuning_best YAML
     Étape 2 — Entraînement tuned :
       Trainer(mode="tuned") → lit tuning_best depuis YAML
-      Résultats sauvegardés dans results/{dataset}/tuned/char_cnn/{loss}/
+      Résultats sauvegardés dans results/{dataset}/char_cnn/tuned/{loss}/
     """
     from core.config  import Config
     from core.tracker import Tracker
@@ -1178,7 +1178,7 @@ def _run_optuna_and_tuned(dataset_name: str) -> None:
 def _has_mode(dataset: str, mode: str) -> bool:
     """Vérifie si au moins un model.pt existe pour ce mode."""
     return any(
-        Path(f"results/{dataset}/{mode}/char_cnn/{loss}/model.pt").exists()
+        Path(f"results/{dataset}/char_cnn/{mode}/{loss}/model.pt").exists()
         for loss in ["bce", "focal", "contrastive", "triplet"]
     )
 
@@ -1188,7 +1188,7 @@ def _best_composite_for_mode(dataset: str, mode: str) -> float:
     import json as _json
     best = 0.0
     for loss in ["bce", "focal", "contrastive", "triplet"]:
-        mp = Path(f"results/{dataset}/{mode}/char_cnn/{loss}/metrics.json")
+        mp = Path(f"results/{dataset}/char_cnn/{mode}/{loss}/metrics.json")
         if mp.exists():
             try:
                 with open(mp) as f:
@@ -1316,8 +1316,8 @@ def main_menu() -> None:
         print("  [6]  Optuna + tuned amazon_google           (prérequis : [3])")
         print("  [0]  Quitter → Phase D décision + git commit")
         print(_sep('─'))
-        print("  Logs   : results/{dataset}/normal/logs/run_{loss}.log")
-        print("  Tuned  : results/{dataset}/tuned/char_cnn/{loss}/")
+        print("  Logs   : results/{dataset}/char_cnn/{mode}/run.log  |  terminal.log")
+        print("  Loss logs: results/{dataset}/char_cnn/{mode}/logs/run_{loss}.log")
         print("  MLflow : http://localhost:5000")
         print(_sep('─'))
 
