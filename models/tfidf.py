@@ -25,8 +25,11 @@
 #               Siamese poids partagés (forward hérité SiameseBase)
 #               Généralisation : tfidf_min_df=2 (ignore termes rares)
 #               Cross-domain : holdout dblp_acm, delta généralisation
-#  STATUT     : ✅ FINAL v1.4
-#  Corrections: C1 — MLP construit lazy dans _build_mlp() après fit()
+#  STATUT     : ✅ FINAL v1.5
+#  Corrections: C_mps — _build_mlp() : .to(device) → .to(self.temperature.device)
+#                     device global = cpu, trainer peut déplacer sur mps/cuda
+#                     → MLP restait sur cpu → RuntimeError au 1er forward
+#               C1 — MLP construit lazy dans _build_mlp() après fit()
 #                    (real_vocab_size peut être < max_features)
 #               C2 — _run_holdout() chemin model.pt corrigé (M9 alignement)
 #                    recherche dynamique du meilleur loss via metrics.json
@@ -277,7 +280,7 @@ class TFIDFEncoder(SiameseBase):
                 in_dim       = in_dim,
                 hidden_dim   = self.hidden_dim,
                 dropout_rate = self.dropout_rate,
-            ).to(device)
+            ).to(self.temperature.device)  # C_mps — suivre le device réel du modèle (cpu/mps/cuda)
         else:
             # ── Architecture originale 2 couches (compatibilité / ablation) ──
             # MIT L1 — MLP 2 couches : reference baseline
@@ -287,7 +290,7 @@ class TFIDFEncoder(SiameseBase):
                 nn.ReLU(),                                     # MIT L1 activation
                 nn.Dropout(self.dropout_rate),                 # MIT L1 Dropout
                 nn.Linear(self.hidden_dim, self.hidden_dim),   # MIT L1 projection
-            ).to(device)
+            ).to(self.temperature.device)  # C_mps — suivre le device réel du modèle (cpu/mps/cuda)
 
     # ──────────────────────────────────────────────────────────────────────────
     #  forward() — override pour tfidf (texte brut, pas ids)
@@ -419,8 +422,8 @@ class TFIDFEncoder(SiameseBase):
                 hint="Vérifier les textes d'entrée (vides ou malformés)."
             )
 
-        # [batch, vocab_size] → FloatTensor sur CPU
-        x = torch.FloatTensor(dense).to(device)
+        # [batch, vocab_size] → FloatTensor sur le device du modèle (cpu / mps / cuda)
+        x = torch.FloatTensor(dense).to(self.temperature.device)
 
         # MIT L1 — MLP forward pass (Linear→BN→ReLU→Dropout→Linear)
         # LayerNorm : batch_size=1 ok en train ET eval → plus de crash triplet
