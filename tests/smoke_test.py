@@ -58,22 +58,29 @@ MODELS = {
 }
 
 # ── Paramètres du smoke run ──────────────────────────────────────────────────
-SMOKE_DATASET = "restaurants"                      # petit, homogène, rapide
-SMOKE_LOSSES  = ["bce", "contrastive", "triplet"]  # 3 batch-computers distincts
-SMOKE_EPOCHS  = 2
-SMOKE_MLRUNS  = _ROOT / "results" / "_smoke_mlruns"
+SMOKE_DATASET  = "restaurants"                      # petit, homogène, rapide
+SMOKE_LOSSES   = ["bce", "contrastive", "triplet"]  # 3 batch-computers distincts
+SMOKE_EPOCHS   = 2
+SMOKE_ROOT     = _ROOT / "results" / "_smoke"       # dossier ISOLÉ — ne touche pas results/
+SMOKE_OUT_DIR  = SMOKE_ROOT / SMOKE_DATASET         # résultats smoke : results/_smoke/restaurants/
+SMOKE_MLRUNS   = SMOKE_ROOT / "_mlruns"             # MLflow smoke isolé
 
 
 def _make_smoke_config(model_name: str) -> Config:
-    """Config restaurants réduite : 2 epochs, 3 losses, MLflow isolé."""
+    """Config restaurants réduite : 2 epochs, 3 losses, sorties isolées dans results/_smoke/."""
     cfg = copy.deepcopy(Config(SMOKE_DATASET))
     raw = cfg._cfg
 
-    # Losses réduites aux 3 chemins de calcul distincts
-    raw["losses"]["enabled"] = SMOKE_LOSSES
+    # ── Isolation complète des sorties ────────────────────────────────────────
+    # output_dir → results/_smoke/restaurants/  (au lieu de results/restaurants/)
+    # Tous les chemins du Trainer (model.pt, metrics.json, plots/, logs/) en découlent.
+    raw.setdefault("results", {})["output_dir"] = str(SMOKE_OUT_DIR)
 
     # MLflow isolé → ne pollue pas mlruns/
     raw.setdefault("mlflow", {})["tracking_uri"] = str(SMOKE_MLRUNS)
+
+    # Losses réduites aux 3 chemins de calcul distincts
+    raw["losses"]["enabled"] = SMOKE_LOSSES
 
     # num_workers=0 — évite l'épuisement de ressources multiprocessing sur Mac
     # (11 modèles back-to-back avec 4 workers chacun → UnpicklingError / semaphore leak)
@@ -107,13 +114,8 @@ def _check_results(results: dict) -> None:
 
 
 def _cleanup(model_names) -> None:
-    """Supprime les artefacts 2-epochs du smoke (garde le cache dataset)."""
-    base = _ROOT / "results" / SMOKE_DATASET / "normal"
-    for model in model_names:
-        shutil.rmtree(base / model,          ignore_errors=True)
-        shutil.rmtree(base / "logs" / model, ignore_errors=True)
-    (base / "run_report.json").unlink(missing_ok=True)
-    shutil.rmtree(SMOKE_MLRUNS, ignore_errors=True)
+    """Supprime le dossier smoke entier — n'affecte jamais results/restaurants/."""
+    shutil.rmtree(SMOKE_ROOT, ignore_errors=True)
 
 
 def main() -> int:

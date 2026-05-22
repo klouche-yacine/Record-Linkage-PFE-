@@ -13,7 +13,10 @@
 #               Gradient Clipping, Gradient Accumulation, Warmup,
 #               CosineAnnealing, BOS/EOS, Cross-domain, Semi-hard
 #  STATUT     : ✅ COMPLET
-#  CORRECTIONS: C3 — get_viz_plots() lit "plots" directement à la racine YAML
+#  CORRECTIONS: C_device — output_dir injecte device_label (cpu/gpu/mps)
+#                    results/cpu/restaurants/ | results/gpu/... | results/mps/...
+#                    cache_dir reste indépendant du device (vocab partagé)
+#               C3 — get_viz_plots() lit "plots" directement à la racine YAML
 #                    (pas sous "viz" — section inexistante dans les YAML)
 # ==============================================================================
 
@@ -204,9 +207,38 @@ class Config:
         return self._dataset_name
 
     @property
+    def device_label(self) -> str:
+        """
+        Label court du device pour les sous-dossiers de résultats.
+        cpu → 'cpu'  |  cuda / cuda:0 → 'gpu'  |  mps → 'mps'
+        Permet de séparer les runs Mac CPU / Mac MPS / Dell GPU dans results/.
+        """
+        dev = self.device.lower()
+        if dev.startswith("cuda"):
+            return "gpu"
+        if dev == "mps":
+            return "mps"
+        return "cpu"
+
+    @property
     def output_dir(self) -> Path:
-        """Dossier racine des résultats : results/restaurants/"""
-        return Path(self._cfg["results"]["output_dir"])
+        """
+        Dossier racine des résultats avec sous-dossier device.
+        results/cpu/restaurants/  |  results/gpu/restaurants/  |  results/mps/restaurants/
+        base.parent / device_label / base.name — préserve la hiérarchie YAML.
+        """
+        base = Path(self._cfg["results"]["output_dir"])
+        return base.parent / self.device_label / base.name
+
+    @property
+    def mlflow_tracking_uri(self) -> str:
+        """
+        URI MLflow isolé par device.
+        mlruns/cpu/  |  mlruns/gpu/  |  mlruns/mps/
+        base lue depuis YAML mlflow.tracking_uri + sous-dossier device_label.
+        """
+        base = self._cfg.get("mlflow", {}).get("tracking_uri", "./mlruns").rstrip("/")
+        return f"{base}/{self.device_label}"
 
     @property
     def mlflow_experiment(self) -> str:
@@ -220,8 +252,18 @@ class Config:
 
     @property
     def device(self) -> str:
-        """'cpu' | 'cuda' — env var TORCH_DEVICE override le YAML (multi-machine)"""
+        """'cpu' | 'cuda' | 'mps' — env var TORCH_DEVICE override le YAML (multi-machine)"""
         return os.getenv("TORCH_DEVICE", self._cfg["global"]["device"])
+
+    @property
+    def num_workers(self) -> int:
+        """
+        DataLoader num_workers — env var TORCH_NUM_WORKERS override le YAML.
+        Mac M1 (spawn) → 0  ·  Dell CUDA (fork) → 4
+        MIT L1 : reproductibilité — 0 évite les aléas multiprocess
+        """
+        default = self._cfg.get("global", {}).get("num_workers", 0)
+        return int(os.getenv("TORCH_NUM_WORKERS", str(default)))
 
     # ──────────────────────────────────────────────────────────────────────────
     # LECTURE GÉNÉRIQUE

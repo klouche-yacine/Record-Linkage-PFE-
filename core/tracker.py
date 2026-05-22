@@ -64,7 +64,9 @@ sys.path.insert(0, os.path.abspath(os.path.join(__file__, "..", "..")))
 import builtins
 import logging
 import json
+import platform
 import re
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -139,20 +141,31 @@ class Tracker:
       - run.log écrit dans results/{dataset}/run.log (pas dans normal/ tuned/)
     """
 
-    def __init__(self, cfg: Config, model_name: str, mode: str = "normal") -> None:
+    def __init__(
+        self,
+        cfg:           Config,
+        model_name:    str,
+        mode:          str = "normal",
+        trial_number:  Optional[int] = None,   # S18 — Optuna trial context (None = run normal)
+    ) -> None:
         self._cfg         = cfg
         self._model_name  = model_name
         self._dataset     = cfg.dataset_name
         self._mode        = mode
+        # S18 — Quand Tuner orchestre l'étude, il a démarré un parent run unique
+        # ({model}_tuned_{strategy}). Les trials NE doivent PAS créer leur propre
+        # parent — ils créent uniquement un child nommé {model}_{loss}_trial_{N}.
+        self._trial_number = trial_number
 
-        self._tracking_uri    = cfg.get("mlflow", "tracking_uri",    default="./mlruns")
+        # C_device — mlflow_tracking_uri injecte le device_label (cpu/gpu/mps)
+        # mlruns/cpu/ | mlruns/gpu/ | mlruns/mps/
+        self._tracking_uri    = cfg.mlflow_tracking_uri
         self._experiment_name = cfg.get("mlflow", "experiment_name", default=f"record_linkage_{self._dataset}")
 
-        # [S13] Nouvelle structure : results/{dataset}/{model}/normal|tuned/
-        # On lit output_dir depuis le YAML — le model_name et le mode sont ajoutés ici.
-        # Plus de lecture de normal_dir/tuned_dir (évite le bug run_report.json écrasé).
-        _base = Path(cfg.get("results", "output_dir", default=f"results/{self._dataset}"))
-        self._results_dir = _base / model_name / mode
+        # C_device — cfg.output_dir inclut déjà le device_label via la propriété Config
+        # results/{device}/{dataset}/{model}/{mode}/
+        # NE PAS lire results.output_dir brut depuis le YAML — contourne le device_label
+        self._results_dir = cfg.output_dir / model_name / mode
         self._results_dir.mkdir(parents=True, exist_ok=True)
 
         # État runs
@@ -316,6 +329,23 @@ class Tracker:
             f"→ {datetime.now().strftime('%H:%M:%S')}"
         )
 
+        # S18 — Mode trial Optuna : réutiliser le parent run unique démarré par
+        # Tuner ({model}_tuned_{strategy}). NE PAS fermer les runs actifs (ce
+        # serait fermer le parent global). Le child run sera nested dessous.
+        if self._trial_number is not None:
+            active = mlflow.active_run()
+            if active is None:
+                raise TrackerError(
+                    f"trial_number={self._trial_number} mais aucun parent MLflow actif",
+                    hint="Tuner.run() doit ouvrir un mlflow.start_run() avant study.optimize()"
+                )
+            self._parent_run_id = active.info.run_id
+            self.info(
+                f"Trial {self._trial_number} attaché au parent "
+                f"(run_id={self._parent_run_id[:8]}...)"
+            )
+            return self._parent_run_id
+
         # [S8-fix] garde — un run resté actif (trial Optuna précédent crashé,
         # exception non rattrapée) ferait échouer ou imbriquer start_run().
         while mlflow.active_run() is not None:
@@ -323,22 +353,43 @@ class Tracker:
         # E16 — run_name inclut le mode → normal vs tuned distincts dans l'UI MLflow
         run = mlflow.start_run(run_name=f"{self._model_name}_{self._mode}")
         self._parent_run_id = run.info.run_id
+        # P0 — machine tags : distingue Mac CPU vs Dell GPU dans l'UI MLflow
+        _device_used = os.getenv("TORCH_DEVICE",
+                                 self._cfg.get("global", "device", "cpu"))
+        try:
+            mlflow.set_tags({
+                "machine.hostname": socket.gethostname(),
+                "machine.platform": platform.system(),
+                "machine.device":   _device_used,
+                "machine.python":   platform.python_version(),
+            })
+        except Exception:
+            pass
         self.info(
             f"Parent run démarré : {self._model_name}_{self._mode} "
-            f"(run_id={self._parent_run_id[:8]}...)"
+            f"(run_id={self._parent_run_id[:8]}...) "
+            f"[{socket.gethostname()}·{_device_used}]"
         )
         return self._parent_run_id
 
     def end_parent_run(self) -> None:
-        """Ferme le parent run MLflow proprement."""
-        mlflow.end_run()
-        self.info(f"Parent run terminé : {self._model_name}")
+        """Ferme le parent run MLflow proprement.
+        S18 — En mode trial Optuna, le parent appartient à Tuner → ne pas le fermer ici.
+        """
+        if self._trial_number is None:
+            mlflow.end_run()
+            self.info(f"Parent run terminé : {self._model_name}")
+        else:
+            self.info(f"Trial {self._trial_number} terminé (parent global conservé)")
         if self._console_log_fh is not None:
             try:
                 self._console_log_fh.close()
             except Exception:
                 pass
             self._console_log_fh = None
+
+        # [S20] Bilan comparatif 4 losses avant DONE
+        self.print_all_losses_summary()
 
         # E11 — temps total + DONE
         elapsed = time.time() - self._global_start if self._global_start else 0.0
@@ -414,7 +465,12 @@ class Tracker:
             mlflow.end_run()
 
         # E16 — run_name inclut le mode → e.g. "char_cnn_bce_normal" vs "char_cnn_bce_tuned"
-        run_name = f"{self._model_name}_{loss_name}_{self._mode}"
+        # S18 — En mode trial Optuna, naming = {model}_{loss}_trial_{N}
+        # → tous les trials regroupés sous le parent unique {model}_tuned_{strategy}.
+        if self._trial_number is not None:
+            run_name = f"{self._model_name}_{loss_name}_trial_{self._trial_number}"
+        else:
+            run_name = f"{self._model_name}_{loss_name}_{self._mode}"
         run = mlflow.start_run(run_name=run_name, nested=True)
         self._child_run_id = run.info.run_id
         self.info(f"  Child run démarré : {run_name} (run_id={self._child_run_id[:8]}...)")
@@ -706,105 +762,357 @@ class Tracker:
         )
 
         report = {
-            "model":        self._model_name,
-            "dataset":      self._dataset,
-            "mode":         self._mode,
-            "results_dir":  str(self._results_dir),
-            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "best_loss":    best_loss,
+            "model":          self._model_name,
+            "dataset":        self._dataset,
+            "mode":           self._mode,
+            "results_dir":    str(self._results_dir),
+            "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "best_loss":      best_loss,
             "best_composite": best_comp,
-            "decision":     decision,
-            "losses":       results,
+            "decision":       decision,
+            "losses":         results,
         }
+        # [S20] Bilan normal vs tuned : si l'autre mode existe, ajoute comparison
+        other_mode  = "tuned" if self._mode == "normal" else "normal"
+        other_report_path = self._results_dir.parent / other_mode / "run_report.json"
+        if other_report_path.exists():
+            try:
+                with open(other_report_path, encoding="utf-8") as _f:
+                    other = json.load(_f)
+                comparison = {}
+                for loss in results:
+                    cur_comp   = results[loss].get("composite", 0) or 0
+                    other_comp = (other.get("losses", {}).get(loss, {}).get("composite", 0) or 0)
+                    comparison[loss] = {
+                        self._mode:  round(cur_comp,   4),
+                        other_mode:  round(other_comp, 4),
+                        "delta":     round(cur_comp - other_comp, 4),
+                    }
+                report["comparison_modes"] = comparison
+                report["comparison_note"] = f"{self._mode} vs {other_mode} — delta={self._mode}-{other_mode}"
+            except Exception:
+                pass
+
         path = self._results_dir / "run_report.json"
         with open(path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         self.info(f"run_report.json sauvegardé → {path}")
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
-        """Console propre fin de chaque loss. (E6) — [S8] enrichi : TP/TN/FP/FN + near_miss + explication gap"""
-        comp   = metrics.get("composite", 0) or 0
-        auc    = metrics.get("auc",       0) or 0
-        f1     = metrics.get("f1",        0) or 0
-        recall = metrics.get("recall",    0) or 0
-        prec   = metrics.get("precision", 0) or 0
-        acc    = metrics.get("accuracy",  0) or 0
-        gap    = metrics.get("gap") or 0
-        stat   = metrics.get("status", "N/A")
+        """Tableau structuré fin de chaque loss. (E6/E20) — [S20] table + interprétation"""
+        comp   = float(metrics.get("composite", 0) or 0)
+        auc    = float(metrics.get("auc",       0) or 0)
+        f1     = float(metrics.get("f1",        0) or 0)
+        recall = float(metrics.get("recall",    0) or 0)
+        prec   = float(metrics.get("precision", 0) or 0)
+        acc    = float(metrics.get("accuracy",  0) or 0)
+        gap    = float(metrics.get("gap",       0) or 0)
+        stat   = str(metrics.get("status", "N/A") or "N/A")
         best   = metrics.get("best_epoch", "N/A")
-        # [S8] détails supplémentaires
         tp     = metrics.get("tp", "?")
         tn     = metrics.get("tn", "?")
         fp     = metrics.get("fp", "?")
         fn     = metrics.get("fn", "?")
         n_pos  = metrics.get("n_pos", "?")
         n_neg  = metrics.get("n_neg", "?")
-        n_near = metrics.get("n_near_miss", 0) or 0
+        n_near = int(metrics.get("n_near_miss", 0) or 0)
         near_r = metrics.get("near_miss_range", "")
         speed  = metrics.get("convergence_speed", "")
         delta  = metrics.get("delta_generalization")
+        thr      = metrics.get("threshold", "?")
+        best_thr = metrics.get("best_threshold_info")
+        score_gap = metrics.get("score_gap")
+        max_ep    = metrics.get("max_epochs")
 
-        # [S8] Explication du gap : positif = overfit, négatif = test > train
-        if isinstance(gap, float):
-            if gap < 0:
-                gap_explain = f"(test > train val : dataset petit)"
-            elif gap > 0.10:
-                gap_explain = f"(⚠ overfit : train >> val)"
-            else:
-                gap_explain = f"(✓ bon équilibre train/val)"
-        else:
-            gap_explain = ""
-
-        # [S8] Décision locale par loss
+        # Decision
         if comp >= 0.85:
-            decision_loss = "✅ DEPLOY"
+            decision = "DEPLOY ✅"
         elif comp >= 0.75:
-            decision_loss = "⚠  REVIEW"
+            decision = "REVIEW ⚠"
         else:
-            decision_loss = "❌ REJECT"
+            decision = "REJECT ❌"
+
+        # Gap explication
+        if gap < 0:
+            gap_exp = "test>train (dataset petit)"
+        elif gap > 0.10:
+            gap_exp = "⚠ OVERFIT train>>val"
+        else:
+            gap_exp = "✓ équilibre train/val"
+
+        # Auto-interprétation
+        interp = self._interpret_metrics(comp, prec, recall, f1, gap, stat, best_thr, thr)
+
+        # ── Table métriques ────────────────────────────────────────────────
+        title = (f"  RÉSULTATS TEST ─ {loss_name.upper()} │ "
+                 f"{self._model_name} │ {self._dataset} │ {self._mode}")
+        t_top  = "  ┌───────────┬──────────┬──────────┬──────────┬───────────┬──────────┬────────────┐"
+        t_hd   = "  │ Composite │   AUC    │    F1    │  Recall  │ Precision │ Accuracy │   Status   │"
+        t_sep  = "  ├───────────┼──────────┼──────────┼──────────┼───────────┼──────────┼────────────┤"
+        t_data = (f"  │{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{recall:>10.4f}"
+                  f"│{prec:>11.4f}│{acc:>10.4f}│{stat:^12}│")
+        t_bot  = "  └───────────┴──────────┴──────────┴──────────┴───────────┴──────────┴────────────┘"
+        formula = (f"  Composite = 0.40×AUC({auc:.4f}) + 0.40×F1({f1:.4f}) "
+                   f"+ 0.20×Recall({recall:.4f})  =  {comp:.4f}")
+        confusion = f"  TP={tp}  TN={tn}  FP={fp}  FN={fn}  │  pos={n_pos}  neg={n_neg}"
+        gap_line  = f"  Gap={gap:.4f} ({gap_exp})  │  Best epoch={best}  │  Conv.={speed}"
+        thr_line  = (f"  Seuil utilisé={thr}"
+                     + (f"  │  Seuil optimal post-hoc={best_thr}"
+                        f"{'  ⚠ désalignement — ajuster threshold' if best_thr is not None and abs(float(best_thr) - float(thr)) > 0.05 else ''}"
+                        if best_thr is not None else ""))
+        # Score gap + efficiency
+        sgap_str = ""
+        if score_gap is not None:
+            sgap_hint = ("✓ séparé" if score_gap >= 0.20
+                         else ("faible" if score_gap >= 0.10 else "⚠ quasi-confondu"))
+            sgap_str = f"  Score gap (pos−neg) = {score_gap:.4f}  [{sgap_hint}]"
+        eff_str = ""
+        if best is not None and best != "N/A" and max_ep:
+            try:
+                eff = round(int(best) / int(max_ep) * 100, 1)
+                eff_str = f"  Efficacité entraînement : epoch★={best}/{max_ep} ({eff}%)"
+            except (ValueError, TypeError):
+                pass
+        dec_line  = f"  Décision : {decision}   │   Interprétation : {interp}"
 
         if _COLORAMA:
-            gc  = Fore.GREEN if abs(gap) < 0.10 else Fore.YELLOW
-            sc  = Fore.GREEN if stat == "GOOD" else (Fore.RED if stat == "COLLAPSE" else Fore.YELLOW)
-            cc  = Fore.GREEN if comp >= 0.85 else (Fore.YELLOW if comp >= 0.75 else Fore.RED)
-            self._tee(Fore.CYAN + f"\n  ── SUMMARY {loss_name} ──")
-            self._tee(Fore.WHITE + f"     📊 Métriques test (données jamais vues pendant training)")
-            self._tee(cc    + f"     composite={comp:.4f}  {decision_loss}" + Fore.WHITE
-                        + f"   ← 0.40×AUC + 0.40×F1 + 0.20×Recall")
-            self._tee(Fore.WHITE + f"     auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}"
-                              + f"  precision={prec:.4f}  accuracy={acc:.4f}")
-            self._tee(Fore.WHITE + f"     🎯 TP={tp}  TN={tn}  FP={fp}  FN={fn}"
-                              + f"  (pos={n_pos}, neg={n_neg})")
+            cc = Fore.GREEN if comp >= 0.85 else (Fore.YELLOW if comp >= 0.75 else Fore.RED)
+            sc = Fore.GREEN if stat == "GOOD" else (Fore.RED if stat in ("COLLAPSE", "OVERFIT") else Fore.YELLOW)
+            gc = Fore.GREEN if abs(gap) < 0.10 else Fore.YELLOW
+            self._tee(Fore.CYAN + f"\n{title}")
+            self._tee(Fore.WHITE + t_top)
+            self._tee(Fore.WHITE + t_hd)
+            self._tee(Fore.WHITE + t_sep)
+            self._tee(cc + t_data + Style.RESET_ALL)
+            self._tee(Fore.WHITE + t_bot)
+            self._tee(Fore.WHITE + formula)
+            self._tee(Fore.WHITE + confusion)
+            self._tee(gc + gap_line + Style.RESET_ALL)
+            if sgap_str:
+                sgc = Fore.GREEN if score_gap >= 0.20 else (Fore.YELLOW if score_gap >= 0.10 else Fore.RED)
+                self._tee(sgc + sgap_str + Style.RESET_ALL)
+            if eff_str:
+                self._tee(Fore.WHITE + eff_str + Style.RESET_ALL)
+            if best_thr is not None:
+                thr_c = Fore.YELLOW if abs(float(best_thr) - float(thr)) > 0.05 else Fore.WHITE
+                self._tee(thr_c + thr_line + Style.RESET_ALL)
             if n_near > 0:
-                self._tee(Fore.YELLOW + f"     ⚡ Near-miss={n_near}  {near_r}" + Fore.WHITE
-                                  + f"  ← zone [0.75,0.85] à améliorer")
-            self._tee(gc + f"     gap={gap:.4f}  {gap_explain}" + Fore.WHITE)
-            self._tee(sc + f"     status={stat}  best_epoch={best}  convergence={speed}" + Fore.WHITE)
+                self._tee(Fore.YELLOW + f"  Near-misses={n_near}  {near_r}  ← zone critique [0.75,0.85]" + Style.RESET_ALL)
             if delta is not None:
                 dc = Fore.GREEN if delta >= -0.05 else (Fore.YELLOW if delta >= -0.15 else Fore.RED)
-                self._tee(dc + f"     delta_généralisation={delta:+.4f}"
-                          + f"  {'✅ excellent' if delta >= -0.05 else ('⚠ acceptable' if delta >= -0.15 else '❌ sur-apprentissage')}"
-                          + Style.RESET_ALL)
-            self._tee(Style.RESET_ALL)
+                dv = "EXCELLENT" if delta >= -0.05 else ("ACCEPTABLE" if delta >= -0.15 else "SURAPPRENTISSAGE")
+                self._tee(dc + f"  Delta MIT L2 : {delta:+.4f}  → {dv}" + Style.RESET_ALL)
+            self._tee(cc + dec_line + Style.RESET_ALL)
         else:
-            self._tee(f"\nSUMMARY {loss_name}:")
-            self._tee(f"  composite={comp:.4f} {decision_loss}  (0.40×AUC + 0.40×F1 + 0.20×Recall)")
-            self._tee(f"  auc={auc:.4f}  f1={f1:.4f}  recall={recall:.4f}  precision={prec:.4f}  accuracy={acc:.4f}")
-            self._tee(f"  TP={tp}  TN={tn}  FP={fp}  FN={fn}  (pos={n_pos}, neg={n_neg})")
+            self._tee(f"\n{title}")
+            self._tee(t_top); self._tee(t_hd); self._tee(t_sep); self._tee(t_data); self._tee(t_bot)
+            self._tee(formula)
+            self._tee(confusion)
+            self._tee(gap_line)
+            if sgap_str:
+                self._tee(sgap_str)
+            if eff_str:
+                self._tee(eff_str)
+            if best_thr is not None:
+                self._tee(thr_line)
             if n_near > 0:
-                self._tee(f"  near_miss={n_near}  {near_r}")
-            self._tee(f"  gap={gap:.4f} {gap_explain}  status={stat}  best_epoch={best}  convergence={speed}")
+                self._tee(f"  Near-misses={n_near}  {near_r}")
             if delta is not None:
-                self._tee(f"  delta_generalisation={delta:+.4f}")
+                dv = "EXCELLENT" if delta >= -0.05 else ("ACCEPTABLE" if delta >= -0.15 else "SURAPPRENTISSAGE")
+                self._tee(f"  Delta MIT L2 : {delta:+.4f}  → {dv}")
+            self._tee(dec_line)
+
         self._logger.info(
-            f"SUMMARY {loss_name}: composite={comp:.4f} {decision_loss} | "
-            f"auc={auc:.4f} f1={f1:.4f} recall={recall:.4f} precision={prec:.4f} | "
-            f"TP={tp} TN={tn} FP={fp} FN={fn} | gap={gap:.4f} {gap_explain} | "
-            f"status={stat} best_epoch={best}"
+            f"SUMMARY {loss_name}: composite={comp:.4f} [{decision}] | "
+            f"auc={auc:.4f} f1={f1:.4f} recall={recall:.4f} prec={prec:.4f} acc={acc:.4f} | "
+            f"TP={tp} FP={fp} FN={fn} | gap={gap:.4f} ({gap_exp}) | "
+            f"status={stat} best_epoch={best} best_thr={best_thr}"
+        )
+
+    def print_all_losses_summary(self) -> None:
+        """
+        Tableau comparatif des 4 losses après un run complet. [S20]
+        Appelé par end_parent_run() — bilan final un seul coup d'œil.
+        """
+        if not self._all_results:
+            return
+        losses = [l for l in _VALID_LOSSES if l in self._all_results]
+        if not losses:
+            return
+
+        best_loss = max(losses, key=lambda l: self._all_results[l].get("composite", 0))
+
+        title = (f"BILAN {len(losses)} LOSSES ─ {self._model_name} │ "
+                 f"{self._dataset} │ {self._mode}")
+
+        # Table principale : métriques par loss
+        t_top  = ("  ┌──────────────┬───────────┬──────────┬──────────┬──────────"
+                  "┬───────────┬──────────┬──────────┬─────────┬────────────┐")
+        t_hd   = ("  │    Loss      │ Composite │   AUC    │    F1    │  Recall  "
+                  "│ Precision │ Accuracy │   Gap    │  FP/FN  │  Decision  │")
+        t_sep  = ("  ├──────────────┼───────────┼──────────┼──────────┼──────────"
+                  "┼───────────┼──────────┼──────────┼─────────┼────────────┤")
+        t_bot  = ("  └──────────────┴───────────┴──────────┴──────────┴──────────"
+                  "┴───────────┴──────────┴──────────┴─────────┴────────────┘")
+
+        rows = []
+        for loss in losses:
+            m     = self._all_results[loss]
+            comp  = float(m.get("composite", 0) or 0)
+            auc   = float(m.get("auc",       0) or 0)
+            f1    = float(m.get("f1",        0) or 0)
+            rec   = float(m.get("recall",    0) or 0)
+            prec  = float(m.get("precision", 0) or 0)
+            acc   = float(m.get("accuracy",  0) or 0)
+            gap   = float(m.get("gap",       0) or 0)
+            stat  = str(m.get("status", "N/A") or "N/A")
+            fp    = m.get("fp", "?")
+            fn    = m.get("fn", "?")
+            bep   = m.get("best_epoch", "?")
+            bthr  = m.get("best_threshold_info")
+            thr   = m.get("threshold", "?")
+            star  = "★" if loss == best_loss else " "
+            dec   = "DEPLOY" if comp >= 0.85 else ("REVIEW" if comp >= 0.75 else "REJECT")
+            interp = self._interpret_metrics(comp, prec, rec, f1, gap, stat, bthr, thr)
+            rows.append((loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+                         fp, fn, bep, bthr, thr, dec, interp))
+
+        if _COLORAMA:
+            self._tee(Fore.CYAN + Style.BRIGHT + f"\n  ╔══{'═'*74}╗")
+            self._tee(f"  ║  {title:<74}║")
+            self._tee(f"  ╚══{'═'*74}╝" + Style.RESET_ALL)
+            self._tee(Fore.WHITE + t_top)
+            self._tee(Fore.WHITE + t_hd)
+            self._tee(Fore.WHITE + t_sep)
+            for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+                 fp, fn, bep, bthr, thr, dec, interp) in rows:
+                cc = Fore.GREEN if comp >= 0.85 else (Fore.YELLOW if comp >= 0.75 else Fore.RED)
+                fpfn = f"{fp}/{fn}"
+                ls   = f"{loss}{star}"
+                row  = (f"  │{ls:<14}│{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{rec:>10.4f}"
+                        f"│{prec:>11.4f}│{acc:>10.4f}│{gap:>10.4f}│{fpfn:>9}│{dec:^12}│")
+                self._tee(cc + row + Style.RESET_ALL)
+            self._tee(Fore.WHITE + t_bot)
+            # Section interprétation par loss
+            self._tee(Fore.WHITE + "\n  Interprétation par loss :")
+            for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+                 fp, fn, bep, bthr, thr, dec, interp) in rows:
+                sc  = Fore.GREEN if stat == "GOOD" else (Fore.RED if stat in ("COLLAPSE", "OVERFIT") else Fore.YELLOW)
+                thr_hint = (f"  [seuil opt={bthr} vs {thr}{'⚠' if bthr is not None and abs(float(bthr)-float(thr)) > 0.05 else ''}]"
+                            if bthr is not None else "")
+                self._tee(sc + f"  {loss+star:<13} stat={stat:<12} epoch★={str(bep):<5}{thr_hint}  {interp}" + Style.RESET_ALL)
+        else:
+            self._tee(f"\n  {title}")
+            self._tee(t_top); self._tee(t_hd); self._tee(t_sep)
+            for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+                 fp, fn, bep, bthr, thr, dec, interp) in rows:
+                fpfn = f"{fp}/{fn}"
+                ls   = f"{loss}{star}"
+                self._tee(f"  │{ls:<14}│{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{rec:>10.4f}"
+                          f"│{prec:>11.4f}│{acc:>10.4f}│{gap:>10.4f}│{fpfn:>9}│{dec:^12}│")
+            self._tee(t_bot)
+            self._tee("\n  Interprétation par loss :")
+            for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+                 fp, fn, bep, bthr, thr, dec, interp) in rows:
+                thr_hint = (f" [opt={bthr} vs {thr}]" if bthr is not None else "")
+                self._tee(f"  {loss+star:<13} {stat:<12} epoch={str(bep):<5}{thr_hint}  {interp}")
+
+        # [S20] Bilan normal vs tuned côte à côte si l'autre mode existe
+        other_mode = "tuned" if self._mode == "normal" else "normal"
+        other_report = self._results_dir.parent / other_mode / "run_report.json"
+        if other_report.exists():
+            try:
+                with open(other_report, encoding="utf-8") as _f:
+                    _other = json.load(_f)
+                other_losses = _other.get("losses", {})
+                ct_top  = ("  ┌──────────────┬────────────────────┬────────────────────┬──────────┐")
+                ct_hd   = (f"  │    Loss      │     {self._mode:<18}│     {other_mode:<18}│  Delta   │")
+                ct_sep  = ("  ├──────────────┼────────────────────┼────────────────────┼──────────┤")
+                ct_bot  = ("  └──────────────┴────────────────────┴────────────────────┴──────────┘")
+                if _COLORAMA:
+                    self._tee(Fore.CYAN + f"\n  Comparaison {self._mode} vs {other_mode} :")
+                    self._tee(Fore.WHITE + ct_top); self._tee(Fore.WHITE + ct_hd); self._tee(Fore.WHITE + ct_sep)
+                    for loss in losses:
+                        cur  = self._all_results[loss].get("composite", 0) or 0
+                        oth  = other_losses.get(loss, {}).get("composite", 0) or 0
+                        dlt  = cur - oth
+                        dc   = Fore.GREEN if dlt >= 0 else Fore.RED
+                        self._tee(Fore.WHITE + f"  │{loss:<14}│" + f"{cur:>20.4f}│" + f"{oth:>20.4f}│"
+                                  + dc + f"{dlt:>+10.4f}" + Fore.WHITE + "│" + Style.RESET_ALL)
+                    self._tee(Fore.WHITE + ct_bot)
+                else:
+                    self._tee(f"\n  Comparaison {self._mode} vs {other_mode} :")
+                    self._tee(ct_top); self._tee(ct_hd); self._tee(ct_sep)
+                    for loss in losses:
+                        cur = self._all_results[loss].get("composite", 0) or 0
+                        oth = other_losses.get(loss, {}).get("composite", 0) or 0
+                        self._tee(f"  │{loss:<14}│{cur:>20.4f}│{oth:>20.4f}│{cur-oth:>+10.4f}│")
+                    self._tee(ct_bot)
+            except Exception:
+                pass
+
+        self._logger.info(
+            f"BILAN {self._model_name}|{self._dataset}|{self._mode} → "
+            + " | ".join(f"{r[0]}={r[2]:.4f}[{r[15]}]" for r in rows)
+            + f" | best={best_loss}"
         )
 
 
     # ── Utils ──────────────────────────────────────────────────────────────────
+
+    def _interpret_metrics(
+        self,
+        comp: float,
+        prec: float,
+        recall: float,
+        f1: float,
+        gap: float,
+        stat: str,
+        best_thr=None,
+        thr_used=None,
+    ) -> str:
+        """
+        Interprétation automatique des métriques pour diagnostic rapide. [S20]
+        Retourne une chaîne courte lisible en un coup d'œil.
+        """
+        parts = []
+        # Statut structurel
+        if stat == "OVERFIT":
+            parts.append("OVERFIT → ↑dropout/wd/scheduler")
+        elif stat == "COLLAPSE":
+            parts.append("COLLAPSE → vérifier temp/clip/NaN")
+        elif stat == "UNDERFIT":
+            parts.append("UNDERFIT → ↑epochs/lr/capacité")
+
+        # Équilibre precision/recall
+        if recall >= 0.95 and prec < 0.65:
+            parts.append(f"sur-prédit positifs (Prec={prec:.2f}) → ↑threshold")
+        elif prec >= 0.95 and recall < 0.65:
+            parts.append(f"sous-prédit positifs (Rec={recall:.2f}) → ↓threshold")
+        elif abs(prec - recall) < 0.06 and f1 >= 0.75:
+            parts.append(f"Prec≈Recall ({prec:.2f}≈{recall:.2f}) équilibré ✓")
+
+        # Seuil mal calibré
+        if best_thr is not None and thr_used is not None:
+            try:
+                delta_thr = abs(float(best_thr) - float(thr_used))
+                if delta_thr > 0.10:
+                    parts.append(f"seuil désaligné (opt={best_thr} vs actuel={thr_used})")
+            except (TypeError, ValueError):
+                pass
+
+        # Qualité globale (fallback si rien de spécifique)
+        if not parts:
+            if comp >= 0.92:
+                parts.append("excellent — prêt à déployer")
+            elif comp >= 0.85:
+                parts.append("bon résultat")
+            elif comp >= 0.75:
+                parts.append("résultat moyen — ajustements conseillés")
+            else:
+                parts.append("résultat insuffisant — revoir architecture/hyperparams")
+
+        return "  │  ".join(parts)
 
     def _compute_decision(self, best_comp: float, statuses: dict) -> str:  # noqa: ARG002
         """Décision finale basée sur composite + statuts."""
@@ -1552,14 +1860,16 @@ class Tracker:
             gap_exp = "✓ bon équilibre train/val"
 
         # ── Tableau métriques test ────────────────────────────────────────────
-        tbl_top  = "  ┌───────────┬──────────┬──────────┬──────────┬───────────┬──────────┐\n"
-        tbl_head = "  │ Composite │   AUC    │    F1    │  Recall  │ Precision │ Accuracy │\n"
-        tbl_sep  = "  ├───────────┼──────────┼──────────┼──────────┼───────────┼──────────┤\n"
+        tbl_top  = "  ┌───────────┬──────────┬──────────┬──────────┬───────────┬──────────┬────────────┐\n"
+        tbl_head = "  │ Composite │   AUC    │    F1    │  Recall  │ Precision │ Accuracy │   Status   │\n"
+        tbl_sep  = "  ├───────────┼──────────┼──────────┼──────────┼───────────┼──────────┼────────────┤\n"
         tbl_data = (
             f"  │{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{recall:>10.4f}"
-            f"│{prec:>11.4f}│{acc:>10.4f}│\n"
+            f"│{prec:>11.4f}│{acc:>10.4f}│{status:^12}│\n"
         )
-        tbl_bot  = "  └───────────┴──────────┴──────────┴──────────┴───────────┴──────────┘\n"
+        tbl_bot  = "  └───────────┴──────────┴──────────┴──────────┴───────────┴──────────┴────────────┘\n"
+        tbl_formula = (f"  Composite = 0.40×AUC({auc:.4f}) + 0.40×F1({f1:.4f}) "
+                       f"+ 0.20×Recall({recall:.4f})  =  {comp:.4f}\n")
 
         self._write_loss_log(
             f"\n{self._SEC_DIVIDER}"
@@ -1568,7 +1878,7 @@ class Tracker:
             f"  Métriques finales — données test jamais vues pendant l'entraînement\n"
             f"  n_samples={n_samp}  threshold={thr}  loss={loss_name}\n\n"
         )
-        self._write_loss_log(tbl_top + tbl_head + tbl_sep + tbl_data + tbl_bot)
+        self._write_loss_log(tbl_top + tbl_head + tbl_sep + tbl_data + tbl_bot + tbl_formula)
         self._write_loss_log(
             f"\n"
             f"  Matrice de confusion :\n"
@@ -1578,13 +1888,56 @@ class Tracker:
             self._write_loss_log(
                 f"  Near-misses : {n_near}  {near_r}  ← zone [0.75, 0.85] à améliorer\n"
             )
+        # Seuil optimal post-hoc (info seule — threshold config non modifié)
+        best_thr   = metrics.get("best_threshold_info")
+        score_gap  = metrics.get("score_gap")
+        max_ep     = metrics.get("max_epochs")
+        thr_line = ""
+        if best_thr is not None:
+            misalign = abs(float(best_thr) - float(thr)) > 0.05
+            thr_line = (f"  Seuil optimal post-hoc : {best_thr}"
+                        f"{'  ← ⚠ désalignement >0.05 — envisager ajustement threshold' if misalign else '  ← aligné ✓'}\n")
+
+        # Efficacité training : best_epoch / max_epochs %
+        eff_line = ""
+        if best is not None and best != "N/A" and max_ep:
+            try:
+                eff = round(int(best) / int(max_ep) * 100, 1)
+                eff_hint = ("convergence rapide ✓" if eff <= 50
+                            else ("convergence normale" if eff <= 80
+                                  else "converge tard — patience peut être réduite"))
+                eff_line = f"  Efficacité     : epoch★={best}/{max_ep} ({eff}%)  ← {eff_hint}\n"
+            except (ValueError, TypeError):
+                pass
+
+        # Score gap (séparabilité distributions pos vs neg)
+        sgap_line = ""
+        if score_gap is not None:
+            sgap_hint = ("distributions bien séparées ✓" if score_gap >= 0.20
+                         else ("séparabilité faible — seuil difficile à calibrer" if score_gap >= 0.10
+                               else "⚠ distributions quasi-confondues — problème structurel"))
+            sgap_line = f"  Score gap      : {score_gap:.4f}  ← {sgap_hint}\n"
+
+        # Auto-interprétation
+        interp = self._interpret_metrics(comp, prec, recall, f1, gap, status, best_thr, thr)
+
         self._write_loss_log(
             f"\n"
             f"  Statut         : {status}   Best epoch : {best}   Convergence : {speed}\n"
             f"  Gap train/val  : {gap:.4f}  ({gap_exp})\n"
+        )
+        if eff_line:
+            self._write_loss_log(eff_line)
+        if sgap_line:
+            self._write_loss_log(sgap_line)
+        if thr_line:
+            self._write_loss_log(thr_line)
+        self._write_loss_log(
+            f"  Interprétation : {interp}\n"
             f"  Décision       : {decision}   (0.40×AUC + 0.40×F1 + 0.20×Recall)\n"
         )
         if delta is not None:
+            delta_rest = metrics.get("delta_restaurants")
             if delta >= -0.05:
                 delta_v = "✅ EXCELLENT — généralise très bien"
             elif delta >= -0.15:
@@ -1594,6 +1947,9 @@ class Tracker:
             self._write_loss_log(
                 f"  Delta MIT L2   : {delta:+.4f}  {delta_v}\n"
             )
+            if delta_rest is not None:
+                dr_v = ("✅ bon" if delta_rest >= -0.05 else ("⚠ acceptable" if delta_rest >= -0.15 else "❌ sur-spécialisé"))
+                self._write_loss_log(f"  Δ restaurants  : {delta_rest:+.4f}  {dr_v}\n")
         self._write_loss_log(f"\n")
 
     def _write_loss_log(self, msg: str) -> None:
@@ -1644,35 +2000,58 @@ class Tracker:
         near   = metrics.get("near_miss_range", "n/a")
         thr    = metrics.get("threshold", 0.8)
 
-        # ── Bloc texte lisible ───────────────────────────────────────────────
-        sep = "─" * 64
+        # ── Tableau métriques holdout (même format que _write_test_block) ──────
+        tbl_top  = "  ┌───────────┬──────────┬──────────┬──────────┬───────────┬──────────┐\n"
+        tbl_head = "  │ Composite │   AUC    │    F1    │  Recall  │ Precision │ Accuracy │\n"
+        tbl_sep  = "  ├───────────┼──────────┼──────────┼──────────┼───────────┼──────────┤\n"
+        tbl_data = (f"  │{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{rec:>10.4f}"
+                    f"│{prec:>11.4f}│{acc:>10.4f}│\n")
+        tbl_bot  = "  └───────────┴──────────┴──────────┴──────────┴───────────┴──────────┘\n"
+        formula  = (f"  Composite = 0.40×AUC({auc:.4f}) + 0.40×F1({f1:.4f}) "
+                    f"+ 0.20×Recall({rec:.4f})  =  {comp:.4f}\n")
+
+        if comp >= 0.85:
+            decision = "DEPLOY ✅"
+        elif comp >= 0.75:
+            decision = "REVIEW ⚠"
+        else:
+            decision = "REJECT ❌"
+
         self._write_loss_log(
-            f"\n  HOLDOUT EVALUATION — {loss_name}\n"
+            f"\n{'━'*80}\n"
+            f"  HOLDOUT EVALUATION — {loss_name.upper()} │ DBLP-ACM │ source={model_path.split('/')[-4] if '/' in model_path else '?'}\n"
             f"  Modèle chargé  : {model_path}\n"
-            f"  {sep}\n"
-            f"  Métriques test ({n_samp} paires, threshold={thr})\n"
-            f"    composite = {comp:.4f}   AUC = {auc:.4f}   F1 = {f1:.4f}\n"
-            f"    recall    = {rec:.4f}   precision = {prec:.4f}   accuracy = {acc:.4f}\n"
+            f"  n_samples={n_samp}   threshold={thr}\n"
+            f"{'━'*80}\n\n"
+        )
+        self._write_loss_log(tbl_top + tbl_head + tbl_sep + tbl_data + tbl_bot + formula)
+        self._write_loss_log(
+            f"\n"
             f"  Matrice de confusion :\n"
             f"    TP={tp}  TN={tn}  FP={fp}  FN={fn}\n"
-            f"  Erreurs haute confiance :\n"
-            f"    FP haute conf = {hcfp}  |  FN haute conf = {hcfn}\n"
-            f"    Near-misses : {near}\n"
+            f"  Erreurs haute confiance : FP_hc={hcfp}  FN_hc={hcfn}\n"
+            f"  Near-misses : {near}\n"
+            f"  Décision    : {decision}\n"
         )
         if amazon_composite is not None and delta is not None:
             verdict = (
-                "EXCELLENT (généralise très bien)"   if delta > -0.05  else
-                "ACCEPTABLE (légère dégradation)"    if delta > -0.15  else
-                "SURAPPRENTISSAGE domaine source"
+                "✅ EXCELLENT (généralise très bien)"   if delta > -0.05  else
+                "⚠  ACCEPTABLE (légère dégradation)"   if delta > -0.15  else
+                "❌ SURAPPRENTISSAGE domaine source"
             )
+            # Tableau delta cross-domain
             self._write_loss_log(
-                f"  {sep}\n"
+                f"\n  {'─'*64}\n"
                 f"  DELTA MIT L2 — Généralisation cross-domain\n"
-                f"    composite amazon_google = {amazon_composite:.4f}\n"
-                f"    composite dblp_acm      = {comp:.4f}\n"
-                f"    delta                   = {delta:+.4f}  → {verdict}\n"
+                f"  ┌────────────────────────┬──────────┬──────────┬──────────┐\n"
+                f"  │ Dataset                │Composite │  Source  │  Delta   │\n"
+                f"  ├────────────────────────┼──────────┼──────────┼──────────┤\n"
+                f"  │ Amazon-Google (source) │{amazon_composite:>10.4f}│  amazon  │          │\n"
+                f"  │ DBLP-ACM (holdout)     │{comp:>10.4f}│  dblp    │{delta:>+10.4f}│\n"
+                f"  └────────────────────────┴──────────┴──────────┴──────────┘\n"
+                f"  {verdict}\n"
             )
-        self._write_loss_log(f"  {sep}\n\n")
+        self._write_loss_log(f"  {'─'*64}\n\n")
 
         # ── JSON line pour viz/plots.py G13 → fichier séparé .jsonl ────────
         json_record = {

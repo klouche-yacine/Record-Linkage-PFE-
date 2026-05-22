@@ -210,8 +210,8 @@ plots:
 # ──────────────────────────────────────────────────────────────────────────────
 tuning:
   enabled:          true
-  n_trials:         50
-  n_startup_trials: 5     # [S14-3] 10→5 : TPE s'active dès le trial 6 (avant 11)
+  n_trials:         80
+  n_startup_trials: 8     # [S14-3] 10→5 : TPE s'active dès le trial 6 (avant 11)
   direction:        maximize
   storage:          sqlite:///results/amazon_google/optuna.db
   timeout_bce_focal:   600     # ×2 vs restaurants → dataset plus grand
@@ -389,21 +389,54 @@ models:
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
       batch_size: [32, 64, 128]       # amazon : grand dataset
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning
-      margin_triplet:     [0.1, 1.0]
+      margin_triplet:     [0.1, 2.0]    # [P1] widened
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        batch_size: null
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        batch_size: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        batch_size: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   char_cnn:
     training:
       vocab_type:   char
@@ -441,27 +474,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   ngram_cnn:
     training:
       vocab_type:   ngram
@@ -473,17 +533,17 @@ models:
       use_residual: true
       temperature_init: 2.0  # MIT L1 : temperature scaling sigmoid(t×cosine) — clone char_cnn
       dropout:      0.25  # amazon : grand dataset, régularisation modérée
-      lr:           1.0e-3
+      lr:           1.0e-4      # [S20] 1e-3 → 1e-4 : S13 fix manquant — 3/4 losses OVERFIT (même pattern que char_cnn S13)
       batch_size:   64
-      weight_decay: 1.0e-5
-      epochs_bce:         60
+      weight_decay: 1.0e-4      # [S20] 1e-5 → 1e-4 : régularisation L2 (S13 fix)
+      epochs_bce:         100   # [S20] 60 → 100 : lr abaissé → convergence plus lente
       epochs_contrastive: 50
       epochs_triplet:     40
-      patience_bce:         30
+      patience_bce:         40  # [S20] 30 → 40 : aligné sur epochs_bce (S13 fix)
       patience_contrastive: 20
       patience_triplet:     10
-      scheduler:          null
-      warmup_epochs:      5  # amazon : dataset 5× plus grand, warmup progressif
+      scheduler:          cosine    # [S20] null → cosine : MIT L2, descente LR progressive
+      warmup_epochs:      10        # [S20] 5 → 10 : empêche convergence trop agressive
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
       hard_negative_mining: false
@@ -499,27 +559,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   char_lstm:
     training:
       vocab_type:   char
@@ -543,12 +630,13 @@ models:
       warmup_epochs:      5
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true   # [S20] amazon hard negatives → HNM crucial pour séparabilité
+      mining_start_epoch:   5      # [S20] 5 < 10 : convergence rapide char_lstm amazon
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # LSTM char amazon : séquentiel → peut atteindre 0.80
+      threshold:          0.75 # [S20] 0.80 → 0.75 : best_thr_info=0.55, scores groupés → seuil permissif
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -556,27 +644,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   ngram_lstm:
     training:
       vocab_type:   ngram
@@ -600,12 +715,13 @@ models:
       warmup_epochs:      5
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true   # [S20] amazon HNM activé : même logique que char_lstm
+      mining_start_epoch:   5      # [S20] mining dès epoch 5
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # ngram LSTM amazon : idem char_lstm
+      threshold:          0.75 # [S20] 0.80 → 0.75 : proactif — même profil attendu que char_lstm
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -613,27 +729,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   char_bilstm:
     training:
       vocab_type:   char
@@ -659,7 +802,8 @@ models:
       warmup_epochs:      5
       warmup_start_lr:    1.0e-7
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true   # [S20] amazon HNM activé : R-Drop + HNM → double régularisation
+      mining_start_epoch:   5      # [S20] mining dès epoch 5
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
@@ -672,27 +816,54 @@ models:
       batch_size: [32, 64]             # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   ngram_bilstm:
     training:
       vocab_type:   ngram
@@ -718,7 +889,8 @@ models:
       warmup_epochs:      5
       warmup_start_lr:    1.0e-7
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true   # [S20] amazon HNM activé : idem char_bilstm
+      mining_start_epoch:   5      # [S20] mining dès epoch 5
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
@@ -731,27 +903,54 @@ models:
       batch_size: [32, 64]             # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   ngram_rnn:
     training:
       vocab_type:   ngram
@@ -761,9 +960,9 @@ models:
       rnn_type:     gru
       pool_type:    concat_mean_max
       dropout:      0.25  # amazon : grand dataset, régularisation modérée
-      lr:           1.0e-3
+      lr:           5.0e-4      # [S20] 1e-3 → 5e-4 : GRU léger — LR réduit pour éviter OVERFIT bce/focal
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 5.0e-5      # [S20] 1e-5 → 5e-5 : régularisation légère (GRU non-conv)
       epochs_bce:         60
       epochs_contrastive: 50
       epochs_triplet:     40
@@ -776,7 +975,8 @@ models:
       warmup_epochs:      5
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true   # [S20] amazon HNM activé : GRU + HNM → hard negatives
+      mining_start_epoch:   5      # [S20] mining dès epoch 5
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
@@ -789,27 +989,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   rnn_attention:
     training:
       vocab_type:   char
@@ -840,7 +1067,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # RNN Attention amazon : HNM activé → précision accrue
+      threshold:          0.85 # [S20] 0.80 → 0.85 : HNM+attention → précision élevée, cohérent avec restaurants
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -848,27 +1075,54 @@ models:
       batch_size: [32, 64, 128]        # amazon : grand dataset
       hidden_dim: [64, 128, 256]      # MIT L1 : capacité du modèle
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning contrastive
-      margin_triplet:     [0.1, 1.0]  # MIT L2 : metric learning triplet
+      margin_triplet:     [0.1, 2.0]    # [P1] widened  # MIT L2 : metric learning triplet
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   char_transformer:
     training:
       vocab_type:      char
@@ -900,7 +1154,7 @@ models:
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
-      threshold:          0.80 # Transformer amazon : HNM + positional enc → seuil standard
+      threshold:          0.85 # [S20] 0.80 → 0.85 : Transformer + HNM + PE → meilleure précision
     tuning_search_space:
       # MIT L2 : hidden_dim ∈ [64,128,256] tous divisibles par num_heads=4
       lr:         [1.0e-4, 1.0e-2]
@@ -908,27 +1162,54 @@ models:
       batch_size: [16, 32, 64]
       hidden_dim: [64, 128, 256]      # 64%4=0, 128%4=0, 256%4=0 ✅
       margin_contrastive: [0.5, 2.0]
-      margin_triplet:     [0.1, 1.0]
+      margin_triplet:     [0.1, 2.0]    # [P1] widened
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        dropout:    null   # MIT L1 : régularisation optimale
-        batch_size: null
-        hidden_dim: null   # MIT L1 : capacité optimale
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        dropout:    null
-        batch_size: null
-        hidden_dim: null
-        margin:     null
-
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null
   char_phonetic:
     training:
       vocab_type:       char      # [C-fix] modèle char-vocab : EmbeddingBag sur char ids
@@ -936,18 +1217,18 @@ models:
       hidden_dim:       128
       phonetic_methods: [soundex, metaphone]
       dropout:          0.3
-      lr:               1.0e-3
+      lr:               1.0e-4    # [S20] 1e-3 → 1e-4 : S13 fix proactif — profil identique à tfidf pré-S13
       batch_size:       64
-      weight_decay:     1.0e-5
-      epochs_bce:         60
+      weight_decay:     1.0e-4    # [S20] 1e-5 → 1e-4 : régularisation L2 proactive
+      epochs_bce:         100     # [S20] 60 → 100 : lr abaissé → convergence plus lente
       epochs_contrastive: 50
       epochs_triplet:     40
-      patience_bce:         30
+      patience_bce:         40    # [S20] 30 → 40 : aligné sur epochs_bce (S13 fix)
       patience_contrastive: 20
       patience_triplet:     10
-      scheduler:          null
-      warmup_epochs:      0
-      warmup_start_lr:    0.0
+      scheduler:          cosine  # [S20] null → cosine : MIT L2, descente LR progressive
+      warmup_epochs:      10      # [S20] 0 → 10 : empêche convergence trop agressive
+      warmup_start_lr:    1.0e-6  # [S20] 0.0 → 1e-6 : cohérent avec cosine+warmup
       gradient_clip:      1.0
       hard_negative_mining: false
       confidence_threshold: null
@@ -960,17 +1241,51 @@ models:
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
       batch_size: [32, 64, 128]       # amazon : grand dataset
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning
-      margin_triplet:     [0.1, 1.0]
+      margin_triplet:     [0.1, 2.0]    # [P1] widened
+      weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
+      warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
+      scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
+      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
+      focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
+      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
+      hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
+      mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
     tuning_best:
-      # Rempli par tuner.py après Optuna n_trials=50 → best_params_{strategy}.json
+      # Rempli par tuner.py après Optuna n_trials=80 → best_params_{strategy}.json
       bce_focal:
-        lr:         null   # meilleur lr trouvé par TPE
-        batch_size: null
+        lr:              null
+        batch_size:      null
+        dropout:         null
+        hidden_dim:      null
+        weight_decay:    null
+        warmup_epochs:   null
+        scheduler:       null
+        threshold:       null
+        focal_alpha:     null
+        focal_gamma:     null
+        pos_weight:      null
+        label_smoothing: null
       contrastive:
-        lr:         null
-        batch_size: null
-        margin:     null   # MIT L2 : meilleure marge métrique
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
       triplet:
-        lr:         null
-        batch_size: null
-        margin:     null
+        lr:             null
+        batch_size:     null
+        dropout:        null
+        hidden_dim:     null
+        weight_decay:   null
+        warmup_epochs:  null
+        scheduler:      null
+        threshold:      null
+        margin:         null
+        hard_negative_mining: null
+        mining_start_epoch:   null

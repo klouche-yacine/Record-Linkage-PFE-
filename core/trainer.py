@@ -115,12 +115,14 @@ import json
 import time
 import logging
 from pathlib import Path
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
 import pandas as pd
 
-device = torch.device("cpu")
+# Device résolu depuis env var TORCH_DEVICE (override possible Mac→cpu, Dell→cuda)
+device = torch.device(os.getenv("TORCH_DEVICE", "cpu"))
 
 from core.config       import Config
 from core.losses       import BCELoss, FocalLoss, ContrastiveLoss, TripletLoss
@@ -166,6 +168,7 @@ class Trainer:
         model_name:     str,
         yaml_path:      str,
         mode:           str = "normal",   # "normal" | "tuned"
+        trial_number:   Optional[int] = None,   # S18 — Optuna trial context
     ):
         # MIT L1 — Initialisation depuis config.get() — zéro valeur en dur
         self.config         = config
@@ -173,6 +176,18 @@ class Trainer:
         self.model_name     = model_name
         self.yaml_path      = yaml_path
         self.mode           = mode
+        self.trial_number   = trial_number   # S18 — propagé au Tracker
+
+        # MIT L2 — CUDA determinism : cudnn.benchmark=False évite les algos non-déterministes
+        # (Dell GPU avec TORCH_DEVICE=cuda). Sans ça : résultats différents entre runs CUDA.
+        global device
+        _device_str = config.device
+        device = torch.device(_device_str)
+        if "cuda" in _device_str:
+            import torch.backends.cudnn as _cudnn
+            _cudnn.deterministic = True
+            _cudnn.benchmark     = False
+            logger.info("[Trainer] CUDA : cudnn.deterministic=True, benchmark=False — seed reproductible")
 
         # [S14-2] Snapshot de la base training/margins — sert de point de
         # restauration AVANT chaque loss en mode tuned (zéro écrasement entre
@@ -223,6 +238,7 @@ class Trainer:
             config,
             model_name,
             mode=mode,
+            trial_number=trial_number,   # S18 — None en mode normal/tuned standalone
         )
 
         # MIT L1 — Label smoothing
@@ -381,6 +397,39 @@ class Trainer:
                                  .setdefault(_lk, {}))["margin"] = v
             else:
                 models["training"][k] = v
+
+        # 3. Params spéciaux : injectés dans d'autres sections config
+        #    Ces clés ne vont pas dans training{} — elles vivent ailleurs.
+        LOSS_LEVEL_PARAMS = {
+            "focal_alpha":           ("losses", "focal", "alpha"),
+            "focal_gamma":           ("losses", "focal", "gamma"),
+            "pos_weight":            ("losses", "bce",   "pos_weight"),
+            "label_smoothing":       ("losses", "bce",   "label_smoothing"),
+            "hard_negative_mining":  ("losses", "triplet", "hard_negative_mining"),
+            "mining_start_epoch":    ("losses", "triplet", "mining_start_epoch"),
+        }
+        for param_name, (sec, subsec, key) in LOSS_LEVEL_PARAMS.items():
+            if param_name in tb:
+                (self.config._cfg.setdefault(sec, {})
+                                 .setdefault(subsec, {}))[key] = tb[param_name]
+                # Retirer du training dict pour éviter double-injection
+                models["training"].pop(param_name, None)
+
+        # label_smoothing → aussi injecté dans focal et self.label_smooth
+        if "label_smoothing" in tb:
+            ls_val = tb["label_smoothing"]
+            (self.config._cfg.setdefault("losses", {})
+                             .setdefault("focal", {}))["label_smoothing"] = ls_val
+            self.label_smooth = ls_val
+
+        # threshold → injecté dans metric.threshold + training (pour modèle-level)
+        if "threshold" in tb:
+            self.config._cfg.setdefault("metric", {})["threshold"] = tb["threshold"]
+            self.evaluator._threshold = tb["threshold"]
+
+        # warmup_epochs → injecté dans training ET mis à jour sur self
+        if "warmup_epochs" in tb:
+            self.warmup_epochs = int(tb["warmup_epochs"])
 
         if tb:
             logger.info(f"[{loss_name}] tuning_best appliqué ({tkey}) : "
@@ -562,6 +611,14 @@ class Trainer:
             )
             _is_best = _improved or _tie_break
 
+            # MIT L2 — ReduceLROnPlateau : step après val (besoin de val_loss)
+            # CosineAnnealingWarmRestarts : step PAR BATCH dans _train_epoch
+            if (scheduler is not None
+                    and isinstance(scheduler,
+                                   torch.optim.lr_scheduler.ReduceLROnPlateau)
+                    and epoch >= self.warmup_epochs):
+                scheduler.step(val_loss)
+
             # MIT L1 — Logging epoch (E18 : train_metrics → PARTIE 1, metrics → PARTIE 2)
             self.tracker.log_epoch_detail(
                 epoch, epochs_max, metrics,
@@ -606,6 +663,8 @@ class Trainer:
             epoch_metrics_history=epoch_metrics_history,
             composite_train=composite_train
         )
+        # [S20] Injecte max_epochs → efficacité training (best_epoch / max_epochs %)
+        final_metrics["max_epochs"] = epochs_max
 
         # ── Sauvegardes ──────────────────────────────────────────────────────
         output_dir = self.config.get_output_dir(
@@ -839,12 +898,42 @@ class Trainer:
                 f"Entraîner d'abord sur {source_dataset}. Chemin : {best_model_path}"
             )
 
+        # Reconstruire le modèle avec la config SOURCE + tuning_best appliqué.
+        # emb_dim/hidden_dim peuvent différer entre datasets ET entre modes (Optuna peut
+        # avoir trouvé hidden_dim=64 sur restaurants, 128 sur amazon). Sans appliquer le
+        # tuning_best de la source, load_state_dict() lève RuntimeError shape mismatch.
+        # [S18] Le YAML tuning_best reste null après rechargement (tuner écrit en mémoire
+        # uniquement) → charger best_params_{strategy}.json depuis disque (source vérité).
+        import copy as _copy
+        from core.config import LOSS_TO_TUNING_KEY
+        src_cfg_copy = _copy.deepcopy(source_cfg)
+        src_models   = src_cfg_copy._cfg.setdefault("models", {}).setdefault(self.model_name, {})
+        tkey = LOSS_TO_TUNING_KEY.get(loss_name)
+        if tkey and self.mode == "tuned":
+            json_path = source_cfg.get_output_dir(
+                self.model_name, "bce", mode="tuned"
+            ).parent / f"best_params_{tkey}.json"
+            if json_path.exists():
+                with open(json_path) as _jf:
+                    tb_raw = json.load(_jf)
+                logger.info(f"[holdout] best_params chargés depuis {json_path}")
+            else:
+                tb_raw = (src_models.get("tuning_best", {}) or {}).get(tkey, {}) or {}
+                logger.warning(f"[holdout] {json_path} absent — fallback YAML tuning_best")
+            tb = {k: v for k, v in tb_raw.items()
+                  if v is not None and k not in ("margin", "_best_value", "_strategy")}
+            src_models.setdefault("training", {}).update(tb)
+            if tb:
+                logger.info(f"[holdout] tuning_best source {source_dataset}/{loss_name} appliqué : {tb}")
+        source_model = self.build_model_fn(src_cfg_copy)
+        source_model = source_model.to(device)
+
         # Pour TF-IDF (needs_fit=True) : recharger le vectorizer de la source
         # AVANT load_state_dict → garantit cohérence vocab_size / MLP dimensions
-        if getattr(model, "needs_fit", False):
+        if getattr(source_model, "needs_fit", False):
             pkl_path = source_cfg.get_cache_dir() / f"{self.model_name}_vectorizer.pkl"
-            if pkl_path.exists() and hasattr(model, "load_fitted_state"):
-                model.load_fitted_state(str(pkl_path))
+            if pkl_path.exists() and hasattr(source_model, "load_fitted_state"):
+                source_model.load_fitted_state(str(pkl_path))
                 logger.info(f"[holdout] vectorizer chargé depuis {source_dataset}: {pkl_path}")
             else:
                 logger.warning(
@@ -852,7 +941,8 @@ class Trainer:
                     " — évaluation avec vectorizer actuel (résultats approximatifs)"
                 )
 
-        model.load_state_dict(torch.load(best_model_path, map_location=device))
+        source_model.load_state_dict(torch.load(best_model_path, map_location=device))
+        model = source_model
 
         test_scores, test_labels, texts_a, texts_b = self._run_test(model, test_loader)
         # threshold de la SOURCE (amazon ou restaurants) — cohérence avec le delta
@@ -959,8 +1049,11 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), self.grad_clip)
                 # MIT L1 — Mini-batch SGD
                 optimizer.step()
-                # MIT L2 — Warmup → après warmup_epochs CosineAnnealing
-                if epoch >= self.warmup_epochs:
+                # MIT L2 — Warmup → après warmup_epochs CosineAnnealing (None/Plateau : skip)
+                if (scheduler is not None
+                        and not isinstance(scheduler,
+                                           torch.optim.lr_scheduler.ReduceLROnPlateau)
+                        and epoch >= self.warmup_epochs):
                     scheduler.step()
                 optimizer.zero_grad()
 
@@ -1108,7 +1201,9 @@ class Trainer:
 
         # C_temp — temperature scaling pour scores val cohérents avec forward()
         # Fix v3 : on garde dans le graph pour que temperature reçoive du gradient
-        _t = getattr(model, "temperature", torch.tensor(1.0))
+        # C_mps — fallback sur le device de emb_a (cpu/mps/cuda) pour éviter
+        #         le mismatch device quand le modèle n'a pas de temperature
+        _t = getattr(model, "temperature", torch.tensor(1.0, device=emb_a.device))
         if hasattr(_t, "clamp"):
             _t = _t.clamp(0.1, 5.0)
         cosine = F.cosine_similarity(emb_a, emb_b)
@@ -1162,7 +1257,8 @@ class Trainer:
         loss = loss_fn(emb_anchor, emb_pos, emb_neg)
 
         # C_temp — temperature scaling + auxiliary BCE pour gradient temperature (v3)
-        _t = getattr(model, "temperature", torch.tensor(1.0))
+        # C_mps — fallback sur le device de emb_anchor pour éviter mismatch cpu/mps/cuda
+        _t = getattr(model, "temperature", torch.tensor(1.0, device=emb_anchor.device))
         if hasattr(_t, "clamp"):
             _t = _t.clamp(0.1, 5.0)
 
@@ -1188,8 +1284,9 @@ class Trainer:
             loss = loss + 0.1 * aux
 
         # scores_full pour evaluator
+        # C_mps — créer sur le même device que sc_pos (cpu / mps / cuda)
         with torch.no_grad():
-            scores_full = torch.zeros(len(labels))
+            scores_full = torch.zeros(len(labels), device=sc_pos.device)
             scores_full[pos_idx[:n]] = sc_pos.detach()
             scores_full[neg_idx[:n]] = sc_neg.detach()
 
@@ -1242,7 +1339,9 @@ class Trainer:
                 self.grad_clip
             )
             optimizer.step()
-            if do_scheduler_step:
+            if (do_scheduler_step and scheduler is not None
+                    and not isinstance(scheduler,
+                                       torch.optim.lr_scheduler.ReduceLROnPlateau)):
                 scheduler.step()
             optimizer.zero_grad()
             return True
@@ -1325,13 +1424,28 @@ class Trainer:
 
 
     def _get_scheduler(self, optimizer, epochs_max: int):
-        """MIT L2 — CosineAnnealingWarmRestarts après warmup"""
-        # [C-fix B10] T_mult lu depuis config (cosine_T_mult dans YAML, était hardcodé à 1)
-        return torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            optimizer,
-            T_0=self.cosine_T0,
-            T_mult=self.cosine_T_mult,
+        """
+        MIT L2 — Scheduler dynamique : type lu depuis training.scheduler (YAML ou tuning_best).
+        cosine → CosineAnnealingWarmRestarts (défaut, bon pour convergence)
+        plateau → ReduceLROnPlateau (adaptatif, bon si val_loss plateau)
+        null / None → pas de scheduler (LR constant après warmup)
+        """
+        sched_type = self.config.get_training(
+            self.model_name, "scheduler", default="cosine"
         )
+        if sched_type == "plateau":
+            return torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer, mode="min", factor=0.5, patience=5, min_lr=1e-7
+            )
+        elif sched_type in (None, "null", "none", ""):
+            return None
+        else:
+            # [C-fix B10] T_mult lu depuis config (cosine_T_mult dans YAML)
+            return torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                optimizer,
+                T_0=self.cosine_T0,
+                T_mult=self.cosine_T_mult,
+            )
 
 
     def _warmup_lr(self, epoch: int, base_lr: float) -> float:

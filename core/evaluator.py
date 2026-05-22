@@ -253,6 +253,15 @@ class Evaluator:
         # ── Méta ──
         n_samples = len(labels_np)
         n_pos     = int(labels_np.sum())
+
+        # ── Score gap : séparabilité des distributions pos vs neg ──
+        # mean(score|match) - mean(score|non-match) → >0.20 sain, <0.10 critique
+        if n_pos > 0 and (n_samples - n_pos) > 0:
+            score_gap = float(
+                scores_np[labels_np == 1].mean() - scores_np[labels_np == 0].mean()
+            )
+        else:
+            score_gap = None
         n_neg     = n_samples - n_pos
         pos_ratio = float(n_pos / n_samples) if n_samples > 0 else 0.0
 
@@ -286,8 +295,9 @@ class Evaluator:
             "near_miss_range":      near_miss_range,
             # Méta
             "loss_name":            loss_name,
-            "threshold":            threshold,  # valeur réellement utilisée (peut être override holdout)
+            "threshold":            threshold,
             "best_threshold_info":  best_thresh_info,
+            "score_gap":            score_gap,   # [S20] séparabilité pos/neg
             "n_samples":            n_samples,
             "n_pos":                n_pos,
             "n_neg":                n_neg,

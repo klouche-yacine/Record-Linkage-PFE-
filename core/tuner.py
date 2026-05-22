@@ -73,7 +73,8 @@
 # ==============================================================================
 #  PARAMÈTRES JAMAIS MODIFIÉS PAR OPTUNA
 # ==============================================================================
-#  threshold, seed, device, num_workers, focal_alpha, focal_gamma
+#  seed, device, num_workers, composite weights (0.40/0.40/0.20)
+#  [P1] threshold/focal_alpha/focal_gamma/pos_weight/label_smoothing MAINTENANT TUNÉS
 #
 # ==============================================================================
 #  CAS SPÉCIAUX PAR MODÈLE
@@ -109,6 +110,7 @@ import warnings
 import functools
 from pathlib import Path
 
+import mlflow
 import optuna
 import optuna.importance
 import optuna.trial
@@ -204,12 +206,11 @@ class Tuner:
         self.direction       = config.get("tuning", "direction",        "maximize")
 
         # Storage SQLite — persist entre sessions
-        dataset_name   = config.dataset_name
-        results_base   = config.get("results", "normal_dir",
-                                    f"results/{dataset_name}")
-        storage_path   = Path(results_base).parent / "optuna.db"
+        # C_device — config.output_dir inclut le device_label → optuna.db isolé par device
+        # results/cpu/restaurants/optuna.db | results/gpu/... | results/mps/...
+        storage_path = config.output_dir / "optuna.db"
         storage_path.parent.mkdir(parents=True, exist_ok=True)
-        self.storage   = f"sqlite:///{storage_path}"
+        self.storage = f"sqlite:///{storage_path}"
 
 
     # ==========================================================================
@@ -296,62 +297,104 @@ class Tuner:
             model_name     = model_name,
         )
 
-        study.optimize(
-            objective,
-            n_trials  = self.n_trials,
-            timeout   = timeout,
-            callbacks = [callback],
-            gc_after_trial = True,   # MIT L2 — libère mémoire après trial
+        # ── S18 — MLflow : parent run UNIQUE pour toute la stratégie ──────────
+        # Avant : chaque trial créait son propre parent → 50 parents par stratégie.
+        # Après : 1 parent {model}_tuned_{strategy} + N children {model}_{loss}_trial_{N}.
+        # tracking_uri + experiment alignés avec ceux du Tracker (cohérence UI).
+        mlflow.set_tracking_uri(
+            self.config.get("mlflow", "tracking_uri", default="./mlruns")
         )
+        mlflow.set_experiment(
+            self.config.get("mlflow", "experiment_name",
+                            default=f"record_linkage_{self.config.dataset_name}")
+        )
+        # Garde — fermer tout run resté actif (trial précédent crashé)
+        while mlflow.active_run() is not None:
+            mlflow.end_run()
 
-        # Guard — study vide si tous les trials échouent
-        if len(study.trials) == 0:
-            raise TunerError(
-                f"Tous les trials ont échoué pour {model_name}/{strategy_name}",
-                "Vérifier que le modèle s'entraîne correctement sur restaurants d'abord"
+        parent_name = f"{model_name}_tuned_{strategy_name}"
+        with mlflow.start_run(run_name=parent_name) as parent_run:
+            logger.info(
+                f"[Tuner] MLflow parent ouvert : {parent_name} "
+                f"(run_id={parent_run.info.run_id[:8]}...)"
+            )
+            mlflow.set_tags({
+                "phase":    "optuna_tuning",
+                "strategy": strategy_name,
+                "model":    model_name,
+                "dataset":  self.config.dataset_name,
+            })
+            mlflow.log_param("n_trials", self.n_trials)
+            mlflow.log_param("timeout_seconds", timeout)
+
+            study.optimize(
+                objective,
+                n_trials  = self.n_trials,
+                timeout   = timeout,
+                callbacks = [callback],
+                gc_after_trial = True,   # MIT L2 — libère mémoire après trial
             )
 
-        # [C-fix B2] end_optuna requiert (best_trial:dict, importance:dict, strategy:str, n_pruned:int)
-        # Extraire les infos depuis l'objet study Optuna
-        try:
-            best_trial_obj = study.best_trial
-            best_trial_data = {
-                "trial_n":   best_trial_obj.number,
-                "composite": best_trial_obj.value or 0.0,
-                "auc":       best_trial_obj.user_attrs.get("auc", 0.0),
-                "f1":        best_trial_obj.user_attrs.get("f1", 0.0),
-                "precision": best_trial_obj.user_attrs.get("precision", 0.0),
-                "recall":    best_trial_obj.user_attrs.get("recall", 0.0),
-                "accuracy":  best_trial_obj.user_attrs.get("accuracy", 0.0),
-                "gap":       best_trial_obj.user_attrs.get("gap", 0.0),
-                "params":    best_trial_obj.params,
-            }
-        except ValueError:
-            best_trial_data = {"trial_n": -1, "composite": 0.0, "params": {}}
+            # Guard — study vide si tous les trials échouent
+            if len(study.trials) == 0:
+                raise TunerError(
+                    f"Tous les trials ont échoué pour {model_name}/{strategy_name}",
+                    "Vérifier que le modèle s'entraîne correctement sur restaurants d'abord"
+                )
 
-        n_pruned = sum(
-            1 for t in study.trials
-            if t.state == optuna.trial.TrialState.PRUNED
-        )
-        # importance via fANOVA (optionnel — peut échouer si peu de trials)
-        try:
-            importance = optuna.importance.get_param_importances(study)
-        except Exception:
-            importance = None
+            # [C-fix B2] end_optuna requiert (best_trial:dict, importance:dict, strategy:str, n_pruned:int)
+            # Extraire les infos depuis l'objet study Optuna
+            try:
+                best_trial_obj = study.best_trial
+                best_trial_data = {
+                    "trial_n":   best_trial_obj.number,
+                    "composite": best_trial_obj.value or 0.0,
+                    "auc":       best_trial_obj.user_attrs.get("auc", 0.0),
+                    "f1":        best_trial_obj.user_attrs.get("f1", 0.0),
+                    "precision": best_trial_obj.user_attrs.get("precision", 0.0),
+                    "recall":    best_trial_obj.user_attrs.get("recall", 0.0),
+                    "accuracy":  best_trial_obj.user_attrs.get("accuracy", 0.0),
+                    "gap":       best_trial_obj.user_attrs.get("gap", 0.0),
+                    "params":    best_trial_obj.params,
+                }
+            except ValueError:
+                best_trial_data = {"trial_n": -1, "composite": 0.0, "params": {}}
 
-        self.tracker.end_optuna(best_trial_data, importance, strategy_name, n_pruned)
+            n_pruned = sum(
+                1 for t in study.trials
+                if t.state == optuna.trial.TrialState.PRUNED
+            )
+            # importance via fANOVA (optionnel — peut échouer si peu de trials)
+            try:
+                importance = optuna.importance.get_param_importances(study)
+            except Exception:
+                importance = None
 
-        # Sauvegarde best params
-        try:
-            best_params = study.best_params
-            best_params["_best_value"] = study.best_value
-            best_params["_strategy"]   = strategy_name
-            self._save_best_params(strategy_name, model_name, best_params)
-            return best_params
-        except ValueError:
-            # Tous les trials ont été pruned
-            logger.warning(f"[Tuner] Aucun trial complété pour {strategy_name}")
-            return {}
+            self.tracker.end_optuna(best_trial_data, importance, strategy_name, n_pruned)
+
+            # S18 — Log les métriques du meilleur trial sur le parent (vue rapide MLflow UI)
+            try:
+                mlflow.log_metric("best_composite", float(best_trial_data["composite"]))
+                mlflow.log_metric("best_trial_n",   int(best_trial_data["trial_n"]))
+                mlflow.log_metric("n_pruned",       int(n_pruned))
+                mlflow.log_metric("n_completed",    int(len(study.trials) - n_pruned))
+                for _k, _v in best_trial_data.get("params", {}).items():
+                    if isinstance(_v, (int, float, str, bool)):
+                        mlflow.log_param(f"best_{_k}", _v)
+            except Exception as _e:
+                logger.warning(f"[Tuner] log parent metrics échoué : {_e}")
+
+            # Sauvegarde best params
+            try:
+                best_params = study.best_params
+                best_params["_best_value"] = study.best_value
+                best_params["_strategy"]   = strategy_name
+                self._save_best_params(strategy_name, model_name, best_params)
+                return best_params
+            except ValueError:
+                # Tous les trials ont été pruned
+                logger.warning(f"[Tuner] Aucun trial complété pour {strategy_name}")
+                return {}
 
 
     # ==========================================================================
@@ -400,6 +443,8 @@ class Tuner:
         self._suggest_hyperparams(trial, strategy_name, trial_config, model_name)
 
         # Lance Trainer avec la trial_config
+        # S18 — passer trial.number → Tracker créera des children
+        # nommés {model}_{loss}_trial_{N} sous le parent unique de la stratégie.
         try:
             trainer = Trainer(
                 config         = trial_config,
@@ -407,6 +452,7 @@ class Tuner:
                 model_name     = model_name,
                 yaml_path      = self.yaml_path,
                 mode           = self.mode,
+                trial_number   = trial.number,
             )
             all_results = trainer.run()
 
@@ -506,6 +552,54 @@ class Tuner:
             hidden_dim = trial.suggest_categorical("hidden_dim", valid_dims)
             trial_config._cfg["models"][model_name]["training"]["hidden_dim"] = hidden_dim
 
+        # ── weight_decay — tous les modèles (L2 regularization) ─────────────
+        # MIT L1 : Weight Decay → régularise → réduit overfitting
+        wd_range = ss.get("weight_decay", [1e-5, 1e-3])
+        weight_decay = trial.suggest_float("weight_decay", wd_range[0], wd_range[1], log=True)
+        trial_config._cfg["models"][model_name]["training"]["weight_decay"] = weight_decay
+
+        # ── warmup_epochs — tous les modèles ─────────────────────────────────
+        # MIT L2 : Warmup → évite divergence epoch 1 (LR augmente linéairement)
+        we_range = ss.get("warmup_epochs", [3, 20])
+        warmup_epochs = trial.suggest_int("warmup_epochs", we_range[0], we_range[1])
+        trial_config._cfg["models"][model_name]["training"]["warmup_epochs"] = warmup_epochs
+
+        # ── scheduler — tous les modèles ─────────────────────────────────────
+        # MIT L2 : scheduler adaptatif → convergence plus stable
+        sched_choices = ss.get("scheduler", ["cosine", "plateau"])
+        scheduler = trial.suggest_categorical("scheduler", sched_choices)
+        trial_config._cfg["models"][model_name]["training"]["scheduler"] = scheduler
+
+        # ── threshold — tous les modèles [0.75 → 0.85] ───────────────────────
+        # Contrôle précision/recall : threshold↑ → moins FP → précision↑
+        thr_range = ss.get("threshold", [0.75, 0.85])
+        threshold = trial.suggest_float("threshold", thr_range[0], thr_range[1])
+        trial_config._cfg["models"][model_name]["training"]["threshold"] = threshold
+        # Aussi injecté dans metric.threshold → evaluator le lit dynamiquement
+        trial_config._cfg.setdefault("metric", {})["threshold"] = threshold
+
+        # ── bce_focal : focal_alpha, focal_gamma, pos_weight, label_smoothing ─
+        if strategy_name == "bce_focal":
+            # MIT L1 : Focal Loss → down-weight easy → focus sur hard samples
+            fa_range = ss.get("focal_alpha", [0.6, 0.9])
+            focal_alpha = trial.suggest_float("focal_alpha", fa_range[0], fa_range[1])
+            trial_config._cfg["losses"]["focal"]["alpha"] = focal_alpha
+
+            fg_range = ss.get("focal_gamma", [0.5, 3.0])
+            focal_gamma = trial.suggest_float("focal_gamma", fg_range[0], fg_range[1])
+            trial_config._cfg["losses"]["focal"]["gamma"] = focal_gamma
+
+            # MIT L1 : pos_weight → compense déséquilibre classes (amazon pos_neg_ratio=2.0)
+            pw_range = ss.get("pos_weight", [1.0, 3.0])
+            pos_weight = trial.suggest_float("pos_weight", pw_range[0], pw_range[1])
+            trial_config._cfg["losses"]["bce"]["pos_weight"] = pos_weight
+
+            # MIT L1 : label_smoothing → régularise → réduit sur-confiance
+            ls_range = ss.get("label_smoothing", [0.01, 0.10])
+            label_smoothing = trial.suggest_float("label_smoothing", ls_range[0], ls_range[1])
+            trial_config._cfg["losses"]["bce"]["label_smoothing"]   = label_smoothing
+            trial_config._cfg["losses"]["focal"]["label_smoothing"] = label_smoothing
+
         # ── margin — contrastive et triplet ───────────────────────────────────
         # MIT L2 — Metric Learning : margin structure l'espace embedding
         if strategy_name == "contrastive":
@@ -514,9 +608,20 @@ class Tuner:
             trial_config._cfg["losses"]["contrastive"]["margin"] = margin
 
         elif strategy_name == "triplet":
-            m_range = ss.get("margin_triplet", [0.1, 1.0])
+            # [S18] Range élargi [0.1, 2.0] — était [0.1, 1.0], trop étroit
+            m_range = ss.get("margin_triplet", [0.1, 2.0])
             margin = trial.suggest_float("margin", m_range[0], m_range[1])
             trial_config._cfg["losses"]["triplet"]["margin"] = margin
+
+            # MIT L2 — Hard Negative Mining : explore si activer ou non
+            hnm_choices = ss.get("hard_negative_mining", [True, False])
+            hard_negative_mining = trial.suggest_categorical("hard_negative_mining", hnm_choices)
+            trial_config._cfg["losses"]["triplet"]["hard_negative_mining"] = hard_negative_mining
+
+            mse_range = ss.get("mining_start_epoch", [3, 15])
+            mining_start_epoch = trial.suggest_int("mining_start_epoch",
+                                                   mse_range[0], mse_range[1])
+            trial_config._cfg["losses"]["triplet"]["mining_start_epoch"] = mining_start_epoch
 
 
     # ==========================================================================
@@ -695,12 +800,34 @@ class Tuner:
         batch = ss.get("batch_size", default_batch)
         space["batch_size"] = str(batch)
 
-        if strategy_name == "contrastive":
+        # Communs à toutes les stratégies (P1)
+        wd = ss.get("weight_decay", [1e-5, 1e-3])
+        space["weight_decay"]  = f"[{wd[0]:.0e} → {wd[1]:.0e}] log"
+        we = ss.get("warmup_epochs", [3, 20])
+        space["warmup_epochs"] = f"[{we[0]} → {we[1]}]"
+        sched = ss.get("scheduler", ["cosine", "plateau"])
+        space["scheduler"]     = str(sched)
+        thr = ss.get("threshold", [0.75, 0.85])
+        space["threshold"]     = f"[{thr[0]} → {thr[1]}]"
+
+        if strategy_name == "bce_focal":
+            fa = ss.get("focal_alpha", [0.6, 0.9])
+            space["focal_alpha"] = f"[{fa[0]} → {fa[1]}]"
+            fg = ss.get("focal_gamma", [0.5, 3.0])
+            space["focal_gamma"] = f"[{fg[0]} → {fg[1]}]"
+            pw = ss.get("pos_weight", [1.0, 3.0])
+            space["pos_weight"]  = f"[{pw[0]} → {pw[1]}]"
+            ls = ss.get("label_smoothing", [0.01, 0.10])
+            space["label_smoothing"] = f"[{ls[0]} → {ls[1]}]"
+        elif strategy_name == "contrastive":
             m = ss.get("margin_contrastive", [0.5, 2.0])
             space["margin"] = f"[{m[0]} → {m[1]}]"
         elif strategy_name == "triplet":
-            m = ss.get("margin_triplet", [0.1, 1.0])
+            m = ss.get("margin_triplet", [0.1, 2.0])
             space["margin"] = f"[{m[0]} → {m[1]}]"
+            space["hard_negative_mining"] = str(ss.get("hard_negative_mining", [True, False]))
+            mse = ss.get("mining_start_epoch", [3, 15])
+            space["mining_start_epoch"] = f"[{mse[0]} → {mse[1]}]"
 
         return space
 
