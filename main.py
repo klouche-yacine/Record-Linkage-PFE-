@@ -49,7 +49,7 @@ YAML_MAP = {
 
 DATASETS = list(YAML_MAP.keys())
 
-# Mapping model → run_<model> function dans son module
+# Mapping model → run_<model> function dans son module (mode normal / holdout)
 _RUN_FN_MAP = {
     "tfidf":            ("models.tfidf",            "run_tfidf"),
     "char_cnn":         ("models.char_cnn",          "run_char_cnn"),
@@ -62,6 +62,27 @@ _RUN_FN_MAP = {
     "rnn_attention":    ("models.rnn_attention",     "run_rnn_attention"),
     "char_transformer": ("models.char_transformer",  "run_char_transformer"),
     "char_phonetic":    ("models.char_phonetic",     "run_char_phonetic"),
+}
+
+# Mapping model → _run_optuna_and_tuned(dataset_name) pour le mode tuned.
+# BUG-FIX : mode="tuned" via _run_fn_map → Trainer(mode="tuned") sans Optuna
+# → tuning_best=null dans YAML → _apply_loss_tuning() no-op → identique à normal.
+# La seule façon correcte est d'appeler _run_optuna_and_tuned() qui :
+#   1. Lance Optuna (TPE, 80 trials) → best_params en mémoire
+#   2. Applique best_params avec tuner._apply_best_params() sur cfg en mémoire
+#   3. Lance Trainer(mode="tuned") avec la config enrichie
+_TUNED_FN_MAP = {
+    "tfidf":            ("models.tfidf",            "_run_optuna_and_tuned"),
+    "char_cnn":         ("models.char_cnn",          "_run_optuna_and_tuned"),
+    "ngram_cnn":        ("models.ngram_cnn",         "_run_optuna_and_tuned"),
+    "char_lstm":        ("models.char_lstm",         "_run_optuna_and_tuned"),
+    "ngram_lstm":       ("models.ngram_lstm",        "_run_optuna_and_tuned"),
+    "char_bilstm":      ("models.char_bilstm",       "_run_optuna_and_tuned"),
+    "ngram_bilstm":     ("models.ngram_bilstm",      "_run_optuna_and_tuned"),
+    "ngram_rnn":        ("models.ngram_rnn",         "_run_optuna_and_tuned"),
+    "rnn_attention":    ("models.rnn_attention",     "_run_optuna_and_tuned"),
+    "char_transformer": ("models.char_transformer",  "_run_optuna_and_tuned"),
+    "char_phonetic":    ("models.char_phonetic",     "_run_optuna_and_tuned"),
 }
 
 # Cibles composite par dataset (pour affichage résultats)
@@ -157,7 +178,7 @@ def _run_model(model_name: str, dataset_name: str, mode: str = "normal") -> dict
         dataset_name : "restaurants" | "amazon_google" | "dblp_acm"
         mode         : "normal" | "tuned"
     Returns:
-        dict results par loss
+        dict results par loss (vide pour le mode tuned car géré en interne)
     """
     if model_name not in _RUN_FN_MAP:
         print(f"  [!!] Modèle inconnu : '{model_name}'")
@@ -169,6 +190,28 @@ def _run_model(model_name: str, dataset_name: str, mode: str = "normal") -> dict
         print(f"  Disponibles : {', '.join(DATASETS)}")
         return {}
 
+    # ── Mode TUNED — appeler _run_optuna_and_tuned(dataset_name) ──────────────
+    # BUG-FIX : passer mode="tuned" à run_fn() ne lance PAS Optuna.
+    # Trainer._apply_loss_tuning() lit tuning_best depuis le YAML — null par défaut
+    # → run tuned identique à normal. La seule voie correcte est _run_optuna_and_tuned
+    # qui : (1) lance Optuna TPE, (2) applique best_params en mémoire, (3) Trainer(tuned).
+    if mode == "tuned":
+        module_path, fn_name = _TUNED_FN_MAP[model_name]
+        _print_header(model_name, dataset_name, mode)
+        t0 = time.time()
+        try:
+            mod      = importlib.import_module(module_path)
+            tuned_fn = getattr(mod, fn_name)
+            tuned_fn(dataset_name)   # _run_optuna_and_tuned(dataset_name) → None
+            elapsed  = time.time() - t0
+            print(f"  Durée totale : {elapsed:.1f}s")
+            return {}
+        except Exception as exc:
+            print(f"\n  [!!] Erreur tuned : {exc}")
+            traceback.print_exc()
+            return {}
+
+    # ── Mode NORMAL / HOLDOUT ─────────────────────────────────────────────────
     module_path, fn_name = _RUN_FN_MAP[model_name]
     yaml_path = YAML_MAP[dataset_name]
 
@@ -640,6 +683,7 @@ def main(argv: Optional[list] = None) -> int:
             f"Disponibles : {', '.join(MODEL_ORDER)}, all"
         )
 
+    # mode="tuned" → _run_model dispatche vers _TUNED_FN_MAP (bug-fix)
     results = _run_model(args.model, args.dataset, args.mode)
     return 0 if results else 1
 

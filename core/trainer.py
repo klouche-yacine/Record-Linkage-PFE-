@@ -284,6 +284,10 @@ class Trainer:
                 "→ evaluator._confidence_low mis à jour"
             )
 
+        # Collecte des hyperparamètres tuned par loss → sauvegardée en fin de run()
+        # Format : { loss_name: {"optuna_params": {...}, "effective_params": {...}} }
+        self._tuned_hparams: dict = {}
+
 
     # ==========================================================================
     #  ÉTAPE 1 — run() : lance les 4 losses
@@ -331,6 +335,77 @@ class Trainer:
             except TrainerError as e:
                 logger.error(str(e))
                 all_results[loss_name] = {"status": "ERROR", "composite": 0.0}
+
+        # ── Mode TUNED : sauvegarde hyperparamètres Optuna → JSON + LOG ─────────
+        # Fichiers : results/{device}/{ds}/{model}/tuned/tuned_hyperparams.json
+        #            results/{device}/{ds}/{model}/tuned/tuned_hyperparams.log
+        if self.mode == "tuned" and self._tuned_hparams:
+            import json as _json
+            import time as _time
+            _tuned_dir = self.config.output_dir / self.model_name / "tuned"
+            _tuned_dir.mkdir(parents=True, exist_ok=True)
+
+            # ── JSON ──────────────────────────────────────────────────────────
+            _json_payload = {
+                "model":        self.model_name,
+                "dataset":      self.config.dataset_name,
+                "mode":         "tuned",
+                "seed":         self.config.seed,
+                "generated_at": _time.strftime("%Y-%m-%d %H:%M:%S"),
+                "losses":       self._tuned_hparams,
+            }
+            _json_path = _tuned_dir / "tuned_hyperparams.json"
+            with open(_json_path, "w", encoding="utf-8") as _fj:
+                _json.dump(_json_payload, _fj, indent=2, ensure_ascii=False)
+
+            # ── LOG texte ─────────────────────────────────────────────────────
+            _log_lines = [
+                "=" * 64,
+                f"  TUNED HYPERPARAMÈTRES — {self.model_name} | {self.config.dataset_name}",
+                f"  Généré : {_json_payload['generated_at']}  |  seed : {self.config.seed}",
+                "=" * 64,
+            ]
+            for _lname, _ldata in self._tuned_hparams.items():
+                _log_lines += [
+                    "",
+                    f"  ── [{_lname}] ──────────────────────────────────────────",
+                ]
+                _oparams = _ldata.get("optuna_params", {})
+                _eparams = _ldata.get("effective_params", {})
+                _bparams = _ldata.get("base_training_yaml", {})
+                if _oparams:
+                    _log_lines.append(
+                        f"  Params Optuna ({len(_oparams)}) vs YAML base :"
+                    )
+                    for _k, _v in _oparams.items():
+                        _base = _bparams.get(_k, "—")
+                        try:
+                            _arrow = " ↑" if float(_v) > float(_base) else " ↓"
+                        except (TypeError, ValueError):
+                            _arrow = ""
+                        _log_lines.append(
+                            f"    {_k:<24} : {_v:<12}  (YAML: {_base}){_arrow}"
+                        )
+                else:
+                    _log_lines.append("  ⚠  Aucun param Optuna — Optuna non lancé")
+                _log_lines.append("  Hyperparamètres effectifs :")
+                for _k, _v in _eparams.items():
+                    _log_lines.append(f"    {_k:<24} : {_v}")
+            _log_lines += ["", "=" * 64, ""]
+
+            _log_path = _tuned_dir / "tuned_hyperparams.log"
+            with open(_log_path, "w", encoding="utf-8") as _fl:
+                _fl.write("\n".join(_log_lines))
+
+            logger.info(
+                f"[tuned] hyperparamètres sauvegardés → "
+                f"{_json_path.name}  {_log_path.name}"
+            )
+            print(
+                f"\n  💾  Hyperparamètres tuned sauvegardés :\n"
+                f"      JSON → {_json_path}\n"
+                f"      LOG  → {_log_path}"
+            )
 
         # Sauvegarde rapport agrégé
         self.tracker.save_run_report(all_results)
@@ -435,6 +510,8 @@ class Trainer:
             logger.info(f"[{loss_name}] tuning_best appliqué ({tkey}) : "
                         f"{ {k: v for k, v in tb.items() if not k.startswith('_')} }")
 
+        return {k: v for k, v in tb.items() if not k.startswith("_")}
+
 
     # ==========================================================================
     #  ÉTAPE 2 — _run_one_loss() : entraîne pour UNE loss
@@ -447,7 +524,8 @@ class Trainer:
         """
         # [S14-2] Mode tuned : applique tuning_best.{strategie} de CETTE loss
         # (repart de la base → bce/focal/contrastive/triplet indépendants).
-        self._apply_loss_tuning(loss_name)
+        # Retourne les params Optuna effectivement appliqués (dict vide en mode normal).
+        _tuned_params = self._apply_loss_tuning(loss_name)
 
         # MIT L1 — Reproductibilité : rebuild modèle propre avant chaque loss
         model = self.build_model_fn(self.config)
@@ -530,6 +608,99 @@ class Trainer:
             _lines.append(f"  temperature_init : {hyperparams['temperature_init']}")
         _lines.append(_sep)
         logger.info("\n".join(_lines))
+
+        # ── Mode TUNED : bloc hyperparamètres Optuna affiché en terminal + log ─
+        # Affiche (1) les params modifiés par Optuna vs base YAML,
+        # (2) tous les hyperparamètres effectifs utilisés pour cet entraînement.
+        if self.mode == "tuned":
+            _eq = "═" * 62
+            _tlines: list[str] = [
+                "",
+                f"  ╔{_eq}╗",
+                f"  ║  ⚡ HYPERPARAMÈTRES TUNED — [{self.model_name}/{loss_name}]",
+                f"  ║  dataset : {self.config.dataset_name}  |  seed : {self.config.seed}",
+                f"  ╠{_eq}╣",
+            ]
+            if _tuned_params:
+                _tlines.append(
+                    f"  ║  Params Optuna appliqués ({len(_tuned_params)}) "
+                    f"[↑ = augmenté vs YAML · ↓ = réduit] :"
+                )
+                for _k, _v in _tuned_params.items():
+                    _base = self._base_training.get(_k)
+                    if _base is not None:
+                        try:
+                            _arrow = " ↑" if float(_v) > float(_base) else " ↓"
+                        except (TypeError, ValueError):
+                            _arrow = ""
+                        _tlines.append(
+                            f"  ║    {_k:<24} : {_v}  (YAML base : {_base}){_arrow}"
+                        )
+                    else:
+                        _tlines.append(f"  ║    {_k:<24} : {_v}")
+            else:
+                _tlines.append(
+                    "  ║  ⚠  Aucun param Optuna trouvé — run identique au mode normal."
+                )
+                _tlines.append(
+                    "  ║     Lancer Optuna d'abord via _run_optuna_and_tuned()."
+                )
+            _tlines.append(f"  ╠{_eq}╣")
+            _tlines.append("  ║  Hyperparamètres effectifs :")
+            _tlines += [
+                f"  ║    threshold     : {hyperparams.get('threshold', 0.8):.2f}",
+                f"  ║    lr            : {hyperparams.get('lr', 1e-3):.2e}"
+                f"  │  dropout : {hyperparams.get('dropout', 0.3):.2f}"
+                f"  │  weight_decay : {hyperparams.get('weight_decay', 1e-4):.1e}",
+                f"  ║    batch_size    : {hyperparams.get('batch_size', 32)}"
+                f"  │  max_epochs : {hyperparams.get('max_epochs', 60)}"
+                f"  │  patience : {hyperparams.get('patience', 20)}",
+                f"  ║    warmup_epochs : {hyperparams.get('warmup_epochs', 0)}"
+                f"  │  gradient_clip : {hyperparams.get('gradient_clip', 1.0)}",
+            ]
+            if "focal_alpha" in hyperparams:
+                _tlines.append(
+                    f"  ║    focal_alpha   : {hyperparams['focal_alpha']}"
+                    f"  │  focal_gamma : {hyperparams.get('focal_gamma', '-')}"
+                )
+            if "contrastive_margin" in hyperparams:
+                _tlines.append(
+                    f"  ║    margin (contrastive) : {hyperparams['contrastive_margin']}"
+                )
+            if "triplet_margin" in hyperparams:
+                _tlines.append(
+                    f"  ║    margin (triplet)     : {hyperparams['triplet_margin']}"
+                )
+            if hyperparams.get("temperature_init"):
+                _tlines.append(
+                    f"  ║    temperature_init : {hyperparams['temperature_init']}"
+                )
+            if hyperparams.get("rdrop_alpha"):
+                _tlines.append(
+                    f"  ║    rdrop_alpha   : {hyperparams['rdrop_alpha']}"
+                    f"  │  grad_accum : {hyperparams.get('grad_accum', 1)}"
+                )
+            _tlines.append(f"  ╚{_eq}╝")
+            _tblock = "\n".join(_tlines)
+            print(_tblock)
+            logger.info(_tblock)
+
+            # Stocker pour écriture fichiers en fin de run()
+            self._tuned_hparams[loss_name] = {
+                "model_name":      self.model_name,
+                "dataset":         self.config.dataset_name,
+                "loss":            loss_name,
+                "seed":            self.config.seed,
+                "optuna_params":   _tuned_params,
+                "effective_params": {
+                    k: (round(v, 6) if isinstance(v, float) else v)
+                    for k, v in hyperparams.items()
+                },
+                "base_training_yaml": {
+                    k: (round(v, 6) if isinstance(v, float) else v)
+                    for k, v in self._base_training.items()
+                },
+            }
 
         # E21 — Ouvre le span MLflow Tracing pour cette loss
         self.tracker.start_loss_trace(loss_name)
