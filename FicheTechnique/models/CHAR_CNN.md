@@ -1,10 +1,10 @@
 # Fiche Technique — char_cnn.py
 
-> Chemin : `models/char_cnn.py` · Rôle : encodeur CNN multi-kernel sur embeddings de caractères · Statut : ⏳ Phase B — EN COURS (15/15 tests prévus)
+> Chemin : `models/char_cnn.py` · Rôle : encodeur CNN multi-kernel sur embeddings de caractères · Statut : ✅ FINAL v1.0 (15/15 tests)
 
 ## 1. Rôle
 
-`char_cnn.py` définit `CharCNNEncoder`, premier encodeur neuronal discret du projet [17/27] après la baseline TF-IDF. Il encode une séquence de caractères via un embedding appris, puis des convolutions 1D multi-kernel (tailles [2,3,4,5] → bi/tri/tétra/penta-grammes), un mix pooling (max+mean), une concaténation et une projection résiduelle vers l'espace siamois. `forward()` est overridé avec temperature scaling pour calibrer le score autour de `threshold=0.8`. `needs_fit=False` — pas de fit préalable.
+`char_cnn.py` définit `CharCNNEncoder`, premier encodeur neuronal discret du projet [17/27] après la baseline TF-IDF. Il encode une séquence de caractères via un embedding appris, puis des convolutions 1D multi-kernel (tailles [2,3,4,5] → bi/tri/tétra/penta-grammes), un mix pooling (max+mean), une concaténation et une projection résiduelle vers l'espace siamois. `forward()` est overridé avec temperature scaling pour calibrer le score autour du threshold per-modèle (v4 : 0.70 restaurants & amazon). `needs_fit=False` — pas de fit préalable.
 
 ## 2. Place dans le pipeline
 
@@ -53,7 +53,7 @@
 ## 5. Points d'attention / pièges
 
 - **Contrat `SiameseBase`** : `encode()` termine bien par `F.normalize(p=2, dim=1)` [R01] ; `padding_idx=0` dans l'embedding [R04] ; `reset_parameters(42)` reproductible.
-- **`forward()` overridé** : exception légitime à [R02] pour le temperature scaling — calibre le score autour de `threshold=0.8` (`cosine_min = ln(4)/t`).
+- **`forward()` overridé** : exception légitime à [R02] pour le temperature scaling — calibre le score autour du threshold per-modèle (v4 : **0.70** restaurants & amazon, `cosine_min = ln(4)/t` avec t appris).
 - **Per-Conv BatchNorm (S8)** : ajout d'un BN par kernel APRÈS pooling (ordre ResNet Conv→pool→BN→ReLU) — `conv_bns[k].num_features = num_kernels×2` car le mix pool double la dimension. Complète le BN global → normalisation à 2 niveaux.
 - **`temperature.clamp(0.1, 5.0)`** : aligné sur `tfidf.py` (S8, anciennement max=10) — empêche saturation/effondrement du gradient.
 - **Pooling sur `dim=2`** : `_mix_pool_cnn` pool sur `conv_len`, PAS sur `dim=1` — les helpers `_max_pool`/`_mean_pool` de `SiameseBase` (format `[batch, seq_len, hidden]`) sont incompatibles avec la sortie Conv1d.

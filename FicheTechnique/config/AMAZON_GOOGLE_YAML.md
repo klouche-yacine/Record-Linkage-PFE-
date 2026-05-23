@@ -39,8 +39,8 @@ Ce fichier centralise TOUS les paramètres pour le dataset `amazon_google` (data
 | `models.tfidf.temperature_init` | 2.0 | sigmoid(2.0×cosine)≥0.8 ↔ cosine≥0.693 |
 
 ## 5. Points d'attention / pièges
-- **Valeurs immuables** identiques aux 3 YAML : `threshold=0.8`, `seed=42`, `device=cpu`.
-- Poids composite immuables : 0.40×AUC + 0.40×F1 + 0.20×Recall.
+- **Valeurs immuables cross-YAML** : `seed=42`, `device=cpu`. Poids composite immuables : 0.40×AUC + 0.40×F1 + 0.20×Recall. `metric.threshold=0.8` est le fallback global — le threshold réel est dans `models.{model}.training.threshold` [v4, 14 valeurs calibrées, §2 P6 CLAUDE.md].
+- **[ROBUST-C] split mapping_level** : `dataset.split.heterogeneous_strategy: mapping_level` — split basé sur les composantes connexes du graphe de mappings (arêtes positives). Garantit qu'aucune entité n'est à la fois dans train ET test via des paires distinctes. Évite le leakage entity-level sur le dataset hétérogène Amazon.
 - `numeric_to_str_columns: [price]` indispensable : `price` numérique doit être converti en chaîne avant tokenisation (sinon erreur de traitement texte).
 - `temperature_init: 2.0` critique : avec t=5.0 (ancien) → frontière cosine 0.277 → ~851 FP cross-domain. Si la clé manque, fallback codé en dur à 5.0.
 - `tuning.enabled: true` → `generate_configs.py` émet un warning (recommande false en dev).

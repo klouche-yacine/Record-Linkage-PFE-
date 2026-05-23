@@ -1,6 +1,6 @@
 # Fiche Technique — tuner.py
 
-> Chemin : `core/tuner.py` · Rôle : wrapper Optuna pur — optimise les hyperparamètres via TPE en déléguant tout à Trainer · Statut : ⏳ EN COURS
+> Chemin : `core/tuner.py` · Rôle : wrapper Optuna pur — optimise les hyperparamètres via TPE en déléguant tout à Trainer · Statut : ✅ FINAL v4.0
 > CORRECTIONS S14-1/2/3 : epochs trials dans `models.{model}.training` · `_apply_best_params` → `tuning_best.{stratégie}` · `n_startup_trials` 10→5.
 
 ## 1. Rôle

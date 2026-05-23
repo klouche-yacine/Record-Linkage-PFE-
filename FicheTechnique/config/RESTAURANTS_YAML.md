@@ -30,17 +30,18 @@ Ce fichier centralise TOUS les paramètres pour le dataset `restaurants` (datase
 | `dataset.split` | 70/15/15 | split sur RECORDS (zéro leakage) |
 | `semi_hard_sampling.field` | category | paires même catégorie = plus difficiles |
 | `losses.focal` | alpha=0.75, gamma=1.0 | dataset équilibré → focus léger |
-| `losses.contrastive.margin` | 1.0 | — |
+| `losses.contrastive.margin` | **2.0** | v4 : 1.2→2.0 (fix collapse char_transformer restaurants) |
 | `metric.composite_weights` | auc 0.40 / f1 0.40 / recall 0.20 | pondération immuable |
 | `metric.targets.composite` | 0.82 | cible (dataset simple) |
 | `training_defaults.cosine_T0` | 40 | v3 : 20→40, moins de restarts → évite collapse |
+| `losses.triplet.margin` | **0.8** | v4 : 0.5→0.8 (fix collapse ngram_rnn restaurants) |
 | `tuning.enabled` | true | Optuna 50 trials |
 | `models.tfidf` | dropout=0.5, lr=3e-4, epochs_bce=120 | v3 : régularisation forte, convergence lente |
 
 Les 11 modèles : tfidf, char_cnn, ngram_cnn, char_lstm, ngram_lstm, char_bilstm, ngram_bilstm, ngram_rnn, rnn_attention, char_transformer, char_phonetic.
 
 ## 5. Points d'attention / pièges
-- **Valeurs immuables** (doivent rester identiques dans les 3 YAML) : `metric.threshold=0.8`, `global.seed=42`, `global.device=cpu`. `generate_configs.py` vérifie cette cohérence cross-YAML.
+- **Valeurs immuables cross-YAML** : `global.seed=42`, `global.device=cpu`. `generate_configs.py` vérifie cette cohérence. `metric.threshold=0.8` est le fallback global — le threshold réel utilisé par chaque modèle est dans `models.{model}.training.threshold` [v4 — 14 valeurs calibrées, plage 0.65–0.85, §2 P6 CLAUDE.md]. Ne jamais modifier le fallback global; calibrer les seuils per-modèle uniquement.
 - `tuning.enabled: true` ici — `generate_configs.py` émet un *warning* (et non une erreur) recommandant `false` en dev.
 - `tuning.n_startup_trials: 5` (S14, était 10) — TPE s'active dès le trial 6.
 - Les poids du composite ne changent JAMAIS : 0.40×AUC + 0.40×F1 + 0.20×Recall.

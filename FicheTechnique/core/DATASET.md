@@ -11,7 +11,7 @@
 
 ## 3. Déroulé — les 7 étapes du `DatasetLoader.__init__`
 1. **Chargement CSV** — selon `dataset_name` : `restaurants` (1 CSV, label `cluster`), `amazon_google` (3 CSV — Amazon + Google + mapping, hétérogène), `dblp_acm` (1 CSV, holdout total). Un `_record_id` est attribué à chaque record (préfixé `a_`/`g_` pour amazon_google → pas de collision).
-2. **Split records** — `_split_records` (`StratifiedShuffleSplit`, seed=42) ou split cluster-level si `stratify_by_cluster=True` ; `_split_records_heterogeneous` (split indépendant par source). `dblp_acm` → 100 % test. Le split précède la génération des paires → **zéro leakage**.
+2. **Split records** — `_split_records` (`StratifiedShuffleSplit`, seed=42) ou split cluster-level si `stratify_by_cluster=True` ; `_split_records_heterogeneous` (split indépendant par source). **[ROBUST-C]** Si `split.heterogeneous_strategy: mapping_level` (amazon_google) : `_split_records_mapping_level()` — composantes connexes du graphe de mappings, garantit qu'aucune entité n'est dans train ET test via des paires distinctes (leakage entity-level). `dblp_acm` → 100 % test. Le split précède la génération des paires → **zéro leakage**.
 3. **Fit vocab** — `prep_char.build_vocab(df_train)` + `prep_ngram.build_vocab(df_train)` sur le **train uniquement**, puis `save_vocab()`. Pour `dblp_acm` (cross-dataset) le vocabulaire est chargé depuis `amazon_google`.
 4. **Encode + cache `.pt`** — encodage de chaque split, sauvegarde en `results/{dataset}/cache/{split}_{type}_ids.pt`. Invalidation automatique via `vocab_hash`.
 5. **Build paires** — `_build_pairs_homogeneous` (positifs = même cluster ; négatifs samplés selon `pos_neg_ratio` ; semi-hard ; dedup) ou `_build_pairs_heterogeneous` (positifs depuis le mapping filtré par split ; négatifs cross-source hors mapping). Cache CSV : `{split}_pairs.csv` + `pairs_hash.json`.
@@ -31,6 +31,7 @@
 | `_remove_symmetric_duplicates` | Élimine `(a,b)` et `(b,a)` (clé canonique min/max) |
 | `_add_semi_hard` | Augmentation : non-match partageant un champ commun |
 | `_add_cache_indices` | Ajoute `idx_char/ngram_a/b` pour lookup O(1) dans le cache |
+| `_split_records_mapping_level` | **[ROBUST-C]** composantes connexes du graphe mappings → split entity-safe |
 | `_pairs_hash` | MD5 de la config → invalide le cache CSV |
 | `get_stats()` | 14 clés (n_pairs, pos_ratio, records, vocab_size...) pour MLflow |
 

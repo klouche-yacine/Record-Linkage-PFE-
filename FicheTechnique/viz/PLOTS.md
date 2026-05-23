@@ -1,6 +1,6 @@
 # Fiche Technique — plots.py
 
-> Chemin : `viz/plots.py` · Rôle : génère 15 graphiques diagnostic (G01-G15) en lisant `results/` · Statut : ⏳ EN COURS (12/12 tests)
+> Chemin : `viz/plots.py` · Rôle : génère 15 graphiques diagnostic (G01-G15) en lisant `results/` · Statut : ✅ FINAL v1.0 (12/12 tests)
 
 ## 1. Rôle
 
@@ -52,7 +52,7 @@ Chaque méthode `plot_*` : charge sa source (`_load_log` / `_load_predictions` /
 - **[R01]** : `plt.close(fig)` systématique après `savefig` (dans `_save_fig`) — zéro fuite mémoire matplotlib.
 - **[R02]** : tout fichier source absent → `logger.warning` + skip propre, jamais de crash.
 - **[R03]** : `_skip_if_disabled()` consulte `plots.{key}` du YAML avant chaque graphique — gère les cas spéciaux dataset (dblp_acm : G01/G02/G07/G09/G11/G14/G15 désactivés, G13 activé).
-- **[R05]** : `threshold=0.8` tracé en ligne fixe, jamais modifié (G06, G07). `best_threshold_info` est seulement annoté (G07) — accepte un float OU un dict.
+- **[R05]** : ligne de référence dans G06/G07 tracée à `metric.threshold` (fallback global 0.8) — seuil visuel uniquement. Le threshold de DÉCISION effectif par modèle est dans `models.{model}.training.threshold` [v4], lu par `Evaluator`, pas par Plotter. `best_threshold_info` (seuil F1-optimal, informatif) est seulement annoté en G07 — accepte un float OU un dict.
 - **[R07]** : aucun import `torch` direct.
 - **[R10]** : `_style_setup()` appelé une seule fois dans `__init__`.
 - **`_load_log`** : lit `.jsonl` (format propre) en priorité, fallback `.log` ; ne garde que les enregistrements `epoch` (filtre les JSON holdout).

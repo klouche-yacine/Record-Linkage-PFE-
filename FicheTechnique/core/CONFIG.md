@@ -32,7 +32,8 @@
 | Propriétés | `dataset_name`, `output_dir`, `seed`, `device`, `mlflow_experiment` |
 
 ## 5. Points d'attention / pièges
-- **Valeurs immuables verrouillées :** `_validate()` lève `ConfigError` si `seed ≠ 42` ou `threshold ≠ 0.8`. Garde-fou contre toute dérive.
+- **Valeurs immuables verrouillées :** `_validate()` lève `ConfigError` si `seed ≠ 42` ou `metric.threshold ≠ 0.8` (fallback global). Les thresholds per-modèle (`models.{model}.training.threshold`) ne sont pas validés ici — ils sont lus par `Evaluator(cfg, model_name)` à chaque run. Garde-fou contre la dérive du fallback uniquement.
+- **[ROBUST-B] K-fold CV** : attributs runtime `cv_fold_idx` et `cv_n_folds` (entiers, injectés avant `__init__`). Mode `cv_fold{k}` reconnu par `get_output_dir()`. Cache isolé par fold : `results/{ds}/cache/cv{K}_fold{k}/`. Vocab construit sur `df_train` du fold courant uniquement.
 - **`get_viz_plots()` lit `cfg["plots"]` à la racine** — correction C3 : la section `viz` n'existe pas dans les YAML.
 - `get()` lève `ConfigError` si la section est absente **et** qu'aucun `default` n'est fourni — évite les `KeyError` silencieux.
 - `get_tuned()` retombe sur `get_training()` **sans la loss** pour éviter une boucle infinie.

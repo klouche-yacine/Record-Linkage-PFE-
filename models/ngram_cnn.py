@@ -863,8 +863,7 @@ def _run_training(dataset_name: str) -> dict:
         return {}
     except Exception as e:
         print(f"\n  [!!] Erreur entraînement : {e}")
-        import traceback
-        traceback.print_exc()
+        import traceback; traceback.print_exc()
         return {}
 
 
@@ -934,8 +933,7 @@ def _run_optuna_and_tuned(dataset_name: str) -> None:
 
     except Exception as e:
         print(f"\n  [!!] Erreur Optuna : {e}")
-        import traceback
-        traceback.print_exc()
+        import traceback; traceback.print_exc()
 
 
 # ==============================================================================
@@ -998,13 +996,61 @@ def _run_holdout() -> None:
 
     except Exception as e:
         print(f"\n  [!!] Erreur holdout : {e}")
-        import traceback
-        traceback.print_exc()
+        import traceback; traceback.print_exc()
 
 
 # ==============================================================================
 #  CLI — MENU PRINCIPAL
 # ==============================================================================
+
+
+def _device_label() -> str:
+    """Label court du device courant pour l'affichage (cpu | mps | gpu)."""
+    dev = os.environ.get("TORCH_DEVICE", "cpu").lower()
+    if dev.startswith("cuda"):
+        return "gpu"
+    return "mps" if dev == "mps" else "cpu"
+
+
+def _run_full_sequence() -> None:
+    """
+    [7] Séquence complète dans l'ordre canonique CLAUDE.md :
+
+        restaurants normal → restaurants tuned →
+        amazon_google normal → amazon_google tuned →
+        dblp_acm holdout (normal, vocab source)
+
+    dblp_acm reste en NORMAL uniquement (P22).
+    """
+    print()
+    print(_sep())
+    print(f"  ▶  SÉQUENCE COMPLÈTE ngram_cnn  ·  device={_device_label()}")
+    print("  restaurants(normal→tuned) → amazon(normal→tuned) → dblp holdout")
+    print(_sep())
+
+    steps = [
+        ("restaurants · normal",      lambda: _run_training("restaurants")),
+        ("restaurants · tuned",       lambda: _run_optuna_and_tuned("restaurants")),
+        ("amazon_google · normal",    lambda: _run_training("amazon_google")),
+        ("amazon_google · tuned",     lambda: _run_optuna_and_tuned("amazon_google")),
+        ("dblp_acm · holdout normal", lambda: _run_holdout()),
+    ]
+    for i, (label, fn) in enumerate(steps, 1):
+        print()
+        print(_sep('─'))
+        print(f"  ÉTAPE {i}/{len(steps)} — {label}")
+        print(_sep('─'))
+        try:
+            fn()
+        except Exception as exc:
+            print(f"  [!!] Étape '{label}' échouée : {exc}")
+            import traceback; traceback.print_exc()
+
+    print()
+    print(_sep())
+    print(f"  ✅  SÉQUENCE ngram_cnn terminée  ·  MLflow → mlruns/{_device_label()}")
+    print(_sep())
+
 
 def main_menu() -> None:
     """
@@ -1021,7 +1067,12 @@ def main_menu() -> None:
     """
     _print_header()
 
+    # Sélection device — injecte TORCH_DEVICE avant toute instanciation de Config
+    from core.config import select_device_interactive
+    select_device_interactive()
+
     while True:
+        dev = _device_label()
         print()
         print(_sep('─'))
         print("  MENU — ngram_cnn [18/27]")
@@ -1032,14 +1083,15 @@ def main_menu() -> None:
         print("  [4]  Holdout dblp_acm — delta MIT L2        (prérequis : [3])")
         print("  [5]  Optuna + tuned restaurants")
         print("  [6]  Optuna + tuned amazon_google")
+        print("  [7]  SÉQUENCE COMPLÈTE (rest n+t → amazon n+t → dblp holdout)")
+        print(f"  [8]  Changer de device                      (actuel : {dev})")
         print("  [0]  Quitter → Phase D décision + git commit")
         print(_sep('─'))
-        print("  Logs   : results/{dataset}/ngram_cnn/{mode}/run.log  |  terminal.log")
-        print("  Loss logs: results/{dataset}/ngram_cnn/{mode}/logs/run_{loss}.log")
-        print("  MLflow : http://localhost:5000")
+        print(f"  Logs   : results/{dev}/{{dataset}}/ngram_cnn/{{mode}}/run.log  |  terminal.log")
+        print(f"  MLflow : mlruns/{dev}   →   mlflow ui --backend-store-uri mlruns/{dev}")
         print(_sep('─'))
 
-        choice = input("  Choix [0-6] : ").strip()
+        choice = input("  Choix [0-8] : ").strip()
 
         if choice == "0":
             print()
@@ -1081,9 +1133,15 @@ def main_menu() -> None:
 
         elif choice == "6":
             _run_optuna_and_tuned("amazon_google")
+        elif choice == "7":
+            _run_full_sequence()
+
+        elif choice == "8":
+            select_device_interactive(force=True)
+
 
         else:
-            print("  [!!] Choix invalide — entrer 0, 1, 2, 3, 4, 5 ou 6")
+            print("  [!!] Choix invalide — entrer 0 à 8")
 
 
 # ==============================================================================

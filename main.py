@@ -577,52 +577,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def _select_device_interactif() -> None:
     """
     Phase 2 — Sélection machine au démarrage.
-    Demande cpu / cuda au lancement et injecte TORCH_DEVICE + TORCH_NUM_WORKERS
-    dans l'environnement AVANT tout import torch.
-
-    Choix :
-      [1] cpu  → TORCH_DEVICE=cpu,  TORCH_NUM_WORKERS=0  (Mac M1 — spawn)
-      [2] cuda → TORCH_DEVICE=cuda, TORCH_NUM_WORKERS=4  (Dell GPU — fork)
-      [3] mps  → TORCH_DEVICE=mps,  TORCH_NUM_WORKERS=0  (Mac M1 GPU)
+    Délègue au helper PARTAGÉ core.config.select_device_interactive() — même
+    implémentation que les models/*.py → un seul code device dans tout le projet.
 
     MIT L1 : device doit être choisi AVANT l'instanciation des modèles.
     MIT L2 : cudnn.deterministic sera activé automatiquement si cuda (Trainer.__init__).
     """
-    # Si déjà défini (appel CLI avec env export) → skip
-    if "TORCH_DEVICE" in os.environ:
-        return
-
-    import torch
-    cuda_ok = torch.cuda.is_available()
-    mps_ok  = getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()
-
-    print()
-    print("─" * 50)
-    print("  SÉLECTION MACHINE / DEVICE")
-    print("─" * 50)
-    print(f"  [1] CPU   — Mac M1 / usage général (stable, num_workers=0)")
-    avail_cuda = "✅ disponible" if cuda_ok else "❌ non disponible"
-    avail_mps  = "✅ disponible" if mps_ok  else "❌ non disponible"
-    print(f"  [2] CUDA  — Dell GPU ({avail_cuda}, num_workers=4)")
-    print(f"  [3] MPS   — Mac M1 GPU ({avail_mps}, num_workers=0)")
-    print("─" * 50)
-
-    device_map = {
-        "1": ("cpu",  "0"),
-        "2": ("cuda", "4"),
-        "3": ("mps",  "0"),
-    }
-    try:
-        choice = input("  → Votre choix [1/2/3, défaut=1] : ").strip() or "1"
-    except (KeyboardInterrupt, EOFError):
-        choice = "1"
-
-    dev, nw = device_map.get(choice, ("cpu", "0"))
-    os.environ["TORCH_DEVICE"]      = dev
-    os.environ["TORCH_NUM_WORKERS"] = nw
-
-    print(f"  → TORCH_DEVICE={dev}  TORCH_NUM_WORKERS={nw}")
-    print("─" * 50)
+    from core.config import select_device_interactive
+    select_device_interactive()
 
 
 def main(argv: Optional[list] = None) -> int:

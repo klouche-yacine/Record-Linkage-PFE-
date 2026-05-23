@@ -378,10 +378,17 @@ class Preprocessor:
         # Top N tokens par fréquence
         # Char  → vocab_size ≈ 100 (tous les chars présents)
         # Ngram → top 5000 bigrammes+trigrammes
+        # _vocab_size_target = taille TOTALE de l'embedding (= nn.Embedding(vocab_size)
+        # côté modèle). Les 4 tokens spéciaux (PAD/UNK/BOS/EOS) occupent les index 0-3,
+        # donc on réserve leur place : sinon vocab réel = target + 4 > embedding → IndexError.
+        n_special = len(SPECIAL_TOKEN2IDX)
+        n_content = (
+            max(0, self._vocab_size_target - n_special)
+            if self._vocab_size_target is not None
+            else None
+        )
         top_tokens = [
-            token for token, _ in counter.most_common(
-                self._vocab_size_target
-            )
+            token for token, _ in counter.most_common(n_content)
         ]
 
         # Construction token2idx + idx2token

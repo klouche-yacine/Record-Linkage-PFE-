@@ -65,6 +65,66 @@ LOSS_TO_TUNING_KEY = {
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# SÉLECTION DEVICE — helper PARTAGÉ (main.py + tous les models/*.py)
+# Source de vérité unique : injecte TORCH_DEVICE + TORCH_NUM_WORKERS dans l'env.
+# Le device_label en découle → mlruns/{device} + results/{device} cohérents,
+# que le run soit lancé depuis main.py ou depuis models/<model>.py directement.
+# ──────────────────────────────────────────────────────────────────────────────
+def select_device_interactive(force: bool = False) -> str:
+    """
+    Demande cpu / cuda / mps et écrit TORCH_DEVICE + TORCH_NUM_WORKERS dans os.environ.
+
+    À appeler AVANT toute instanciation de Config() ou de modèle.
+
+    Choix :
+      [1] cpu  → TORCH_DEVICE=cpu,  TORCH_NUM_WORKERS=0  (Mac M1 — stable)
+      [2] cuda → TORCH_DEVICE=cuda, TORCH_NUM_WORKERS=4  (Dell GPU)
+      [3] mps  → TORCH_DEVICE=mps,  TORCH_NUM_WORKERS=0  (Mac M1 GPU)
+
+    Parameters
+    ----------
+    force : bool
+        False → si TORCH_DEVICE déjà défini, ne redemande pas (skip).
+        True  → redemande même si déjà défini.
+
+    Returns
+    -------
+    str : le device choisi ("cpu" | "cuda" | "mps").
+    """
+    if not force and "TORCH_DEVICE" in os.environ:
+        return os.environ["TORCH_DEVICE"]
+
+    try:
+        import torch
+        cuda_ok = torch.cuda.is_available()
+        mps_ok  = bool(getattr(torch.backends, "mps", None)) and torch.backends.mps.is_available()
+    except Exception:
+        cuda_ok = mps_ok = False
+
+    print()
+    print("─" * 50)
+    print("  SÉLECTION MACHINE / DEVICE")
+    print("─" * 50)
+    print("  [1] CPU   — Mac M1 / usage général (stable, num_workers=0)")
+    print(f"  [2] CUDA  — Dell GPU ({'✅ disponible' if cuda_ok else '❌ non disponible'}, num_workers=4)")
+    print(f"  [3] MPS   — Mac M1 GPU ({'✅ disponible' if mps_ok else '❌ non disponible'}, num_workers=0)")
+    print("─" * 50)
+
+    device_map = {"1": ("cpu", "0"), "2": ("cuda", "4"), "3": ("mps", "0")}
+    try:
+        choice = input("  → Votre choix [1/2/3, défaut=1] : ").strip() or "1"
+    except (KeyboardInterrupt, EOFError):
+        choice = "1"
+
+    dev, nw = device_map.get(choice, ("cpu", "0"))
+    os.environ["TORCH_DEVICE"]      = dev
+    os.environ["TORCH_NUM_WORKERS"] = nw
+    print(f"  → TORCH_DEVICE={dev}  TORCH_NUM_WORKERS={nw}")
+    print("─" * 50)
+    return dev
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # CLASSE CONFIG
 # ──────────────────────────────────────────────────────────────────────────────
 class Config:
