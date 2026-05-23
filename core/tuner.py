@@ -299,11 +299,9 @@ class Tuner:
 
         # ── S18 — MLflow : parent run UNIQUE pour toute la stratégie ──────────
         # Avant : chaque trial créait son propre parent → 50 parents par stratégie.
-        # Après : 1 parent {model}_tuned_{strategy} + N children {model}_{loss}_trial_{N}.
-        # tracking_uri + experiment alignés avec ceux du Tracker (cohérence UI).
-        mlflow.set_tracking_uri(
-            self.config.get("mlflow", "tracking_uri", default="./mlruns")
-        )
+        # Après : 1 parent {model}_tuned_{strategy}_{device} + N children {model}_{loss}_trial_{N}_{device}.
+        # tracking_uri device-aware (mlruns/cpu|mps|gpu) via cfg.mlflow_tracking_uri.
+        mlflow.set_tracking_uri(self.config.mlflow_tracking_uri)
         mlflow.set_experiment(
             self.config.get("mlflow", "experiment_name",
                             default=f"record_linkage_{self.config.dataset_name}")
@@ -312,7 +310,8 @@ class Tuner:
         while mlflow.active_run() is not None:
             mlflow.end_run()
 
-        parent_name = f"{model_name}_tuned_{strategy_name}"
+        device_label = self.config.device_label
+        parent_name  = f"{model_name}_tuned_{strategy_name}_{device_label}"
         with mlflow.start_run(run_name=parent_name) as parent_run:
             logger.info(
                 f"[Tuner] MLflow parent ouvert : {parent_name} "

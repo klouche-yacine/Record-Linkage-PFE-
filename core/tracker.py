@@ -10,7 +10,7 @@
 #              Overfitting SUIVI (gap logué — calculé par evaluator.py)
 #  MIT L2    : Généralisation cross-domain (delta logué), nested runs MLflow
 #  Note      : device non utilisé — tracker.py ne manipule pas de tenseurs
-#  STATUT    : ✅ FINAL v1.5
+#  STATUT    : ✅ FINAL v1.6
 #  [C1] tracker ≠ tuner — zéro dépendance (couche 3 indépendants)
 #  [C2] run.log → results/{dataset}/{model}/{mode}/run.log (propre à chaque modèle×mode)
 #  [C3] finally: end_child_run() obligatoire dans trainer.py (validé T11)
@@ -46,6 +46,14 @@
 #   E20 — print_loss_summary() : summary enrichi avec tableau final structuré
 # ETAPES v1.5 (S15):
 #   E23 — MLflow 3 LoggedModel (logged_model: true dans YAML) :
+# ETAPES v1.6:
+#   E24 — _save_bilan_log()         → bilan_4losses.log dans results/{device}/{ds}/{model}/{mode}/
+#          Appelé à la fin de print_all_losses_summary() — plain text, no ANSI.
+#          Contient : table 4 losses (composite/AUC/F1/Recall/Prec/Acc/Gap/FP-FN/Decision) +
+#          section interprétation par loss + résumé DONE.
+#   E25 — _append_dataset_results() → dataset_results.log dans results/{device}/{ds}/
+#          Appelé à la fin de save_run_report() — fichier cumulatif (append) par dataset.
+#          Contient : 1 entrée par modèle×mode avec toutes les métriques + interprétation.
 #          start_child_run()    → mlflow.initialize_logged_model() → _current_model_id
 #          log_epoch_metrics()  → mlflow.log_metrics(..., model_id=_current_model_id)
 #          log_final_run_metrics() → mlflow.log_metrics(..., model_id=_current_model_id)
@@ -148,13 +156,14 @@ class Tracker:
         mode:          str = "normal",
         trial_number:  Optional[int] = None,   # S18 — Optuna trial context (None = run normal)
     ) -> None:
-        self._cfg         = cfg
-        self._model_name  = model_name
-        self._dataset     = cfg.dataset_name
-        self._mode        = mode
+        self._cfg          = cfg
+        self._model_name   = model_name
+        self._dataset      = cfg.dataset_name
+        self._mode         = mode
+        self._device_label = cfg.device_label   # "cpu" | "mps" | "gpu"
         # S18 — Quand Tuner orchestre l'étude, il a démarré un parent run unique
-        # ({model}_tuned_{strategy}). Les trials NE doivent PAS créer leur propre
-        # parent — ils créent uniquement un child nommé {model}_{loss}_trial_{N}.
+        # ({model}_tuned_{strategy}_{device}). Les trials NE doivent PAS créer leur
+        # propre parent — ils créent uniquement un child {model}_{loss}_trial_{N}_{device}.
         self._trial_number = trial_number
 
         # C_device — mlflow_tracking_uri injecte le device_label (cpu/gpu/mps)
@@ -350,8 +359,8 @@ class Tracker:
         # exception non rattrapée) ferait échouer ou imbriquer start_run().
         while mlflow.active_run() is not None:
             mlflow.end_run()
-        # E16 — run_name inclut le mode → normal vs tuned distincts dans l'UI MLflow
-        run = mlflow.start_run(run_name=f"{self._model_name}_{self._mode}")
+        # E16 — run_name = {model}_{mode}_{device} → distingue cpu/mps/gpu dans l'UI MLflow
+        run = mlflow.start_run(run_name=f"{self._model_name}_{self._mode}_{self._device_label}")
         self._parent_run_id = run.info.run_id
         # P0 — machine tags : distingue Mac CPU vs Dell GPU dans l'UI MLflow
         _device_used = os.getenv("TORCH_DEVICE",
@@ -464,13 +473,13 @@ class Tracker:
         if active is not None and active.info.run_id != self._parent_run_id:
             mlflow.end_run()
 
-        # E16 — run_name inclut le mode → e.g. "char_cnn_bce_normal" vs "char_cnn_bce_tuned"
-        # S18 — En mode trial Optuna, naming = {model}_{loss}_trial_{N}
-        # → tous les trials regroupés sous le parent unique {model}_tuned_{strategy}.
+        # E16 — run_name = {model}_{loss}_{mode}_{device}
+        # S18 — En mode trial Optuna, naming = {model}_{loss}_trial_{N}_{device}
+        # → tous les trials regroupés sous le parent unique {model}_tuned_{strategy}_{device}.
         if self._trial_number is not None:
-            run_name = f"{self._model_name}_{loss_name}_trial_{self._trial_number}"
+            run_name = f"{self._model_name}_{loss_name}_trial_{self._trial_number}_{self._device_label}"
         else:
-            run_name = f"{self._model_name}_{loss_name}_{self._mode}"
+            run_name = f"{self._model_name}_{loss_name}_{self._mode}_{self._device_label}"
         run = mlflow.start_run(run_name=run_name, nested=True)
         self._child_run_id = run.info.run_id
         self.info(f"  Child run démarré : {run_name} (run_id={self._child_run_id[:8]}...)")
@@ -603,6 +612,16 @@ class Tracker:
             if v is not None:
                 try:
                     summary[f"test_{key}"] = float(v)
+                except (ValueError, TypeError):
+                    pass
+
+        # Bootstrap CIs [ROBUST-A] — bornes scalaires pour MLflow
+        for key in ("ci_composite", "ci_auc", "ci_f1"):
+            ci = final_metrics.get(key)
+            if isinstance(ci, (list, tuple)) and len(ci) == 2:
+                try:
+                    summary[f"test_{key}_lo"] = float(ci[0])
+                    summary[f"test_{key}_hi"] = float(ci[1])
                 except (ValueError, TypeError):
                     pass
 
@@ -797,6 +816,9 @@ class Tracker:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
         self.info(f"run_report.json sauvegardé → {path}")
+
+        # E25 — entrée détaillée dans dataset_results.log (niveau dataset)
+        self._append_dataset_results(results, decision, best_loss, best_comp)
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
         """Tableau structuré fin de chaque loss. (E6/E20) — [S20] table + interprétation"""
@@ -1057,6 +1079,9 @@ class Tracker:
             + f" | best={best_loss}"
         )
 
+        # E24 — sauvegarde plain-text dans bilan_4losses.log
+        self._save_bilan_log(rows, best_loss)
+
 
     # ── Utils ──────────────────────────────────────────────────────────────────
 
@@ -1121,6 +1146,178 @@ class Tracker:
         if best_comp >= 0.75:
             return "REVIEW"
         return "REJECT"
+
+    # ── E24 — Bilan 4 losses plain-text ───────────────────────────────────────
+
+    def _save_bilan_log(self, rows: list, best_loss: str) -> None:
+        """
+        Sauvegarde le bilan 4 losses en plain text dans bilan_4losses.log. [E24]
+        Path : results/{device}/{ds}/{model}/{mode}/bilan_4losses.log
+        Contenu : table métriques + interprétation + résumé DONE.
+        """
+        path = self._results_dir / "bilan_4losses.log"
+        now  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        n    = len(rows)
+
+        best_comp = max((r[2] for r in rows), default=0.0)
+        decision  = self._compute_decision(best_comp, {})
+
+        lines = []
+        lines.append(f"# BILAN {n} LOSSES — {self._model_name} | {self._dataset} | {self._mode}")
+        lines.append(f"# Généré : {now}")
+        lines.append("")
+
+        # Cadre titre
+        title = f"BILAN {n} LOSSES ─ {self._model_name} │ {self._dataset} │ {self._mode}"
+        w = max(len(title) + 4, 76)
+        lines.append("╔" + "═" * w + "╗")
+        lines.append(f"║  {title:<{w - 2}}║")
+        lines.append("╚" + "═" * w + "╝")
+        lines.append("")
+
+        # Table métriques
+        lines.append("  ┌──────────────┬───────────┬──────────┬──────────┬──────────"
+                      "┬───────────┬──────────┬──────────┬─────────┬────────────┐")
+        lines.append("  │    Loss      │ Composite │   AUC    │    F1    │  Recall  "
+                      "│ Precision │ Accuracy │   Gap    │  FP/FN  │  Decision  │")
+        lines.append("  ├──────────────┼───────────┼──────────┼──────────┼──────────"
+                      "┼───────────┼──────────┼──────────┼─────────┼────────────┤")
+        for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+             fp, fn, bep, bthr, thr, dec, interp) in rows:
+            fpfn = f"{fp}/{fn}"
+            ls   = f"{loss}{star}"
+            lines.append(
+                f"  │{ls:<14}│{comp:>11.4f}│{auc:>10.4f}│{f1:>10.4f}│{rec:>10.4f}"
+                f"│{prec:>11.4f}│{acc:>10.4f}│{gap:>10.4f}│{fpfn:>9}│{dec:^12}│"
+            )
+        lines.append("  └──────────────┴───────────┴──────────┴──────────┴──────────"
+                      "┴───────────┴──────────┴──────────┴─────────┴────────────┘")
+        lines.append("")
+
+        # Section interprétation
+        lines.append("  Interprétation par loss :")
+        for (loss, star, comp, auc, f1, rec, prec, acc, gap, stat,
+             fp, fn, bep, bthr, thr, dec, interp) in rows:
+            thr_hint = ""
+            if bthr is not None:
+                warn = "⚠" if abs(float(bthr) - float(thr)) > 0.05 else ""
+                thr_hint = f"  [seuil opt={bthr} vs {thr}{warn}]"
+            lines.append(
+                f"  {(loss + star):<13} stat={stat:<12} epoch★={str(bep):<5}"
+                f"{thr_hint}  {interp}"
+            )
+        lines.append("")
+
+        # Résumé DONE
+        lines.append("=" * 64)
+        lines.append(f"  ✅ DONE — {self._model_name} | {self._dataset} | {self._mode}")
+        lines.append(f"  Best loss    : {best_loss}  composite={best_comp:.4f}")
+        lines.append(f"  Decision     : {decision}")
+        lines.append("=" * 64)
+
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            self.info(f"bilan_4losses.log sauvegardé → {path}")
+        except Exception as exc:
+            self.warning(f"_save_bilan_log() échoué : {exc}")
+
+    # ── E25 — Dataset results cumulatif ───────────────────────────────────────
+
+    _DS_TARGETS = {
+        "restaurants":   0.82,
+        "amazon_google": 0.75,
+        "dblp_acm":      0.70,
+    }
+
+    def _append_dataset_results(
+        self,
+        results:   dict,
+        decision:  str,
+        best_loss: str,
+        best_comp: float,
+    ) -> None:
+        """
+        Ajoute une entrée détaillée dans dataset_results.log au niveau dataset. [E25]
+        Path  : results/{device}/{ds}/dataset_results.log  (append)
+        Format : 1 bloc par modèle×mode — composite/AUC/F1/Recall/Prec/Acc/Gap/FP-FN
+                 + epoch★ + convergence + seuil + interprétation par loss.
+        """
+        # results/{device}/{ds}/dataset_results.log
+        ds_dir = self._results_dir.parent.parent
+        path   = ds_dir / "dataset_results.log"
+        now    = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        target = self._DS_TARGETS.get(self._dataset, 0.75)
+
+        lines = []
+        lines.append("")
+        lines.append("━" * 80)
+        lines.append(
+            f"  {self._model_name.upper():<22} │ {self._dataset.upper():<16}"
+            f"│ {self._mode.upper():<8} │ {now}"
+        )
+        delta_str = f"{best_comp - target:+.4f}" if target else ""
+        lines.append(
+            f"  Decision : {decision:<8}  Best : {best_loss:<12}"
+            f"  Composite={best_comp:.4f}  Cible={target:.2f}  Δ={delta_str}"
+        )
+        lines.append("  " + "─" * 76)
+
+        # En-tête table
+        lines.append(
+            f"  {'Loss':<14} {'Composite':>10} {'AUC':>8} {'F1':>8}"
+            f" {'Recall':>8} {'Precision':>10} {'Accuracy':>10} {'Gap':>8} {'FP/FN':>7}  Status"
+        )
+        lines.append(
+            f"  {'─'*14} {'─'*10} {'─'*8} {'─'*8}"
+            f" {'─'*8} {'─'*10} {'─'*10} {'─'*8} {'─'*7}  {'─'*8}"
+        )
+
+        for loss in ("bce", "focal", "contrastive", "triplet"):
+            if loss not in results:
+                continue
+            m     = results[loss]
+            comp  = float(m.get("composite", 0) or 0)
+            auc   = float(m.get("auc",       0) or 0)
+            f1    = float(m.get("f1",        0) or 0)
+            rec   = float(m.get("recall",    0) or 0)
+            prec  = float(m.get("precision", 0) or 0)
+            acc   = float(m.get("accuracy",  0) or 0)
+            gap   = float(m.get("gap",       0) or 0)
+            stat  = str(m.get("status",  "N/A") or "N/A")
+            fp    = m.get("fp", "?")
+            fn    = m.get("fn", "?")
+            bep   = m.get("best_epoch", "?")
+            bthr  = m.get("best_threshold_info")
+            thr   = m.get("threshold", "?")
+            conv  = m.get("convergence_speed", "?")
+            star  = "★" if loss == best_loss else " "
+            mark  = "✓" if comp >= target else " "
+            fpfn  = f"{fp}/{fn}"
+            interp = self._interpret_metrics(comp, prec, rec, f1, gap, stat, bthr, thr)
+
+            lines.append(
+                f"  {(star + loss):<14} {comp:>10.4f} {auc:>8.4f} {f1:>8.4f}"
+                f" {rec:>8.4f} {prec:>10.4f} {acc:>10.4f} {gap:>8.4f} {fpfn:>7}  {stat}{mark}"
+            )
+            thr_hint = ""
+            if bthr is not None:
+                warn = " ⚠" if abs(float(bthr) - float(thr)) > 0.05 else ""
+                thr_hint = f"  seuil opt={bthr} vs {thr}{warn}"
+            lines.append(
+                f"  {'':14}   epoch★={bep}  conv={conv}{thr_hint}"
+            )
+            lines.append(f"  {'':14}   ↳ {interp}")
+            lines.append("")
+
+        lines.append("━" * 80)
+
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            self.info(f"dataset_results.log mis à jour → {path}")
+        except Exception as exc:
+            self.warning(f"_append_dataset_results() échoué : {exc}")
 
     def get_params(self) -> dict:
         """

@@ -233,7 +233,7 @@ class Trainer:
             prep_char  = Preprocessor(config, vocab_type="char",  use_bos_eos=use_bos)
             prep_ngram = Preprocessor(config, vocab_type="ngram")
         self.dataset   = DatasetLoader(config, prep_char, prep_ngram)
-        self.evaluator = Evaluator(config)
+        self.evaluator = Evaluator(config, model_name)
         self.tracker   = Tracker(
             config,
             model_name,
@@ -501,6 +501,35 @@ class Trainer:
         # MIT L1 — Reproductibilité : TOUS les hyperparamètres tracés
         hyperparams = self._get_hyperparams_dict(loss_name)
         self.tracker.log_params(hyperparams)
+
+        # ── Log fichier : bloc hyperparamètres complet ───────────────────────
+        _sep = "─" * 60
+        _lines = [
+            f"\n{_sep}",
+            f"  [{self.model_name}/{loss_name}] HYPERPARAMÈTRES",
+            f"{_sep}",
+            f"  dataset      : {self.config.dataset_name}  |  mode : {self.mode}  |  seed : {self.config.seed}",
+            f"  threshold    : {hyperparams.get('threshold', 0.8):.2f}  ← models.{self.model_name}.training.threshold",
+            f"  lr           : {hyperparams.get('lr', 1e-3):.2e}  |  dropout : {hyperparams.get('dropout', 0.3):.2f}  |  weight_decay : {hyperparams.get('weight_decay', 1e-4):.1e}",
+            f"  batch_size   : {hyperparams.get('batch_size', 32)}  |  max_epochs : {hyperparams.get('max_epochs', 60)}  |  patience : {hyperparams.get('patience', 20)}",
+            f"  hidden_dim   : {hyperparams.get('hidden_dim', 128)}  |  emb_dim : {hyperparams.get('emb_dim', 64)}",
+            f"  warmup_epochs: {hyperparams.get('warmup_epochs', 0)}  |  cosine_T0 : {hyperparams.get('cosine_T0', '-')}",
+            f"  gradient_clip: {hyperparams.get('gradient_clip', 1.0)}",
+        ]
+        # Loss-specific params
+        if "focal_alpha" in hyperparams:
+            _lines.append(f"  focal_alpha  : {hyperparams['focal_alpha']}  |  focal_gamma : {hyperparams.get('focal_gamma', '-')}")
+        if "contrastive_margin" in hyperparams:
+            _lines.append(f"  margin (contrastive): {hyperparams['contrastive_margin']}")
+        if "triplet_margin" in hyperparams:
+            _lines.append(f"  margin (triplet)    : {hyperparams['triplet_margin']}")
+        # Model-specific extras
+        if hyperparams.get("rdrop_alpha"):
+            _lines.append(f"  rdrop_alpha  : {hyperparams['rdrop_alpha']}  |  grad_accum : {hyperparams.get('grad_accum', 1)}")
+        if hyperparams.get("temperature_init"):
+            _lines.append(f"  temperature_init : {hyperparams['temperature_init']}")
+        _lines.append(_sep)
+        logger.info("\n".join(_lines))
 
         # E21 — Ouvre le span MLflow Tracing pour cette loss
         self.tracker.start_loss_trace(loss_name)

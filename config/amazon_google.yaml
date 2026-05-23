@@ -42,6 +42,10 @@ dataset:
     train: 0.70
     val:   0.15
     test:  0.15
+    # [ROBUST-C] mapping_level : split sur les paires appariées (composantes
+    # connexes amazon↔google) → test ~196 positifs au lieu de ~20, zéro leakage.
+    # "per_source" = ancien split indépendant par source (legacy).
+    heterogeneous_strategy: mapping_level
   stratify_by_cluster: false
   dedup:
     enabled: true
@@ -98,7 +102,7 @@ losses:
   enabled: [bce, focal, contrastive, triplet]
   bce:
     label_smoothing: 0.05      # [S13] 0.005 → 0.05 : régularisation réellement effective
-    pos_weight: 2.0            # [S13] compense pos_neg_ratio=2.0 → monte le recall BCE
+    pos_weight: 3.5            # Phase D → 2.0→3.5 : gap=0.035 near-collapse, imbalance plus forte (MIT L1)
   focal:
     alpha: 0.85                # class-dépendant [S13] : positifs 0.85 / négatifs 0.15
     gamma: 2.0
@@ -107,7 +111,7 @@ losses:
     margin: 1.5                  # v3 : 0.8 → 1.5 (séparation plus forte → réduit TN=0 sur cross-domain)
     l2_normalize: true
   triplet:
-    margin: 0.5
+    margin: 1.0                  # Phase D → 0.5→1.0 : gap=0.053 critique amazon, séparation insuffisante (MIT L2)
     hard_negative_mining: false
     mining_start_epoch: 10
 
@@ -389,14 +393,14 @@ models:
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
       batch_size: [32, 64, 128]       # amazon : grand dataset
       margin_contrastive: [0.5, 2.0]  # MIT L2 : metric learning
-      margin_triplet:     [0.1, 2.0]    # [P1] widened
+      margin_triplet:     [1.0, 3.0]    # Phase D → gap=0.053 critique, explore marge haute (MIT L2)
       weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
       warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
       scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
       threshold:       [0.75, 0.85]        # [P1] precision vs recall
       focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
       focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
-      pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
+      pos_weight:      [2.5, 5.0]          # Phase D → gap=0.035 near-collapse, pos_weight élevé (MIT L1)
       label_smoothing: [0.01, 0.10]        # [P1] MIT L1 : label smoothing range
       hard_negative_mining: [true, false]  # [P1] MIT L2 : HNM exploration
       mining_start_epoch:   [3, 15]        # [P1] MIT L2 : when HNM starts
@@ -440,7 +444,7 @@ models:
   char_cnn:
     training:
       vocab_type:   char
-      emb_dim:      64
+      emb_dim:      128  # Phase D char_cnn → 64→128 : UNDERFIT amazon (AUC 0.91/composite 0.61, score_gap 0.09) → +capacité (MIT L1)
       hidden_dim:   128
       num_kernels:  64
       kernel_sizes: [2, 3, 4, 5]
@@ -460,13 +464,13 @@ models:
       warmup_epochs:      10        # [S13] 5 → 10 : empêche convergence trop agressive
       warmup_start_lr:    1.0e-6
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true  # Phase D char_cnn → false→true : score_gap 0.09 critique → pousser négatifs durs élargit la séparation (MIT L2)
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
       temperature_init:   2.0  # [S9] manquait — identique à tfidf, clamp [0.1,5]
-      threshold:          0.75 # CNN char amazon : hétérogène → seuil permissif
+      threshold:          0.70 # Phase D → 0.75→0.70 : toutes losses opt=0.70 (scores comprimés, UNDERFIT séparation) (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -478,7 +482,7 @@ models:
       weight_decay:    [1.0e-5, 1.0e-3]   # [P1] MIT L1 : L2 regularization
       warmup_epochs:   [3, 15]             # [P1] MIT L2 : warmup epochs
       scheduler:       ["cosine", "plateau"]  # [P1] scheduler type
-      threshold:       [0.75, 0.85]        # [P1] precision vs recall
+      threshold:       [0.55, 0.72]        # Phase D char_cnn → FN positives à 0.62-0.71, recall collapse à 0.80 (calibration MIT L1)
       focal_alpha:     [0.6, 0.9]          # [P1] MIT L1 : Focal class weight
       focal_gamma:     [0.5, 3.0]          # [P1] MIT L1 : hard sample focus
       pos_weight:      [1.0, 3.0]          # [P1] MIT L1 : BCE positive weight
@@ -551,7 +555,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.75 # ngram CNN amazon : idem char_cnn
+      threshold:          0.70 # Phase D → 0.75→0.70 : toutes losses opt=0.70 (AUC=0.99 mais seuil tue recall) (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -620,10 +624,10 @@ models:
       weight_decay: 1.0e-5
       epochs_bce:         60
       epochs_contrastive: 50
-      epochs_triplet:     40
+      epochs_triplet:     60    # Phase D → 40→60 : UNDERFIT triplet (conv instable ep★=3) → ↑epochs
       patience_bce:         30
       patience_contrastive: 20
-      patience_triplet:     10
+      patience_triplet:     20  # Phase D → 10→20 : aligné sur epochs_triplet ↑
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
@@ -636,7 +640,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.75 # [S20] 0.80 → 0.75 : best_thr_info=0.55, scores groupés → seuil permissif
+      threshold:          0.65 # Phase D → 0.75→0.65 : bce opt=0.55 (UNDERFIT), focal opt=0.75 → compromise 0.65 (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -699,10 +703,10 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.25  # amazon : grand dataset, régularisation modérée
+      dropout:      0.30  # Phase D → 0.25→0.30 : bce OVERFIT (gap_tv=+0.14) → régularisation dropout (MIT L1)
       lr:           1.0e-3
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 5.0e-5  # Phase D → 1e-5→5e-5 : régularisation L2 renforcée (MIT L1)
       epochs_bce:         60
       epochs_contrastive: 50
       epochs_triplet:     40
@@ -721,7 +725,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.75 # [S20] 0.80 → 0.75 : proactif — même profil attendu que char_lstm
+      threshold:          0.75 # [S20+D] : focal best_t=0.85, contrastive/triplet opt=0.75 → compromise 0.75 (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -784,17 +788,17 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.25  # amazon : grand dataset, régularisation modérée
+      dropout:      0.35  # Phase D → 0.25→0.35 : OVERFIT gap+0.30, R-Drop seul insuffisant (MIT L1)
       lr:           5.0e-4
       batch_size:   32
       gradient_accumulation: 4  # batch effectif = 32×4 = 128
       rdrop_alpha:  0.1
-      weight_decay: 1.0e-5
+      weight_decay: 5.0e-5  # Phase D → 1e-5→5e-5 : régularisation L2 renforcée (MIT L1)
       epochs_bce:         60
-      epochs_contrastive: 50
+      epochs_contrastive: 80    # Phase D → 50→80 : UNDERFIT contrastive (ep★=4, conv trop courte) (MIT L1)
       epochs_triplet:     40
       patience_bce:         30
-      patience_contrastive: 20
+      patience_contrastive: 30  # Phase D → 20→30 : aligné sur epochs_contrastive ↑
       patience_triplet:     10
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
@@ -808,7 +812,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # BiLSTM char + R-Drop → régularisé → seuil standard
+      threshold:          0.70 # Phase D → 0.80→0.70 : bce/contrastive opt=0.70 (seuil 0.80 tue recall UNDERFIT) (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -895,7 +899,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # ngram BiLSTM amazon : idem char_bilstm
+      threshold:          0.75 # Phase D → 0.80→0.75 : contrastive opt=0.70, triplet opt=0.75 → compromise 0.75 (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -981,7 +985,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.80 # GRU amazon : léger mais efficace
+      threshold:          0.75 # Phase D → 0.80→0.75 : focal/triplet opt=0.75 — COLLAPSE contrastive (HNM S20 corrige) (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -1049,10 +1053,10 @@ models:
       lr:           5.0e-4
       batch_size:   64
       weight_decay: 1.0e-5
-      epochs_bce:         60
+      epochs_bce:         100   # Phase D → 60→100 : bce <cible (ep★=5, conv trop courte) → ↑epochs (MIT L1)
       epochs_contrastive: 50
       epochs_triplet:     40
-      patience_bce:         30
+      patience_bce:         40  # Phase D → 30→40 : aligné sur epochs_bce ↑
       patience_contrastive: 20
       patience_triplet:     10
       scheduler:          cosine_warm_restarts
@@ -1067,7 +1071,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.85 # [S20] 0.80 → 0.85 : HNM+attention → précision élevée, cohérent avec restaurants
+      threshold:          0.70 # Phase D → 0.85→0.70 : bce/contrastive opt=0.70 (0.85 tue recall) — triplet★ opt=0.75 → compromise 0.70 (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant
@@ -1138,10 +1142,10 @@ models:
       batch_size:      32
       weight_decay:    1.0e-4
       epochs_bce:         60
-      epochs_contrastive: 50
+      epochs_contrastive: 80    # Phase D → 50→80 : UNDERFIT contrastive (ep★=4) → ↑epochs (MIT L1)
       epochs_triplet:     40
       patience_bce:         30
-      patience_contrastive: 20
+      patience_contrastive: 30  # Phase D → 20→30 : aligné sur epochs_contrastive ↑
       patience_triplet:     10
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
@@ -1154,7 +1158,7 @@ models:
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true
-      threshold:          0.85 # [S20] 0.80 → 0.85 : Transformer + HNM + PE → meilleure précision
+      threshold:          0.75 # Phase D → 0.85→0.75 : focal★ opt=0.70, triplet opt=0.90 → compromise 0.75 (MIT L1)
     tuning_search_space:
       # MIT L2 : hidden_dim ∈ [64,128,256] tous divisibles par num_heads=4
       lr:         [1.0e-4, 1.0e-2]
@@ -1230,7 +1234,8 @@ models:
       warmup_epochs:      10      # [S20] 0 → 10 : empêche convergence trop agressive
       warmup_start_lr:    1.0e-6  # [S20] 0.0 → 1e-6 : cohérent avec cosine+warmup
       gradient_clip:      1.0
-      hard_negative_mining: false
+      hard_negative_mining: true  # Phase D → false→true : COLLAPSE contrastive/triplet, HNM élargit la séparation (MIT L2)
+      mining_start_epoch:  10     # phonétique : convergence lente → mining après stabilisation
       confidence_threshold: null
       nan_guard:          true
       empty_batch_skip:   true

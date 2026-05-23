@@ -106,12 +106,18 @@ class Evaluator:
     """
 
     # ------------------------------------------------------------------ init
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, model_name: Optional[str] = None):
         # TITLE MIT L1 — Reproductibilité : tout depuis config.get, jamais en dur
         self._cfg = cfg
 
-        # Threshold fixe — JAMAIS modifié (règle absolue projet, Architecture.md)
-        self._threshold: float = self._cfg.get("metric", "threshold", default=0.8)
+        # Threshold par modèle : models.{model}.training.threshold → fallback metric.threshold
+        # Plage [0.7, 0.9] selon dataset×modèle (P6 CLAUDE.md)
+        _per_model: Optional[float] = None
+        if model_name:
+            _per_model = self._cfg.get("models", f"{model_name}.training.threshold", default=None)
+        self._threshold: float = float(_per_model) if _per_model is not None else float(
+            self._cfg.get("metric", "threshold", default=0.8)
+        )
 
         # Plages confiance → Active Learning Phase 3
         self._confidence_low:  float = self._cfg.get("metric", "confidence.low",  default=0.20)
@@ -135,6 +141,12 @@ class Evaluator:
         self._collapse_f1_min:        float = self._cfg.get("metric", "collapse_detection.f1_min",        default=0.05)
         self._collapse_auc_min:       float = self._cfg.get("metric", "collapse_detection.auc_min",       default=0.55)
         self._collapse_composite_min: float = self._cfg.get("metric", "collapse_detection.composite_min", default=0.30)
+
+        # [ROBUST-A] Bootstrap CI — quantifie l'incertitude sur petits jeux de test
+        # (restaurants ~38 paires, amazon ~60). Resampling stratifié par classe.
+        self._bootstrap_enabled: bool  = self._cfg.get("metric", "bootstrap.enabled", default=True)
+        self._n_bootstrap:       int   = int(self._cfg.get("metric", "bootstrap.n_boot",   default=1000))
+        self._ci_level:          float = float(self._cfg.get("metric", "bootstrap.ci_level", default=0.95))
 
         # Logger — propagate=False (même pattern que tracker.py)
         self._logger = logging.getLogger(f"evaluator.{self._cfg.dataset_name}")
@@ -265,6 +277,11 @@ class Evaluator:
         n_neg     = n_samples - n_pos
         pos_ratio = float(n_pos / n_samples) if n_samples > 0 else 0.0
 
+        # ── Bootstrap CIs [ROBUST-A] — incertitude sur petit jeu de test ──
+        ci = None
+        if self._bootstrap_enabled:
+            ci = self.compute_bootstrap_ci(scores_np, labels_np, threshold)
+
         return {
             # Métriques principales
             "composite":            composite_val,
@@ -302,6 +319,14 @@ class Evaluator:
             "n_pos":                n_pos,
             "n_neg":                n_neg,
             "pos_ratio":            pos_ratio,
+            # Bootstrap CIs [ROBUST-A] — None si trop peu d'exemples / désactivé
+            "ci_composite":         ci["ci_composite"] if ci else None,
+            "ci_auc":               ci["ci_auc"]       if ci else None,
+            "ci_f1":                ci["ci_f1"]        if ci else None,
+            "ci_recall":            ci["ci_recall"]    if ci else None,
+            "ci_precision":         ci["ci_precision"] if ci else None,
+            "n_bootstrap":          ci["n_bootstrap"]  if ci else 0,
+            "ci_level":             self._ci_level,
         }
 
     # ==========================================================================
@@ -321,6 +346,80 @@ class Evaluator:
             self._w_rec * recall,
             6
         )
+
+    # ==========================================================================
+    # SECTION 2b — BOOTSTRAP CONFIDENCE INTERVALS  [ROBUST-A]
+    # ==========================================================================
+
+    def compute_bootstrap_ci(
+        self,
+        scores:    np.ndarray,
+        labels:    np.ndarray,
+        threshold: float,
+        n_boot:    Optional[int]   = None,
+        ci_level:  Optional[float] = None,
+    ) -> Optional[Dict]:
+        """
+        Intervalles de confiance par bootstrap stratifié (percentile method).
+
+        Pourquoi : les jeux de test sont petits (restaurants ~16 positifs,
+        amazon ~20) → une seule paire qui bascule change F1 de plusieurs points.
+        Le CI quantifie cette incertitude et rend les décisions honnêtes.
+
+        Méthode : on rééchantillonne AVEC remise séparément les positifs et les
+        négatifs (stratifié → n_pos/n_neg constants → AUC toujours définie),
+        on recalcule composite/auc/f1/recall/precision, puis on prend les
+        percentiles [alpha, 1-alpha].
+
+        Retourne None si trop peu d'exemples par classe (<2) pour bootstrapper.
+        """
+        n_boot   = n_boot   if n_boot   is not None else self._n_bootstrap
+        ci_level = ci_level if ci_level is not None else self._ci_level
+        alpha    = (1.0 - ci_level) / 2.0
+
+        labels = labels.astype(int)
+        pos_idx = np.where(labels == 1)[0]
+        neg_idx = np.where(labels == 0)[0]
+        if len(pos_idx) < 2 or len(neg_idx) < 2:
+            return None
+
+        # MIT L1 — Reproductibilité : seed fixe pour CI déterministes
+        rng = np.random.default_rng(self._cfg.seed)
+
+        comps, aucs, f1s, recs, precs = [], [], [], [], []
+        for _ in range(n_boot):
+            bp = rng.choice(pos_idx, size=len(pos_idx), replace=True)
+            bn = rng.choice(neg_idx, size=len(neg_idx), replace=True)
+            idx = np.concatenate([bp, bn])
+            s, l = scores[idx], labels[idx]
+            preds = (s >= threshold).astype(int)
+            try:
+                auc_b = float(roc_auc_score(l, s))
+            except ValueError:
+                auc_b = 0.5
+            p, r, f, _ = precision_recall_fscore_support(
+                l, preds, average="binary", zero_division=0
+            )
+            comps.append(self.compute_composite(auc_b, float(f), float(r)))
+            aucs.append(auc_b)
+            f1s.append(float(f))
+            recs.append(float(r))
+            precs.append(float(p))
+
+        def _ci(arr: List[float]) -> List[float]:
+            lo = float(np.percentile(arr, 100.0 * alpha))
+            hi = float(np.percentile(arr, 100.0 * (1.0 - alpha)))
+            return [round(lo, 4), round(hi, 4)]
+
+        return {
+            "ci_composite": _ci(comps),
+            "ci_auc":       _ci(aucs),
+            "ci_f1":        _ci(f1s),
+            "ci_recall":    _ci(recs),
+            "ci_precision": _ci(precs),
+            "n_bootstrap":  n_boot,
+            "ci_level":     ci_level,
+        }
 
     # ==========================================================================
     # SECTION 3 — STATUT
@@ -563,6 +662,7 @@ if __name__ == "__main__":
 
     class _MockConfig:
         dataset_name = "restaurants"
+        seed = 42
         def get(self, *args, default=None, **kwargs):
             _m = {
                 ("metric", "threshold"):          0.8,
@@ -737,9 +837,43 @@ if __name__ == "__main__":
         assert raised, "EvaluatorError aurait dû être levée"
     _run(20, "NaN guard → EvaluatorError levée proprement", t20)
 
+    def t21():
+        # [ROBUST-A] Bootstrap CI — bornes encadrent l'estimation ponctuelle
+        np.random.seed(42)
+        n  = 60
+        sc = np.clip(np.where(np.arange(n) < 20,
+                              np.random.normal(0.85, 0.08, n),
+                              np.random.normal(0.20, 0.08, n)), 0, 1)
+        lb = np.array([1]*20 + [0]*40)
+        ci = ev.compute_bootstrap_ci(sc, lb, threshold=0.8, n_boot=200)
+        assert ci is not None
+        for k in ("ci_composite","ci_auc","ci_f1","ci_recall","ci_precision"):
+            lo, hi = ci[k]
+            assert lo <= hi, f"{k}: lo={lo} > hi={hi}"
+            assert 0.0 <= lo <= 1.0 and 0.0 <= hi <= 1.0
+        print(f"         composite CI={ci['ci_composite']} f1 CI={ci['ci_f1']}")
+    _run(21, "compute_bootstrap_ci — bornes valides [lo≤hi] [ROBUST-A]", t21)
+
+    def t22():
+        # CI déterministe (seed=42) + None si classe trop petite
+        np.random.seed(0)
+        sc = np.clip(np.concatenate([np.random.normal(0.85,0.05,20),
+                                     np.random.normal(0.15,0.05,40)]),0,1)
+        lb = np.array([1]*20 + [0]*40)
+        c1 = ev.compute_bootstrap_ci(sc, lb, 0.8, n_boot=100)
+        c2 = ev.compute_bootstrap_ci(sc, lb, 0.8, n_boot=100)
+        assert c1["ci_composite"] == c2["ci_composite"], "CI non déterministe"
+        # 1 seul positif → None
+        assert ev.compute_bootstrap_ci(np.array([0.9,0.1,0.2]), np.array([1,0,0]), 0.8) is None
+        # clés CI présentes dans evaluate()
+        r = ev.evaluate(sc, lb, "bce")
+        assert "ci_composite" in r and "n_bootstrap" in r
+        print(f"         déterministe ✓ | evaluate.ci_composite={r['ci_composite']}")
+    _run(22, "Bootstrap CI déterministe + guard classe + clés dans evaluate()", t22)
+
     print("\n" + "=" * 64)
     if _all_ok:
-        print("  20/20 tests [OK] — core/evaluator.py v1.0 VALIDÉ ✅")
+        print("  22/22 tests [OK] — core/evaluator.py v1.1 VALIDÉ ✅")
     else:
         print("  !! CERTAINS TESTS ONT ÉCHOUÉ — corriger avant Phase E")
     print("=" * 64 + "\n")

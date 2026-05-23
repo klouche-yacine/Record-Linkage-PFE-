@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 import os
 import sys
 import time
@@ -193,6 +194,119 @@ def _run_model(model_name: str, dataset_name: str, mode: str = "normal") -> dict
         return {}
 
 
+def _run_cross_validation(model_name: str, dataset_name: str, k_folds: int = 5) -> dict:
+    """
+    [ROBUST-B] k-fold cross-validation cluster-level (restaurants).
+
+    Pourquoi : restaurants n'a que 112 paires positives au total → un split unique
+    n'expose que ~16 positifs en test (estimation instable). Le k-fold réutilise
+    les 112 paires comme test exactement une fois → on rapporte composite moyen ±
+    écart-type sur K folds, bien plus robuste qu'un point unique.
+
+    Chaque fold = un run complet (4 losses) avec mode='cv_foldK' (sorties isolées).
+    Agrège mean/std/min/max par loss → results/{device}/{ds}/{model}/cv/.
+    """
+    import numpy as _np
+
+    if model_name not in _RUN_FN_MAP or dataset_name not in YAML_MAP:
+        print(f"  [!!] modèle ou dataset inconnu : {model_name} / {dataset_name}")
+        return {}
+
+    module_path, fn_name = _RUN_FN_MAP[model_name]
+    yaml_path = YAML_MAP[dataset_name]
+    run_fn    = getattr(importlib.import_module(module_path), fn_name)
+
+    print()
+    print(_sep())
+    print(f"  🔁  CROSS-VALIDATION {k_folds}-fold — {model_name.upper()} · {dataset_name.upper()}")
+    print(_sep())
+
+    per_fold: list = []   # [{loss: metrics_dict}, ...]
+    t0 = time.time()
+    for k in range(k_folds):
+        print(f"\n  ── Fold {k + 1}/{k_folds} ──")
+        cfg = Config(dataset_name)
+        cfg.cv_fold_idx = k
+        cfg.cv_n_folds  = k_folds
+        try:
+            results_k = run_fn(cfg, yaml_path, mode=f"cv_fold{k}")
+            per_fold.append(results_k or {})
+        except Exception as exc:
+            print(f"  [!!] fold {k} échoué : {exc}")
+            traceback.print_exc()
+            per_fold.append({})
+
+    # ── Agrégation par loss ──
+    losses = ("bce", "focal", "contrastive", "triplet")
+    agg: dict = {}
+    for loss in losses:
+        comps = [f[loss]["composite"] for f in per_fold
+                 if isinstance(f.get(loss), dict) and f[loss].get("composite") is not None]
+        if not comps:
+            continue
+        def _stat(key):
+            vals = [f[loss][key] for f in per_fold
+                    if isinstance(f.get(loss), dict) and f[loss].get(key) is not None]
+            return (float(_np.mean(vals)), float(_np.std(vals))) if vals else (None, None)
+        cm, cs = _stat("composite")
+        am, a_s = _stat("auc")
+        fm, fs = _stat("f1")
+        rm, rs = _stat("recall")
+        agg[loss] = {
+            "composite_mean": cm, "composite_std": cs,
+            "composite_min": float(_np.min(comps)), "composite_max": float(_np.max(comps)),
+            "auc_mean": am, "auc_std": a_s,
+            "f1_mean": fm, "f1_std": fs,
+            "recall_mean": rm, "recall_std": rs,
+            "n_folds": len(comps), "per_fold_composite": [round(c, 4) for c in comps],
+        }
+
+    # ── Écriture rapport ──
+    cfg0   = Config(dataset_name)
+    cv_dir = cfg0.output_dir / model_name / "cv"
+    cv_dir.mkdir(parents=True, exist_ok=True)
+    target = _TARGETS.get(dataset_name, {}).get("composite", 0.0)
+    report = {
+        "model": model_name, "dataset": dataset_name, "k_folds": k_folds,
+        "target_composite": target, "losses": agg,
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(cv_dir / "cv_report.json", "w", encoding="utf-8") as fh:
+        json.dump(report, fh, indent=2, ensure_ascii=False)
+
+    # ── Affichage + log texte ──
+    lines = [
+        f"# CROSS-VALIDATION {k_folds}-fold — {model_name} | {dataset_name}",
+        f"# Généré : {report['generated_at']}",
+        f"# Cible composite : {target:.2f}",
+        "",
+        f"  {'Loss':<14}{'composite (mean±std)':<26}{'min/max':<18}{'Décision':<10}",
+        f"  {'─'*14}{'─'*26}{'─'*18}{'─'*10}",
+    ]
+    best_loss, best_mean = None, -1.0
+    for loss in losses:
+        if loss not in agg:
+            continue
+        a  = agg[loss]
+        cm, cs = a["composite_mean"], a["composite_std"]
+        robust = (cm - cs) >= target          # borne basse au-dessus de la cible
+        dec = "DEPLOY" if robust else ("REVIEW" if cm >= target else "REJECT")
+        lines.append(
+            f"  {loss:<14}{cm:.4f} ± {cs:.4f}{'':<8}"
+            f"{a['composite_min']:.3f}/{a['composite_max']:.3f}      {dec:<10}"
+        )
+        if cm > best_mean:
+            best_mean, best_loss = cm, loss
+    lines += ["", f"  Best loss : {best_loss}  composite_mean={best_mean:.4f}",
+              f"  Durée     : {time.time() - t0:.1f}s", ""]
+    text = "\n".join(lines)
+    with open(cv_dir / "cv_report.log", "w", encoding="utf-8") as fh:
+        fh.write(text + "\n")
+    print("\n" + text)
+    print(f"  Rapport CV → {cv_dir}")
+    return report
+
+
 def _run_all_models(dataset_name: str, mode: str = "normal") -> None:
     """Lance tous les modèles séquentiellement sur un dataset."""
     print()
@@ -247,11 +361,12 @@ def _interactive_menu() -> None:
         print("  [1]  Lancer un modèle (choix modèle + dataset)")
         print("  [2]  Lancer TOUS les modèles sur un dataset")
         print("  [3]  Smoke test d'intégration (2 epochs, vérification chaîne)")
+        print("  [5]  Ouvrir MLflow UI  (backend = mlruns/{device})")
         print("  [4]  Quitter")
         print(_sep("─"))
 
         try:
-            choice = input("  → Votre choix [0-4] : ").strip()
+            choice = input("  → Votre choix [0-5] : ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\n  Au revoir.")
             return
@@ -363,12 +478,38 @@ def _interactive_menu() -> None:
             else:
                 print("\n  ❌  Smoke test FAIL — voir traceback ci-dessus")
 
+        elif choice == "5":
+            # ── MLflow UI ────────────────────────────────────────────────────
+            device = os.environ.get("TORCH_DEVICE", "cpu")
+            backend = str(_ROOT / "mlruns" / device)
+            port_input = input("  → Port MLflow [défaut=5000] : ").strip() or "5000"
+            try:
+                port = int(port_input)
+            except ValueError:
+                port = 5000
+            print()
+            print(_sep())
+            print(f"  📊  MLflow UI — backend={backend}  port={port}")
+            print(f"  Ouvrir : http://127.0.0.1:{port}")
+            print(f"  Arrêter : Ctrl+C")
+            print(_sep("─"))
+            import subprocess
+            subprocess.run(
+                [
+                    str(_ROOT / ".venv" / "bin" / "mlflow"),
+                    "ui",
+                    "--backend-store-uri", backend,
+                    "--port", str(port),
+                ],
+                cwd=str(_ROOT),
+            )
+
         elif choice == "4":
             print("  Au revoir.")
             return
 
         else:
-            print(f"  [!!] Choix invalide : '{choice}' — entrez 0, 1, 2, 3 ou 4")
+            print(f"  [!!] Choix invalide : '{choice}' — entrez 0, 1, 2, 3, 4 ou 5")
 
 
 # ==============================================================================

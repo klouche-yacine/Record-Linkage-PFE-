@@ -98,6 +98,11 @@ class Config:
         self._yaml_path    = CONFIG_DIR / f"{dataset_name}.yaml"
         self._cfg          = {}
 
+        # [ROBUST-B] État k-fold (runtime, posé par le CV runner — pas dans le YAML).
+        # cv_fold_idx=None → split unique normal. int → split du fold k sur K folds.
+        self.cv_fold_idx: Optional[int] = None
+        self.cv_n_folds:  Optional[int] = None
+
         self._load_yaml()
 
         if strict:
@@ -416,19 +421,21 @@ class Config:
     ) -> Path:
         """
         Construit le chemin de base pour un run.
-        mode = "normal" | "tuned"
+        mode = "normal" | "tuned" | "cv_fold{k}"
 
         Nouvelle structure (S13) : model en premier, puis mode.
           results/{dataset}/{model}/normal/{loss}/
           results/{dataset}/{model}/tuned/{loss}/
+          results/{dataset}/{model}/cv_fold0/{loss}/
 
         Pour dblp_acm (holdout) : mode="tuned" est permis —
         cela indique que la source (amazon_google) est le modèle tuned,
         pas un entraînement sur dblp_acm lui-même.
         """
-        if mode not in ("normal", "tuned"):
+        import re as _re
+        if mode not in ("normal", "tuned") and not _re.fullmatch(r"cv_fold\d+", mode):
             raise ConfigError(
-                f"mode='{mode}' invalide → 'normal' ou 'tuned'",
+                f"mode='{mode}' invalide → 'normal', 'tuned' ou 'cv_fold{{k}}'",
                 hint="mode='tuned' uniquement après Optuna"
             )
         if loss not in VALID_LOSSES:
@@ -671,7 +678,13 @@ class Config:
             .get("cache", {})
             .get("cache_dir", f"results/{self._dataset_name}/cache/")
         )
-        return Path(cache_dir)
+        cache_dir = Path(cache_dir)
+        # [ROBUST-B] En CV, chaque fold a un cache .pt isolé : les encodings sont
+        # indexés par POSITION dans le df du split → un cache partagé entre folds
+        # corromprait les indices. Sous-dossier fold_k → zéro collision.
+        if self.cv_fold_idx is not None:
+            cache_dir = cache_dir / f"cv{self.cv_n_folds}_fold{self.cv_fold_idx}"
+        return cache_dir
 
     # ──────────────────────────────────────────────────────────────────────────
     # VIZ

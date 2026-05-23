@@ -511,19 +511,38 @@ class DatasetLoader:
             unique_clusters = df[cluster_col].unique()
             rng = np.random.default_rng(self._cfg.seed)
             perm = rng.permutation(len(unique_clusters))
-            n_train = int(len(unique_clusters) * train_ratio)
-            n_val   = int(len(unique_clusters) * val_ratio)
 
-            train_clusters = set(unique_clusters[perm[:n_train]])
-            val_clusters   = set(unique_clusters[perm[n_train:n_train + n_val]])
-            test_clusters  = set(unique_clusters[perm[n_train + n_val:]])
+            # [ROBUST-B] k-fold cluster-level : rotation des clusters par fold.
+            # Justification : restaurants n'a que 112 paires positives au total
+            # (clusters de taille 2) → 16 positifs en test sur un split unique.
+            # K-fold réutilise les 112 paires comme test exactement 1 fois chacune
+            # → estimation composite stable (moyenne±écart-type sur K folds).
+            # fold k : test = bloc k | val = bloc (k+1)%K | train = le reste.
+            cv_fold = getattr(self._cfg, "cv_fold_idx", None)
+            cv_K    = getattr(self._cfg, "cv_n_folds", None)
+            if cv_fold is not None and cv_K and cv_K >= 2:
+                folds = np.array_split(perm, cv_K)
+                test_block = folds[cv_fold % cv_K]
+                val_block  = folds[(cv_fold + 1) % cv_K]
+                used = set(test_block.tolist()) | set(val_block.tolist())
+                train_block = np.array([p for p in perm if p not in used])
+                test_clusters  = set(unique_clusters[test_block])
+                val_clusters   = set(unique_clusters[val_block])
+                train_clusters = set(unique_clusters[train_block])
+            else:
+                n_train = int(len(unique_clusters) * train_ratio)
+                n_val   = int(len(unique_clusters) * val_ratio)
+                train_clusters = set(unique_clusters[perm[:n_train]])
+                val_clusters   = set(unique_clusters[perm[n_train:n_train + n_val]])
+                test_clusters  = set(unique_clusters[perm[n_train + n_val:]])
 
             df_train = df[df[cluster_col].isin(train_clusters)].reset_index(drop=True)
             df_val   = df[df[cluster_col].isin(val_clusters)].reset_index(drop=True)
             df_test  = df[df[cluster_col].isin(test_clusters)].reset_index(drop=True)
 
+            tag = f"cv fold {cv_fold}/{cv_K}" if cv_fold is not None and cv_K else "FIX-B1"
             logger.info(
-                f"[FIX-B1] Cluster-level split : "
+                f"[{tag}] Cluster-level split : "
                 f"train={len(df_train)} ({len(train_clusters)} clusters) | "
                 f"val={len(df_val)} ({len(val_clusters)} clusters) | "
                 f"test={len(df_test)} ({len(test_clusters)} clusters)"
@@ -576,24 +595,114 @@ class DatasetLoader:
         self, df_amazon: pd.DataFrame, df_google: pd.DataFrame
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """
-        Split indépendant par source pour amazon_google. [C5]
-        Chaque source garde sa représentation dans train/val/test.
-        MIT L2 — Zéro leakage : split avant merge mapping
-        """
-        def _simple_split(df):
-            train_r = self._cfg.get("dataset", "split.train", 0.70)
-            val_r   = self._cfg.get("dataset", "split.val",   0.15)
-            n       = len(df)
-            rng     = np.random.default_rng(self._cfg.seed)
-            idx     = rng.permutation(n).tolist()
-            n_train = int(n * train_r)
-            n_val   = int(n * val_r)
-            return (df.iloc[idx[:n_train]].reset_index(drop=True),
-                    df.iloc[idx[n_train:n_train+n_val]].reset_index(drop=True),
-                    df.iloc[idx[n_train+n_val:]].reset_index(drop=True))
+        Split records amazon_google. Deux stratégies (dataset.split.heterogeneous_strategy) :
 
-        a_tr, a_val, a_te = _simple_split(df_amazon)
-        g_tr, g_val, g_te = _simple_split(df_google)
+          "mapping_level" (défaut) [ROBUST-C] :
+              Split sur les PAIRES APPARIÉES (mapping), pas sur chaque source.
+              Problème de l'ancien split : une paire appariée ne survit en test que
+              si SES DEUX records tombent dans la tranche 15% → 0.15×0.15 ≈ 2.25%
+              → ~29 positifs test sur 1300 mappings. Test famélique.
+              Solution : on regroupe les records appariés en COMPOSANTES CONNEXES
+              (graphe biparti amazon↔google), on affecte chaque composante entière
+              à un split (70/15/15 sur le nombre d'arêtes=positifs). Un record
+              apparié ne peut donc jamais chevaucher deux splits → zéro leakage,
+              et le test récupère ~195 positifs (×7).
+              Les records NON appariés (négatifs uniquement) sont répartis 70/15/15.
+
+          "per_source" (legacy) :
+              Split indépendant 70/15/15 par source. [C5]
+
+        MIT L2 — Zéro leakage : aucun record apparié partagé entre splits.
+        """
+        train_r = self._cfg.get("dataset", "split.train", 0.70)
+        val_r   = self._cfg.get("dataset", "split.val",   0.15)
+        strategy = self._cfg.get("dataset", "split.heterogeneous_strategy", "mapping_level")
+        rng = np.random.default_rng(self._cfg.seed)
+
+        # ── Legacy : split indépendant par source ──
+        if strategy == "per_source":
+            def _simple_split(df):
+                n   = len(df)
+                idx = rng.permutation(n).tolist()
+                n_train = int(n * train_r)
+                n_val   = int(n * val_r)
+                return (df.iloc[idx[:n_train]].reset_index(drop=True),
+                        df.iloc[idx[n_train:n_train+n_val]].reset_index(drop=True),
+                        df.iloc[idx[n_train+n_val:]].reset_index(drop=True))
+            a_tr, a_val, a_te = _simple_split(df_amazon)
+            g_tr, g_val, g_te = _simple_split(df_google)
+            logger.info(f"[het-split:per_source] amazon={len(df_amazon)} google={len(df_google)}")
+            return a_tr, a_val, a_te, g_tr, g_val, g_te
+
+        # ── [ROBUST-C] mapping_level : composantes connexes ──
+        map_df   = self._df_mapping
+        id_col_a = "idAmazon"     if "idAmazon"     in map_df.columns else map_df.columns[0]
+        id_col_g = "idGoogle"     if "idGoogle"     in map_df.columns else map_df.columns[1]
+        a_idcol  = "id" if "id" in df_amazon.columns else df_amazon.columns[0]
+        g_idcol  = "id" if "id" in df_google.columns else df_google.columns[0]
+
+        # Union-Find sur les nœuds "a:<id>" / "g:<id>"
+        parent: Dict[str, str] = {}
+        def _find(x: str) -> str:
+            parent.setdefault(x, x)
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        def _union(x: str, y: str) -> None:
+            rx, ry = _find(x), _find(y)
+            if rx != ry:
+                parent[rx] = ry
+
+        edges: List[Tuple[str, str]] = []
+        for _, r in map_df.iterrows():
+            na, ng = "a:" + str(r[id_col_a]), "g:" + str(r[id_col_g])
+            _union(na, ng)
+            edges.append((na, ng))
+
+        from collections import defaultdict
+        comp_edges: Dict[str, list] = defaultdict(list)
+        for e in edges:
+            comp_edges[_find(e[0])].append(e)
+
+        comps = list(comp_edges.keys())
+        perm  = rng.permutation(len(comps))
+        total = len(edges)
+        n_tr, n_va = int(total * train_r), int(total * val_r)
+
+        node_split: Dict[str, str] = {}
+        acc = 0
+        for ci in perm:
+            c = comps[ci]
+            s = "train" if acc < n_tr else ("val" if acc < n_tr + n_va else "test")
+            for (na, ng) in comp_edges[c]:
+                node_split[na] = s
+                node_split[ng] = s
+            acc += len(comp_edges[c])
+
+        def _split_df(df: pd.DataFrame, idcol: str, prefix: str):
+            buckets = {"train": [], "val": [], "test": []}
+            unmatched = []
+            for i, idval in enumerate(df[idcol].astype(str).values):
+                s = node_split.get(f"{prefix}:{idval}")
+                (buckets[s] if s is not None else unmatched).append(i)
+            # Records non appariés (négatifs only) → répartis 70/15/15
+            up = rng.permutation(unmatched)
+            nu, nt, nv = len(up), int(len(up) * train_r), int(len(up) * val_r)
+            buckets["train"] += list(up[:nt])
+            buckets["val"]   += list(up[nt:nt + nv])
+            buckets["test"]  += list(up[nt + nv:])
+            return (df.iloc[buckets["train"]].reset_index(drop=True),
+                    df.iloc[buckets["val"]].reset_index(drop=True),
+                    df.iloc[buckets["test"]].reset_index(drop=True))
+
+        a_tr, a_val, a_te = _split_df(df_amazon, a_idcol, "a")
+        g_tr, g_val, g_te = _split_df(df_google, g_idcol, "g")
+        logger.info(
+            f"[het-split:mapping_level] {len(comps)} composantes, {total} mappings → "
+            f"edges train/val/test ≈ {n_tr}/{n_va}/{total - n_tr - n_va} | "
+            f"amazon {len(a_tr)}/{len(a_val)}/{len(a_te)} google {len(g_tr)}/{len(g_val)}/{len(g_te)}"
+        )
         return a_tr, a_val, a_te, g_tr, g_val, g_te
 
     # ==========================================================================
@@ -1038,6 +1147,11 @@ class DatasetLoader:
             "dedup_method":     self._dedup_method,
             "semi_hard":        self._semi_hard_cfg,
             "dataset":          self._cfg.dataset_name,
+            # [ROBUST-C] inclut la stratégie de split hétérogène → invalide le cache
+            "het_split":        self._cfg.get("dataset", "split.heterogeneous_strategy", "mapping_level"),
+            # [ROBUST-B] fold CV → cache de paires isolé par fold
+            "cv_fold":          getattr(self._cfg, "cv_fold_idx", None),
+            "cv_n_folds":       getattr(self._cfg, "cv_n_folds", None),
         }, sort_keys=True)
         return hashlib.md5(key.encode()).hexdigest()
 
