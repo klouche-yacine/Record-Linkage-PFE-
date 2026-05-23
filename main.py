@@ -106,8 +106,8 @@ def _print_results_summary(results: dict, dataset_name: str) -> None:
     print()
     print(_sep("─"))
     print(f"  RÉSULTATS — {dataset_name.upper()}")
-    print(f"  {'Loss':<14} {'Composite':>10} {'AUC':>8} {'F1':>8} {'Recall':>8} {'Status'}")
-    print(f"  {'─'*14} {'─'*10} {'─'*8} {'─'*8} {'─'*8} {'─'*8}")
+    print(f"  {'Loss':<14} {'Composite':>10} {'AUC':>8} {'F1':>8} {'Recall':>8} {'Precision':>10} {'Accuracy':>10}  {'Status'}")
+    print(f"  {'─'*14} {'─'*10} {'─'*8} {'─'*8} {'─'*8} {'─'*10} {'─'*10}  {'─'*8}")
 
     best_loss = None
     best_comp = -1.0
@@ -117,13 +117,16 @@ def _print_results_summary(results: dict, dataset_name: str) -> None:
         m = results[loss]
         if not isinstance(m, dict):
             continue
-        comp    = m.get("composite", float("nan"))
-        auc     = m.get("auc",       float("nan"))
-        f1      = m.get("f1",        float("nan"))
-        recall  = m.get("recall",    float("nan"))
-        status  = m.get("status",    "—")
-        mark    = "★" if (isinstance(comp, float) and comp > target_comp) else " "
-        print(f"  {mark}{loss:<13} {comp:>10.4f} {auc:>8.4f} {f1:>8.4f} {recall:>8.4f}  {status}")
+        comp      = m.get("composite", float("nan"))
+        auc       = m.get("auc",       float("nan"))
+        f1        = m.get("f1",        float("nan"))
+        recall    = m.get("recall",    float("nan"))
+        precision = m.get("precision", float("nan"))
+        accuracy  = m.get("accuracy",  float("nan"))
+        status    = m.get("status",    "—")
+        mark      = "★" if (isinstance(comp, float) and comp > target_comp) else " "
+        print(f"  {mark}{loss:<13} {comp:>10.4f} {auc:>8.4f} {f1:>8.4f} {recall:>8.4f}"
+              f" {precision:>10.4f} {accuracy:>10.4f}  {status}")
         if isinstance(comp, float) and comp > best_comp:
             best_comp = comp
             best_loss = loss

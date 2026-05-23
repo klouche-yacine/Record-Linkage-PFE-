@@ -550,6 +550,10 @@ class Trainer:
                 "Vérifier que is_holdout()=False et que le dataset est bien chargé"
             )
 
+        # ── Tableau récapitulatif dataset avant la boucle epochs ─────────────
+        self._print_dataset_table(loss_name, train_loader, val_loader, test_loader,
+                                   epochs_max, patience, hyperparams)
+
         # ── Boucle epochs ────────────────────────────────────────────────────
         best_val_composite = -1.0
         best_val_loss      = float("inf")   # [S8-4] tie-break quand composite sature
@@ -1380,6 +1384,118 @@ class Trainer:
     # ==========================================================================
     #  HELPERS
     # ==========================================================================
+
+    def _print_dataset_table(self, loss_name: str, train_loader, val_loader,
+                              test_loader, epochs_max: int, patience: int,
+                              hyperparams: dict) -> None:
+        """
+        Affiche un tableau récapitulatif du dataset et des hyperparamètres
+        clés AU DÉBUT de chaque loss, avant la boucle epochs.
+        """
+        try:
+            stats = self.dataset.get_stats()
+
+            # Comptes paires pos/neg
+            def _pos_neg(n_total, pos_ratio):
+                n_pos = round(n_total * pos_ratio)
+                n_neg = n_total - n_pos
+                return n_pos, n_neg
+
+            n_tr  = stats.get("n_train_pairs",  0)
+            n_vl  = stats.get("n_val_pairs",    0)
+            n_ts  = stats.get("n_test_pairs",   0)
+            r_tr  = stats.get("pos_ratio_train", 0.0)
+            r_vl  = stats.get("pos_ratio_val",   0.0)
+            r_ts  = stats.get("pos_ratio_test",  0.0)
+
+            pos_tr, neg_tr = _pos_neg(n_tr, r_tr)
+            pos_vl, neg_vl = _pos_neg(n_vl, r_vl)
+            pos_ts, neg_ts = _pos_neg(n_ts, r_ts)
+
+            n_total   = n_tr + n_vl + n_ts
+            pos_total = pos_tr + pos_vl + pos_ts
+            neg_total = neg_tr + neg_vl + neg_ts
+
+            rec_tr = stats.get("n_train_records", "?")
+            rec_vl = stats.get("n_val_records",   "?")
+            rec_ts = stats.get("n_test_records",  "?")
+
+            n_semi_hard     = stats.get("n_semi_hard",     0)
+            n_dedup         = stats.get("n_dedup_removed", 0)
+            vocab_char      = stats.get("vocab_size_char",  "?")
+            vocab_ngram     = stats.get("vocab_size_ngram", "?")
+            dataset_type    = stats.get("dataset_type", "?")
+            n_batches_train = len(train_loader)
+            n_batches_val   = len(val_loader)
+            n_batches_test  = len(test_loader)
+
+            # Metadata loss courante
+            loss_idx    = self.losses.index(loss_name) + 1 if loss_name in self.losses else "?"
+            n_losses    = len(self.losses)
+            threshold   = hyperparams.get("threshold", 0.8)
+            bs          = hyperparams.get("batch_size", 32)
+            lr_val      = hyperparams.get("lr", 1e-3)
+            dropout_val = hyperparams.get("dropout", 0.3)
+            wd_val      = hyperparams.get("weight_decay", 1e-5)
+
+            # Dual TF-IDF ?
+            dual = self.config.get("preprocessor", "tfidf_use_dual", default=False)
+            dual_str = "oui (char_wb + word)" if dual else "non"
+
+            # HNM actif ?
+            hnm_active = self.config.get("losses", f"triplet.hard_negative_mining", default=False)
+            hnm_model  = self.config.get_training(self.model_name, "hard_negative_mining", default=False)
+            hnm_str    = "✓ actif" if (hnm_active or hnm_model) else "✗"
+
+            _W = 76
+            _sep_top = "┌" + "─" * (_W - 2) + "┐"
+            _sep_hdr = "├" + "─" * (_W - 2) + "┤"
+            _sep_bot = "└" + "─" * (_W - 2) + "┘"
+
+            def _row(label, total, pos, neg, rec):
+                return (f"│  {label:<10}│  {str(total):>10}  │  {str(pos):>8}  │  "
+                        f"{str(neg):>8}  │  {str(rec):>9}  │")
+
+            header = (f"│  {'Split':<10}│  {'Paires tot':>10}  │  {'Pos':>8}  │  "
+                      f"{'Neg':>8}  │  {'Records':>9}  │")
+            sep_col = ("├" + "─" * 13 + "┼" + "─" * 13 + "┼" + "─" * 11 +
+                       "┼" + "─" * 11 + "┼" + "─" * 12 + "┤")
+
+            title = (f"  [{loss_name.upper()} {loss_idx}/{n_losses}]  "
+                     f"{self.model_name}  ·  {self.config.dataset_name}  ·  "
+                     f"{self.mode}  ·  {dataset_type}")
+            title_line = f"│  {title:<{_W - 5}}│"
+
+            lines = [
+                "",
+                _sep_top,
+                title_line,
+                sep_col,
+                header,
+                sep_col,
+                _row("Train",  n_tr,    pos_tr,    neg_tr,    rec_tr),
+                _row("Val",    n_vl,    pos_vl,    neg_vl,    rec_vl),
+                _row("Test",   n_ts,    pos_ts,    neg_ts,    rec_ts),
+                sep_col,
+                _row("TOTAL",  n_total, pos_total, neg_total, "—"),
+                _sep_bot,
+                (f"  Batches/epoch : train={n_batches_train}  val={n_batches_val}  "
+                 f"test={n_batches_test}  │  batch_size={bs}  │  "
+                 f"epochs={epochs_max}  │  patience={patience}"),
+                (f"  lr={lr_val:.1e}  │  dropout={dropout_val:.2f}  │  "
+                 f"weight_decay={wd_val:.1e}  │  threshold={threshold:.2f}"),
+                (f"  Vocab char={vocab_char}  │  Vocab ngram={vocab_ngram}  │  "
+                 f"dual_tfidf={dual_str}"),
+                (f"  semi-hard={n_semi_hard}  │  dedup_supprimés={n_dedup}  │  "
+                 f"HNM={hnm_str}"),
+                "",
+            ]
+            block = "\n".join(lines)
+            print(block)
+            logger.info(block)
+
+        except Exception as exc:
+            logger.warning(f"[_print_dataset_table] impossible d'afficher le tableau : {exc}")
 
     def _extract_inputs(self, batch):
         """
