@@ -101,7 +101,7 @@ losses:
     margin: 2.0                  # Phase D → 1.0→1.2→2.0 : COLLAPSE char_transformer/contrastive — séparation insuffisante (MIT L2)
     l2_normalize: true
   triplet:
-    margin: 0.8                  # Phase D → 0.5→0.8 : COLLAPSE ngram_rnn/triplet (sgap=0.03, FP=22) — séparation insuffisante (MIT L2)
+    margin: 1.2                  # [C3] 0.8→1.2 : COLLAPSE persistant ngram_rnn + char_transformer triplet (sgap≈0.01-0.02, détecté par B1) — séparation encore insuffisante (MIT L2). Global → tous modèles restaurants/triplet.
     hard_negative_mining: false
     mining_start_epoch: 10
 
@@ -156,6 +156,7 @@ metric:
     f1_min:        0.05
     auc_min:       0.55
     composite_min: 0.30
+    score_gap_min: 0.05   # [B1] score_gap<0.05 (AUC≤0.95) → COLLAPSE : pos/neg confondus
   delta_targets:
     excellent:  -0.05
     acceptable: -0.15
@@ -707,14 +708,14 @@ models:
       num_layers:   2
       pool_type:    concat_mean_max
       dropout:      0.4  # restaurants : petit dataset, régularisation forte
-      lr:           1.0e-3
+      lr:           5.0e-4  # [C4] 1e-3→5e-4 : UNDERFIT/divergence val ep>12 → LR÷2 stabilise (MIT L1)
       batch_size:   32
       weight_decay: 1.0e-5
       epochs_bce:         60
       epochs_contrastive: 50
       epochs_triplet:     40
-      patience_bce:         30
-      patience_contrastive: 20
+      patience_bce:         15  # [C4] 30→15 : val diverge ep>12 → early stopping plus tôt (MIT L1)
+      patience_contrastive: 12  # [C4] 20→12 : idem, coupe la divergence
       patience_triplet:     10
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
@@ -1142,8 +1143,8 @@ models:
       vocab_type:      char
       emb_dim:         128        # = hidden_dim pour TransformerEncoder
       hidden_dim:      128
-      num_heads:       4          # 128 % 4 = 0 ✅
-      num_layers:      2
+      num_heads:       2          # [C6] 4→2 : 128 % 2 = 0 ✅ — capacité ≫ données (worst 2 ds) → réduire (MIT L1)
+      num_layers:      1          # [C6] 2→1 : 1 couche suffit pour 38 paires test, anti-overparam (MIT L1)
       dim_feedforward: 256
       pool_type:       cls_token
       use_bos_eos:     true

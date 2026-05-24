@@ -141,6 +141,10 @@ class Evaluator:
         self._collapse_f1_min:        float = self._cfg.get("metric", "collapse_detection.f1_min",        default=0.05)
         self._collapse_auc_min:       float = self._cfg.get("metric", "collapse_detection.auc_min",       default=0.55)
         self._collapse_composite_min: float = self._cfg.get("metric", "collapse_detection.composite_min", default=0.30)
+        # [B1] score_gap : séparabilité pos/neg. <0.05 = collapse "textbook" (tout prédit
+        # positif, scores compressés). compute_status l'ignorait avant → 5 collapses
+        # étaient labellisés GOOD. Lu depuis YAML, fallback 0.05.
+        self._collapse_sep_min:       float = self._cfg.get("metric", "collapse_detection.score_gap_min", default=0.05)
 
         # [ROBUST-A] Bootstrap CI — quantifie l'incertitude sur petits jeux de test
         # (restaurants ~38 paires, amazon ~60). Resampling stratifié par classe.
@@ -233,10 +237,21 @@ class Evaluator:
         else:
             tn, fp_cm, fn_cm, tp = 0, 0, 0, int(preds.sum())
 
+        # ── Score gap : séparabilité pos vs neg (calculé tôt → utilisé par compute_status) ──
+        # [B1] mean(score|match) - mean(score|non-match) → >0.20 sain, <0.05 = COLLAPSE
+        _n_pos_sg = int(labels_np.sum())
+        _n_neg_sg = len(labels_np) - _n_pos_sg
+        if _n_pos_sg > 0 and _n_neg_sg > 0:
+            score_gap = float(
+                scores_np[labels_np == 1].mean() - scores_np[labels_np == 0].mean()
+            )
+        else:
+            score_gap = None
+
         # ── Gap overfitting ──
         # TITLE MIT L1 — Overfitting : gap = composite_train - composite_val
         gap    = float(composite_train - composite_val) if composite_train is not None else None
-        status = self.compute_status(gap, None, auc, float(f1), composite_val)
+        status = self.compute_status(gap, None, auc, float(f1), composite_val, score_gap)
 
         # ── Convergence depuis historique epochs ──
         best_epoch        = None
@@ -251,7 +266,7 @@ class Evaluator:
             plateau_start     = conv["plateau_start"]
             slope_early       = conv["slope_early"]
             # Recalcul status avec best_epoch disponible
-            status = self.compute_status(gap, best_epoch, auc, float(f1), composite_val)
+            status = self.compute_status(gap, best_epoch, auc, float(f1), composite_val, score_gap)
 
         # ── Confidence counts → Active Learning Phase 3 ──
         n_high_fp, n_high_fn = self._compute_confidence_counts(scores_np, labels_np)
@@ -263,18 +278,10 @@ class Evaluator:
         best_thresh_info = self._find_best_threshold(scores_np, labels_np)
 
         # ── Méta ──
+        # [B1] score_gap déjà calculé plus haut (avant compute_status)
         n_samples = len(labels_np)
-        n_pos     = int(labels_np.sum())
-
-        # ── Score gap : séparabilité des distributions pos vs neg ──
-        # mean(score|match) - mean(score|non-match) → >0.20 sain, <0.10 critique
-        if n_pos > 0 and (n_samples - n_pos) > 0:
-            score_gap = float(
-                scores_np[labels_np == 1].mean() - scores_np[labels_np == 0].mean()
-            )
-        else:
-            score_gap = None
-        n_neg     = n_samples - n_pos
+        n_pos     = _n_pos_sg
+        n_neg     = _n_neg_sg
         pos_ratio = float(n_pos / n_samples) if n_samples > 0 else 0.0
 
         # ── Bootstrap CIs [ROBUST-A] — incertitude sur petit jeu de test ──
@@ -432,6 +439,7 @@ class Evaluator:
         auc:        float,
         f1:         float,
         composite:  float,
+        score_gap:  Optional[float] = None,
     ) -> str:
         """
         Détecte le statut du run.
@@ -439,6 +447,7 @@ class Evaluator:
 
         Règles (Architecture.md + Methode_travail.md) :
           COLLAPSE : (F1 < 0.05 ET AUC ≤ 0.95) OU AUC < 0.55 OU composite < 0.30
+                     OU (score_gap < 0.05 ET AUC ≤ 0.95)   [B1]
           OVERFIT  : gap > gap_max  (0.10 restaurants / 0.12 amazongoogle)
           UNDERFIT : best_epoch < 20 ET AUC < 0.70 ET F1 < 0.60
           GOOD     : aucune condition ci-dessus
@@ -446,13 +455,22 @@ class Evaluator:
         Note : AUC > 0.95 avec F1=0 = problème calibration temperature (MIT L2 metric learning)
                → PAS un collapse. Le modèle rank parfaitement, sigmoid(t×cosine) pas encore calibré.
                Un vrai collapse = AUC ≈ 0.5 (modèle aléatoire).
+        Note [B1] : score_gap = mean(score|pos) - mean(score|neg). <0.05 = collapse "textbook"
+               (tout prédit positif/négatif, distributions confondues). Même guard AUC≤0.95
+               que F1 : un AUC excellent avec scores compressés = calibration, pas collapse.
         """
         # COLLAPSE — priorité absolue
         # [C-fix I5] seuils lus depuis YAML collapse_detection (pas hardcodés)
         # [S8-fix] MIT L2 guard : F1=0 avec AUC > 0.95 = calibration temperature (pas un vrai collapse)
         #          Contrastive/Triplet : AUC=1.0 F1=0 → sigmoid(t×cosine) pas encore > threshold=0.8
-        f1_is_collapse = f1 < self._collapse_f1_min and auc <= 0.95
-        if f1_is_collapse or auc < self._collapse_auc_min or composite < self._collapse_composite_min:
+        f1_is_collapse  = f1 < self._collapse_f1_min and auc <= 0.95
+        # [B1] séparabilité effondrée : pos et neg ont quasi le même score moyen
+        sep_is_collapse = (score_gap is not None
+                           and score_gap < self._collapse_sep_min
+                           and auc <= 0.95)
+        if (f1_is_collapse or sep_is_collapse
+                or auc < self._collapse_auc_min
+                or composite < self._collapse_composite_min):
             return "COLLAPSE"
 
         # OVERFIT — gap_max depuis YAML (None si dblpacm = holdout)
@@ -718,6 +736,13 @@ if __name__ == "__main__":
         assert ev.compute_status(0.04, None, 1.0,  0.0,  0.40) != "COLLAPSE"
         assert ev.compute_status(0.01, None, 0.98, 0.0,  0.39) != "COLLAPSE"
     _run(71, "Status NON-COLLAPSE (AUC=1.0 F1=0 = calibration metric learning [S8-fix])", t7b)
+
+    def t7c():
+        # [B1] score_gap < 0.05 avec AUC ≤ 0.95 = collapse "textbook" (tout prédit pareil)
+        assert ev.compute_status(0.01, 30, 0.70, 0.50, 0.60, 0.02) == "COLLAPSE"
+        # guard AUC > 0.95 : ranking parfait, scores compressés = calibration, PAS collapse
+        assert ev.compute_status(0.01, 30, 0.99, 0.50, 0.70, 0.02) != "COLLAPSE"
+    _run(72, "Status COLLAPSE via score_gap<0.05 + guard AUC>0.95 [B1]", t7c)
 
     def t8():
         assert ev.compute_status(0.01, 30, 0.50, 0.60, 0.55) == "COLLAPSE"

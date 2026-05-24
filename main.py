@@ -407,12 +407,13 @@ def _interactive_menu() -> None:
         print("  [1]  Lancer un modèle (choix modèle + dataset)")
         print("  [2]  Lancer TOUS les modèles sur un dataset")
         print("  [3]  Smoke test d'intégration (2 epochs, vérification chaîne)")
+        print("  [6]  Cross-validation K-fold [ROBUST-B] (restaurants — auto par modèle)")
         print("  [5]  Ouvrir MLflow UI  (backend = mlruns/{device})")
         print("  [4]  Quitter")
         print(_sep("─"))
 
         try:
-            choice = input("  → Votre choix [0-5] : ").strip()
+            choice = input("  → Votre choix [0-6] : ").strip()
         except (KeyboardInterrupt, EOFError):
             print("\n  Au revoir.")
             return
@@ -550,12 +551,49 @@ def _interactive_menu() -> None:
                 cwd=str(_ROOT),
             )
 
+        elif choice == "6":
+            # ── Cross-validation k-fold [ROBUST-B] — restaurants uniquement ────
+            print()
+            print(_sep("─"))
+            print("  CROSS-VALIDATION K-FOLD [ROBUST-B] — restaurants uniquement")
+            print("  (split cluster-level ; composite mean±std robuste vs point unique)")
+            print(_sep("─"))
+            try:
+                k_input = input("  → Nombre de folds [défaut=5] : ").strip()
+                k_folds = int(k_input) if k_input.isdigit() and int(k_input) >= 2 else 5
+
+                print()
+                print("  MODÈLES : 'all' (les 11, auto) ou un nom/numéro")
+                for i, name in enumerate(MODEL_ORDER, 1):
+                    print(f"    {i:>2}. {name}")
+                model_input = input("  → Modèle ou 'all' : ").strip()
+
+                if model_input.lower() == "all":
+                    for _m in MODEL_ORDER:
+                        _run_cross_validation(_m, "restaurants", k_folds)
+                else:
+                    if model_input.isdigit():
+                        idx = int(model_input) - 1
+                        if not (0 <= idx < len(MODEL_ORDER)):
+                            print(f"  [!!] Numéro invalide (1-{len(MODEL_ORDER)})")
+                            continue
+                        model_name = MODEL_ORDER[idx]
+                    elif model_input in MODEL_ORDER:
+                        model_name = model_input
+                    else:
+                        print(f"  [!!] Modèle inconnu : '{model_input}'")
+                        continue
+                    _run_cross_validation(model_name, "restaurants", k_folds)
+
+            except (KeyboardInterrupt, EOFError):
+                print("\n  Annulé.")
+
         elif choice == "4":
             print("  Au revoir.")
             return
 
         else:
-            print(f"  [!!] Choix invalide : '{choice}' — entrez 0, 1, 2, 3, 4 ou 5")
+            print(f"  [!!] Choix invalide : '{choice}' — entrez 0, 1, 2, 3, 4, 5 ou 6")
 
 
 # ==============================================================================
@@ -577,6 +615,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "  python main.py --model char_lstm --dataset restaurants\n"
             "  python main.py --model all --dataset amazon_google\n"
             "  python main.py --model char_transformer --dataset dblp_acm --mode tuned\n"
+            "  python main.py --model all --dataset restaurants --mode cv --k-folds 5  # ROBUST-B\n"
             "  python main.py --smoke                      # smoke test\n"
         ),
     )
@@ -596,9 +635,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["normal", "tuned"],
+        choices=["normal", "tuned", "cv"],
         default="normal",
-        help="Mode entraînement : normal (défaut) | tuned (Optuna best params)",
+        help="Mode : normal (défaut) | tuned (Optuna best params) | cv (k-fold ROBUST-B, restaurants)",
+    )
+    parser.add_argument(
+        "--k-folds",
+        type=int,
+        default=5,
+        metavar="K",
+        help="Nombre de folds pour --mode cv (défaut 5). restaurants uniquement.",
     )
     parser.add_argument(
         "--list", "-l",
@@ -671,6 +717,31 @@ def main(argv: Optional[list] = None) -> int:
         parser.error("--model est requis quand --dataset est fourni")
     if args.dataset is None:
         parser.error("--dataset est requis quand --model est fourni")
+
+    # ── [--mode cv] Cross-validation k-fold [ROBUST-B] ────────────────────────
+    # restaurants uniquement : le split cluster-level k-fold (dataset.py) ne couvre
+    # que le chemin homogène. amazon = split mapping-level (composantes connexes),
+    # pas de rotation k-fold implémentée → refus explicite.
+    if args.mode == "cv":
+        if args.dataset != "restaurants":
+            parser.error(
+                "--mode cv : restaurants uniquement (split cluster-level k-fold). "
+                "amazon_google/dblp_acm non supportés."
+            )
+        if args.k_folds < 2:
+            parser.error("--k-folds doit être ≥ 2")
+        if args.model == "all":
+            # W3 — auto par modèle : k-fold sur les 11 modèles séquentiellement
+            for _m in MODEL_ORDER:
+                _run_cross_validation(_m, args.dataset, args.k_folds)
+        else:
+            if args.model not in _RUN_FN_MAP:
+                parser.error(
+                    f"Modèle inconnu : '{args.model}'. "
+                    f"Disponibles : {', '.join(MODEL_ORDER)}, all"
+                )
+            _run_cross_validation(args.model, args.dataset, args.k_folds)
+        return 0
 
     # ── Lancer ───────────────────────────────────────────────────────────────
     if args.model == "all":

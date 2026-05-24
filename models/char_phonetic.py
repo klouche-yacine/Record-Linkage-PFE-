@@ -237,8 +237,14 @@ class CharPhoneticEncoder(SiameseBase):
 
         # ── Dimensions dual-path ──────────────────────────────────────────────
         # char_dim + phonetic_dim = hidden_dim
-        self.char_dim     = self.hidden_dim // 2        # 64
-        self.phonetic_dim = self.hidden_dim - self.char_dim  # 64
+        # [C7] phonetic_ratio : fraction de hidden_dim allouée au canal phonétique.
+        #   0.5 (défaut) = split 50/50 historique (char_dim==phonetic_dim).
+        #   amazon : 0.25 → le canal phonétique (Soundex approx.) pèse moins sur des
+        #   noms de produits où il apporte surtout du bruit (MIT L1 feature domaine).
+        phonetic_ratio    = float(_cfg_train(config, model_name, "phonetic_ratio", 0.5))
+        phonetic_ratio    = min(max(phonetic_ratio, 0.0), 1.0)
+        self.phonetic_dim = max(1, int(round(self.hidden_dim * phonetic_ratio)))
+        self.char_dim     = self.hidden_dim - self.phonetic_dim
 
         # ── Vocab sizes ───────────────────────────────────────────────────────
         char_vocab_size = int(_cfg_prep(config, "char_vocab_size", 100))

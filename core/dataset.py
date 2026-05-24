@@ -525,7 +525,7 @@ class DatasetLoader:
                 test_block = folds[cv_fold % cv_K]
                 val_block  = folds[(cv_fold + 1) % cv_K]
                 used = set(test_block.tolist()) | set(val_block.tolist())
-                train_block = np.array([p for p in perm if p not in used])
+                train_block = np.array([p for p in perm if p not in used], dtype=int)
                 test_clusters  = set(unique_clusters[test_block])
                 val_clusters   = set(unique_clusters[val_block])
                 train_clusters = set(unique_clusters[train_block])

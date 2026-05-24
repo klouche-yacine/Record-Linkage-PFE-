@@ -565,7 +565,14 @@ class Trainer:
                 model.save_fitted_state(str(pkl_path))
 
         loss_fn   = self._get_loss_fn(loss_name)
-        lr        = self.config.get_training(self.model_name, "lr", default=1e-3)
+        # [C2] lr par-loss : models.{model}.training.lr_{loss} override le lr global,
+        # en mode normal/cv uniquement. En mode tuned, Optuna injecte "lr" dans training
+        # → on n'applique PAS lr_{loss} pour ne pas masquer le best_params tuné (MIT L1).
+        _lr_loss  = self.config.get_training(self.model_name, f"lr_{loss_name}", default=None)
+        if _lr_loss is not None and self.mode != "tuned":
+            lr = float(_lr_loss)
+        else:
+            lr = self.config.get_training(self.model_name, "lr", default=1e-3)
         optimizer = self._get_optimizer(model, lr)
 
         # Epochs et patience selon la loss
@@ -1866,6 +1873,11 @@ class Trainer:
         # Paramètres loss spécifiques
         loss_params = self.config.get_loss_params(loss_name)
 
+        # [C2] lr effectif : lr_{loss} (mode normal/cv) sinon lr global — cohérent
+        # avec _run_one_loss → le log reflète le lr réellement utilisé.
+        _lr_loss = _gt(f"lr_{loss_name}", None)
+        _lr_eff  = float(_lr_loss) if (_lr_loss is not None and self.mode != "tuned") else _gt("lr", 1e-3)
+
         hp = {
             # ── Architecture ────────────────────────────────────────────────
             "model_name":    self.model_name,
@@ -1873,7 +1885,7 @@ class Trainer:
             "hidden_dim":    _gt("hidden_dim",   128),
             "emb_dim":       _gt("emb_dim",       64),
             # ── Optimisation ────────────────────────────────────────────────
-            "lr":            _gt("lr",           1e-3),
+            "lr":            _lr_eff,   # [C2] lr_{loss} si défini (normal/cv)
             "dropout":       _gt("dropout",       0.3),
             "batch_size":    _gt("batch_size",     32),
             "weight_decay":  _gt("weight_decay", 1e-4),

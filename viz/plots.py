@@ -168,8 +168,12 @@ class Plotter:
         # Seuil cible par dataset — G08
         self.target_composite = self._get_target_composite()
 
-        # threshold=0.8 fixe — jamais modifié
-        self.threshold = config.get("metric", "threshold", 0.8)
+        # [B2] threshold PAR MODÈLE — models.{model}.training.threshold, fallback global.
+        # Avant : metric.threshold (0.8) figé → G06/G07 décalés pour les modèles à seuil ≠ 0.80.
+        self.threshold = config.get_training(
+            model_name, "threshold",
+            default=config.get("metric", "threshold", 0.8),
+        )
 
         # Warmup params pour G14
         self.warmup_epochs   = config.get("training_defaults", "warmup_epochs",   5)
@@ -487,7 +491,7 @@ class Plotter:
     def plot_threshold_analysis(self, loss_name: str) -> None:
         """
         MIT L1 — Threshold calibration
-        F1/Precision/Recall vs threshold — ligne fixe 0.8
+        F1/Precision/Recall vs threshold — ligne au seuil par-modèle [B2]
         """
         df = self._load_predictions(loss_name)
         if df is None:
@@ -529,9 +533,9 @@ class Plotter:
         ax.plot(thresholds, precisions, label="Precision",  color="#55A868", lw=2)
         ax.plot(thresholds, recalls,    label="Recall",     color="#DD8452", lw=2)
 
-        # Ligne fixe threshold=0.8
+        # [B2] Ligne au seuil par-modèle (models.{model}.training.threshold)
         ax.axvline(x=self.threshold, color="black", linestyle="--",
-                   lw=2, label=f"Threshold fixe = {self.threshold}")
+                   lw=2, label=f"Threshold = {self.threshold}")
 
         # best_threshold info (annotation seulement — pas modification)
         if best_t is not None and abs(best_t - self.threshold) > 0.01:

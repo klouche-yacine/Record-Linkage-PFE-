@@ -108,7 +108,7 @@ losses:
     gamma: 2.0
     label_smoothing: 0.05      # [S13] 0.005 → 0.05
   contrastive:
-    margin: 1.5                  # v3 : 0.8 → 1.5 (séparation plus forte → réduit TN=0 sur cross-domain)
+    margin: 2.5                  # [C2] 1.5→2.5 : COLLAPSE contrastive char_lstm/char_bilstm/rnn_attention (sgap≈0.01-0.02, détecté B1) → marge ↑ force la séparation (MIT L2). Global → tous modèles amazon/contrastive.
     l2_normalize: true
   triplet:
     margin: 1.0                  # Phase D → 0.5→1.0 : gap=0.053 critique amazon, séparation insuffisante (MIT L2)
@@ -164,6 +164,7 @@ metric:
     f1_min:        0.05
     auc_min:       0.55
     composite_min: 0.30
+    score_gap_min: 0.05   # [B1] score_gap<0.05 (AUC≤0.95) → COLLAPSE : pos/neg confondus
   delta_targets:
     excellent:  -0.05
     acceptable: -0.15
@@ -618,10 +619,11 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.25  # amazon : grand dataset, régularisation modérée
+      dropout:      0.40  # [C1] 0.25→0.40 : bce/focal OVERFIT amazon → régularisation forte (MIT L1)
       lr:           1.0e-3
+      lr_contrastive: 5.0e-4  # [C2] lr÷2 sur contrastive : COLLAPSE (sgap≈0.02) → pas tirée trop vite vers la solution dégénérée (MIT L2)
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 1.0e-4  # [C1] 1e-5→1e-4 : L2 renforcée contre l'OVERFIT (MIT L1)
       epochs_bce:         60
       epochs_contrastive: 50
       epochs_triplet:     60    # Phase D → 40→60 : UNDERFIT triplet (conv instable ep★=3) → ↑epochs
@@ -788,12 +790,13 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.35  # Phase D → 0.25→0.35 : OVERFIT gap+0.30, R-Drop seul insuffisant (MIT L1)
+      dropout:      0.40  # [C1] 0.35→0.40 : OVERFIT gap+0.30 persistant, R-Drop+wd insuffisants (MIT L1)
       lr:           5.0e-4
+      lr_contrastive: 2.5e-4  # [C2] lr÷2 sur contrastive : COLLAPSE (sgap≈0.01) → ralentit la dérive (MIT L2)
       batch_size:   32
       gradient_accumulation: 4  # batch effectif = 32×4 = 128
       rdrop_alpha:  0.1
-      weight_decay: 5.0e-5  # Phase D → 1e-5→5e-5 : régularisation L2 renforcée (MIT L1)
+      weight_decay: 1.0e-4  # [C1] 5e-5→1e-4 : L2 renforcée contre l'OVERFIT (MIT L1)
       epochs_bce:         60
       epochs_contrastive: 80    # Phase D → 50→80 : UNDERFIT contrastive (ep★=4, conv trop courte) (MIT L1)
       epochs_triplet:     40
@@ -875,12 +878,12 @@ models:
       hidden_dim:   128
       num_layers:   2
       pool_type:    concat_mean_max
-      dropout:      0.25  # amazon : grand dataset, régularisation modérée
-      lr:           5.0e-4
+      dropout:      0.35  # [C5] 0.25→0.35 : focal OVERFIT → régularisation renforcée (MIT L1)
+      lr:           3.0e-4  # [B3] 5e-4→3e-4 : convergence ep=2/60 (LR trop haute) → descente plus lente
       batch_size:   32
       gradient_accumulation: 4
       rdrop_alpha:  0.1
-      weight_decay: 1.0e-5
+      weight_decay: 5.0e-5  # [C5] 1e-5→5e-5 : L2 renforcée contre focal OVERFIT (MIT L1)
       epochs_bce:         60
       epochs_contrastive: 50
       epochs_triplet:     40
@@ -890,7 +893,7 @@ models:
       scheduler:          cosine_warm_restarts
       cosine_T0:          20
       cosine_T_mult:      2
-      warmup_epochs:      5
+      warmup_epochs:      8  # [B3] 5→8 : warmup plus long → évite la convergence prématurée ep=2 (MIT L2)
       warmup_start_lr:    1.0e-7
       gradient_clip:      1.0
       hard_negative_mining: true   # [S20] amazon HNM activé : idem char_bilstm
@@ -1049,10 +1052,11 @@ models:
       num_layers:   2
       num_heads:    4
       pool_type:    attention
-      dropout:      0.25  # amazon : grand dataset, régularisation modérée
+      dropout:      0.35  # [C5] 0.25→0.35 : focal OVERFIT → régularisation renforcée (MIT L1)
       lr:           5.0e-4
+      lr_contrastive: 2.5e-4  # [C2] lr÷2 sur contrastive : COLLAPSE (sgap≈0.02) → ralentit la dérive (MIT L2)
       batch_size:   64
-      weight_decay: 1.0e-5
+      weight_decay: 5.0e-5  # [C5] 1e-5→5e-5 : L2 renforcée contre focal OVERFIT (MIT L1)
       epochs_bce:         100   # Phase D → 60→100 : bce <cible (ep★=5, conv trop courte) → ↑epochs (MIT L1)
       epochs_contrastive: 50
       epochs_triplet:     40
@@ -1132,8 +1136,8 @@ models:
       vocab_type:      char
       emb_dim:         128        # = hidden_dim pour TransformerEncoder
       hidden_dim:      128
-      num_heads:       4          # 128 % 4 = 0 ✅
-      num_layers:      2
+      num_heads:       2          # [C6] 4→2 : 128 % 2 = 0 ✅ — capacité ≫ données (3/4 losses KO) → réduire (MIT L1)
+      num_layers:      1          # [C6] 2→1 : anti-overparam, généralise mieux sur amazon (MIT L1)
       dim_feedforward: 256
       pool_type:       cls_token
       use_bos_eos:     true
@@ -1217,8 +1221,9 @@ models:
   char_phonetic:
     training:
       vocab_type:       char      # [C-fix] modèle char-vocab : EmbeddingBag sur char ids
-      emb_dim:          64        # char_dim = phonetic_dim = hidden_dim // 2
+      emb_dim:          64
       hidden_dim:       128
+      phonetic_ratio:   0.25      # [C7] 0.5→0.25 : canal phonétique (Soundex approx.) = bruit sur noms produits amazon → phonetic_dim=32, char_dim=96 (MIT L1 feature domaine)
       phonetic_methods: [soundex, metaphone]
       dropout:          0.3
       lr:               1.0e-4    # [S20] 1e-3 → 1e-4 : S13 fix proactif — profil identique à tfidf pré-S13
