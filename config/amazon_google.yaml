@@ -216,12 +216,12 @@ plots:
 tuning:
   enabled:          true
   n_trials:         80
-  n_startup_trials: 8     # [S14-3] 10→5 : TPE s'active dès le trial 6 (avant 11)
+  n_startup_trials: 5     # T4 — 8→5 : TPE s'active dès trial 6 (char_transformer/rnn_attention ~7 trials/timeout)
   direction:        maximize
   storage:          sqlite:///results/amazon_google/optuna.db
-  timeout_bce_focal:   600     # ×2 vs restaurants → dataset plus grand
-  timeout_contrastive: 480
-  timeout_triplet:     300
+  timeout_bce_focal:   7200    # 2h  — ~40 trials légers / 7-10 trials lourds (TPE actif dès trial 6)
+  timeout_contrastive: 4800    # 80min — ~30 trials légers / 10-12 trials lourds
+  timeout_triplet:     3600    # 1h  — ~25 trials légers / 10-12 trials lourds
   force_loss:       null
   immutable_params:
     - seed
@@ -642,7 +642,7 @@ models:
       nan_guard:          true
       empty_batch_skip:   true
       use_bos_eos:        false
-      threshold:          0.65 # Phase D → 0.75→0.65 : bce opt=0.55 (UNDERFIT), focal opt=0.75 → compromise 0.65 (MIT L1)
+      threshold:          0.70 # C8 audit — 0.65→0.70 : focal best_threshold_info=0.70 (drift=0.05) · bce/triplet opt=0.85 mais focal est best_loss → align sur focal (MIT L1)
     tuning_search_space:
       # MIT L1 : espace de recherche Optuna TPE — lu par tuner.py
       lr:         [1.0e-4, 1.0e-2]   # log scale — paramètre le plus impactant

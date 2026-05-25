@@ -302,8 +302,11 @@ class Trainer:
         all_results = {}
 
         # MIT L1 — Reproductibilité : log dataset stats
+        # Guard : en mode trial Optuna, le parent run appartient au Tuner — ne pas le fermer.
+        # Sans ce guard : mlflow.end_run() tue le parent Tuner → start_parent_run() lève
+        # TrackerError "aucun parent actif" → TrialPruned → composite=0 pour tous les trials.
         import mlflow
-        if mlflow.active_run() is not None:
+        if self.trial_number is None and mlflow.active_run() is not None:
             mlflow.end_run()
         stats = self.dataset.get_stats()
         self.tracker.start_parent_run()
@@ -628,7 +631,22 @@ class Trainer:
                 f"  ║  dataset : {self.config.dataset_name}  |  seed : {self.config.seed}",
                 f"  ╠{_eq}╣",
             ]
-            if _tuned_params:
+            if self.trial_number is not None:
+                # Mode trial Optuna : params injectés via _base_training (pas via tuning_best)
+                # _tuned_params serait vide (tuning_best vide pendant les trials) → ne pas
+                # afficher "Aucun param Optuna trouvé" qui est une fausse alarme ici.
+                _tlines.append(
+                    f"  ║  🔍 Trial Optuna #{self.trial_number} — hyperparamètres explorés :"
+                )
+                _TRIAL_DISPLAY_KEYS = [
+                    "lr", "dropout", "batch_size", "hidden_dim",
+                    "weight_decay", "warmup_epochs", "scheduler", "threshold",
+                ]
+                for _k in _TRIAL_DISPLAY_KEYS:
+                    _v = self._base_training.get(_k)
+                    if _v is not None:
+                        _tlines.append(f"  ║    {_k:<24} : {_v}")
+            elif _tuned_params:
                 _tlines.append(
                     f"  ║  Params Optuna appliqués ({len(_tuned_params)}) "
                     f"[↑ = augmenté vs YAML · ↓ = réduit] :"
