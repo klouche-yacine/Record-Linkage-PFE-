@@ -12,7 +12,7 @@
 ## 3. Déroulé — ce qui se passe
 1. `__init__(dataset_name, strict=True)` — vérifie que `dataset_name ∈ VALID_DATASETS` (`restaurants`, `amazon_google`, `dblp_acm`).
 2. `_load_yaml()` — charge `config/{dataset}.yaml`. Lève `ConfigError` si le fichier est absent ou vide.
-3. `_validate()` (si `strict=True`) — vérifie les `required_sections` et `required_models`, puis impose les valeurs immuables : `global.seed == 42` et `metric.threshold == 0.8`.
+3. `_validate()` (si `strict=True`) — vérifie les `required_sections` et `required_models`, impose `global.seed == 42`, exige `metric.threshold` numérique, et **valide que tout `threshold`/`threshold_{loss}` per-modèle est dans [0.70, 0.95]** (P6).
 4. Lecture à la demande : chaque appelant interroge `Config` via `get()`, `get_training()`, `get_loss_params()`, etc. `_resolve_dot()` permet la notation pointée (`"char.max_len"` → `data["char"]["max_len"]`).
 
 ## 4. Éléments clés
@@ -25,6 +25,8 @@
 | `get(section, key, default)` | Lecture générique avec notation pointée |
 | `get_training(model, key, loss, default)` | Hiérarchie 3 niveaux : `tuning_best` → `models.<m>.training` → `training_defaults` → `default` |
 | `get_tuned(model, key, loss, default)` | Priorité `tuning_best`, fallback `get_training()` sans boucle infinie |
+| `get_threshold(model, loss)` | **PER-LOSS [0.70-0.95]** : `threshold_{loss}` → `threshold` per-modèle → `metric.threshold` → `THRESHOLD_DEFAULTS_BY_LOSS[loss]` → 0.80. Clampé. |
+| `THRESHOLD_MIN/MAX` · `THRESHOLD_DEFAULTS_BY_LOSS` | Bornes [0.70, 0.95] + défauts per-loss (bce 0.80 · focal 0.78 · contrastive/triplet 0.72) |
 | `get_output_dir / get_model_path / get_metrics_path / get_graphs_dir / get_logs_dir` | Construction des chemins `results/{dataset}/{mode}/{model}/{loss}/...` |
 | `get_enabled_losses() / get_loss_params(name)` | Losses actives et leurs paramètres |
 | `is_holdout() / is_cross_dataset()` | Flags : `train_split == 0.0` / présence section `cross_dataset` |
@@ -32,7 +34,7 @@
 | Propriétés | `dataset_name`, `output_dir`, `seed`, `device`, `mlflow_experiment` |
 
 ## 5. Points d'attention / pièges
-- **Valeurs immuables verrouillées :** `_validate()` lève `ConfigError` si `seed ≠ 42` ou `metric.threshold ≠ 0.8` (fallback global). Les thresholds per-modèle (`models.{model}.training.threshold`) ne sont pas validés ici — ils sont lus par `Evaluator(cfg, model_name)` à chaque run. Garde-fou contre la dérive du fallback uniquement.
+- **Valeurs immuables / thresholds verrouillés :** `_validate()` lève `ConfigError` si `seed ≠ 42`, si `metric.threshold` absent/non numérique, ou si un `threshold`/`threshold_{loss}` per-modèle sort de **[0.70, 0.95]** (P6). Le threshold effectif par run est résolu par `get_threshold(model, loss)` (per-loss) — appelé par `Evaluator.evaluate()` avec `loss_name`. Sans `threshold_{loss}` au YAML → fallback per-modèle (rétro-compatible).
 - **[ROBUST-B] K-fold CV** : attributs runtime `cv_fold_idx` et `cv_n_folds` (entiers, injectés avant `__init__`). Mode `cv_fold{k}` reconnu par `get_output_dir()`. Cache isolé par fold : `results/{ds}/cache/cv{K}_fold{k}/`. Vocab construit sur `df_train` du fold courant uniquement.
 - **`get_viz_plots()` lit `cfg["plots"]` à la racine** — correction C3 : la section `viz` n'existe pas dans les YAML.
 - `get()` lève `ConfigError` si la section est absente **et** qu'aucun `default` n'est fourni — évite les `KeyError` silencieux.

@@ -190,6 +190,27 @@ def _run_model(model_name: str, dataset_name: str, mode: str = "normal") -> dict
         print(f"  Disponibles : {', '.join(DATASETS)}")
         return {}
 
+    # ── HOLDOUT-TUNED — dblp_acm en mode tuned ────────────────────────────────
+    # dblp_acm est un HOLDOUT : on n'y tune JAMAIS (tuning.enabled=false). Le mode
+    # "tuned" sur dblp signifie « charger la source TUNED (amazon_google/.../tuned)
+    # et évaluer sur dblp » → Trainer(mode="tuned").run() → _run_holdout(source tuned).
+    # NE PAS passer par _run_optuna_and_tuned (qui lancerait Optuna sur dblp = bug).
+    if mode == "tuned" and dataset_name == "dblp_acm":
+        module_path, fn_name = _RUN_FN_MAP[model_name]
+        _print_header(model_name, dataset_name, "tuned (holdout — source tunée)")
+        t0 = time.time()
+        try:
+            cfg     = Config(dataset_name)
+            run_fn  = getattr(importlib.import_module(module_path), fn_name)
+            results = run_fn(cfg, YAML_MAP[dataset_name], mode="tuned")
+            _print_results_summary(results, dataset_name)
+            print(f"  Durée totale : {time.time() - t0:.1f}s")
+            return results
+        except Exception as exc:
+            print(f"\n  [!!] Erreur holdout-tuned : {exc}")
+            traceback.print_exc()
+            return {}
+
     # ── Mode TUNED — appeler _run_optuna_and_tuned(dataset_name) ──────────────
     # BUG-FIX : passer mode="tuned" à run_fn() ne lance PAS Optuna.
     # Trainer._apply_loss_tuning() lit tuning_best depuis le YAML — null par défaut

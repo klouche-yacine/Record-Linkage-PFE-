@@ -27,7 +27,7 @@ Lit `vocab_type`, `rdrop_alpha` (→ `use_rdrop` si > 0), `gradient_accumulation
 0. **[S14-2]** `_apply_loss_tuning(loss_name)` : restaure la base `training`/`margins` puis applique `models.{model}.tuning_best.{stratégie}` de la loss courante (bce/focal ↔ `bce_focal`, contrastive ↔ `contrastive`, triplet ↔ `triplet`). Valeurs `null` ignorées ; mode normal = no-op. Garantit que chaque loss part de la même base → zéro écrasement entre stratégies.
 1. `build_model_fn(config)` → `reset_parameters(seed=42)` → comparaison équitable des 4 losses.
 2. Si `needs_fit` (TF-IDF) : `fit()` sur le train (concat amazon+google si hétérogène) puis `save_fitted_state()`.
-3. Instancie `Evaluator(config, model_name)` [v4 — threshold per-modèle] ; `loss_fn`, `optimizer` (AdamW), `scheduler` (CosineAnnealingWarmRestarts) ; `start_child_run()` ; affiche le bloc HYPERPARAMÈTRES [P16b] via `logger.info()` (threshold utilisé + lr/dropout/wd/batch_size/epochs/patience/warmup) ; `_print_dataset_table()` — tableau récapitulatif des paires train/val/test avant la boucle.
+3. Instancie `Evaluator(config, model_name)` [v5 — threshold PER-LOSS via `get_threshold(model, loss)`] ; `loss_fn`, `optimizer` (AdamW), `scheduler` (CosineAnnealingWarmRestarts) ; `start_child_run()` ; affiche le bloc HYPERPARAMÈTRES [P16b/v1.7 — filtrés par loss×modèle] via `logger.info()` (threshold_{loss} + lr/dropout/wd/batch_size/epochs/patience/warmup) ; `_print_dataset_table()` — tableau récapitulatif des paires train/val/test avant la boucle.
 4. **Si holdout → bascule vers `_run_holdout()`.**
 5. Construit les loaders train/val/test.
 6. **Boucle epoch** (`range(epochs_max)`) :

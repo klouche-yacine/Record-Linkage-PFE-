@@ -211,9 +211,15 @@ plots:
   near_misses:           true
   confidence_analysis:   true
   dataset_stats:         true
-  delta_generalization:  true   # ← UNIQUE à dblp_acm MIT L2
+  delta_generalization:  true   # ← UNIQUE à dblp_acm MIT L2 (G13)
   lr_curve:              false
   gap_evolution:         false
+  # Graphs HOLDOUT G18-G22 (MIT L2 — généralisation cross-domain)
+  metric_degradation:    true   # G18 — dégradation source→dblp par métrique
+  score_shift:           true   # G19 — distribution scores source vs dblp
+  threshold_transfer:    true   # G20 — drift seuil cross-domain
+  delta_by_source_loss:  true   # G21 — delta par source × loss
+  delta_normal_vs_tuned: true   # G22 — tuning aide/nuit la généralisation
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SECTION 11 — TUNING

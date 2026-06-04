@@ -789,6 +789,8 @@ class Tracker:
             "best_loss":      best_loss,
             "best_composite": best_comp,
             "decision":       decision,
+            # P17b — bloc hyperparamètres par loss (reproductibilité complète)
+            "hyperparameters": self._build_hyperparams_block(results),
             "losses":         results,
         }
         # [S20] Bilan normal vs tuned : si l'autre mode existe, ajoute comparison
@@ -819,6 +821,80 @@ class Tracker:
 
         # E25 — entrée détaillée dans dataset_results.log (niveau dataset)
         self._append_dataset_results(results, decision, best_loss, best_comp)
+
+        # P17b — comparison_master.md AUTO (vue d'ensemble tous modèles/datasets)
+        # Robuste : build_comparison() ne lève jamais → sûr en fin de run.
+        if self._trial_number is None:   # pas pendant les trials Optuna
+            try:
+                from core.build_comparison import build_comparison
+                mp = build_comparison(device=self._device_label)
+                if mp:
+                    self.info(f"comparison_master.md régénéré → {mp}")
+            except Exception as _exc:
+                self.warning(f"build_comparison() ignoré : {_exc}")
+
+    def _build_hyperparams_block(self, results: dict) -> dict:
+        """
+        P17b — Construit le bloc hyperparamètres par loss pour run_report.json.
+        Lit depuis config.get_training()/get_threshold() — filtré par loss × modèle.
+        Permet de reconstituer les conditions exactes d'un run sans relire le YAML.
+        """
+        def _gt(key, loss, default=None):
+            try:
+                return self._cfg.get_training(self._model_name, key, loss=loss, default=default)
+            except Exception:
+                return default
+
+        block = {}
+        for loss in results:
+            if loss not in _VALID_LOSSES:
+                continue
+            try:
+                thr = self._cfg.get_threshold(self._model_name, loss)
+            except Exception:
+                thr = _gt("threshold", loss, 0.80)
+            hp = {
+                "threshold":     thr,
+                "lr":            _gt("lr", loss),
+                "dropout":       _gt("dropout", loss),
+                "weight_decay":  _gt("weight_decay", loss),
+                "batch_size":    _gt("batch_size", loss),
+                "hidden_dim":    _gt("hidden_dim", loss),
+                "emb_dim":       _gt("emb_dim", loss),
+                "warmup_epochs": _gt("warmup_epochs", loss),
+                "cosine_T0":     _gt("cosine_T0", loss),
+                "scheduler":     _gt("scheduler", loss, _gt("scheduler_type", loss)),
+                "max_epochs":    _gt(f"epochs_{loss}", loss),
+                "patience":      _gt(f"patience_{loss}", loss),
+            }
+            # Filtrés par loss
+            if loss == "focal":
+                hp.update({"focal_alpha": _gt("focal_alpha", loss),
+                           "focal_gamma": _gt("focal_gamma", loss),
+                           "label_smoothing": _gt("label_smoothing", loss)})
+            elif loss == "bce":
+                hp.update({"pos_weight": _gt("pos_weight", loss),
+                           "label_smoothing": _gt("label_smoothing", loss)})
+            elif loss == "contrastive":
+                hp.update({"margin": _gt("margin_contrastive", loss, _gt("margin", loss)),
+                           "lr_contrastive": _gt("lr_contrastive", loss)})
+            elif loss == "triplet":
+                hp.update({"margin": _gt("margin_triplet", loss, _gt("margin", loss))})
+            # Filtrés par modèle
+            if self._model_name == "char_phonetic":
+                hp["phonetic_ratio"] = _gt("phonetic_ratio", loss)
+            if self._model_name in ("tfidf", "char_cnn"):
+                hp["temperature_init"] = _gt("temperature_init", loss)
+            if self._model_name in ("rnn_attention", "char_transformer", "ngram_rnn"):
+                hp["num_layers"] = _gt("num_layers", loss)
+            if self._model_name in ("rnn_attention", "char_transformer"):
+                hp["num_heads"] = _gt("num_heads", loss)
+            if self._model_name == "char_bilstm":
+                hp["rdrop_alpha"] = _gt("rdrop_alpha", loss)
+                hp["gradient_accumulation"] = _gt("gradient_accumulation", loss)
+            # Nettoyage : retire les None pour ne garder que l'applicable
+            block[loss] = {k: v for k, v in hp.items() if v is not None}
+        return block
 
     def print_loss_summary(self, loss_name: str, metrics: dict) -> None:
         """Tableau structuré fin de chaque loss. (E6/E20) — [S20] table + interprétation"""
@@ -1138,6 +1214,40 @@ class Tracker:
                 parts.append("résultat insuffisant — revoir architecture/hyperparams")
 
         return "  │  ".join(parts)
+
+    def _build_improvement_hint(self, metrics: dict, loss_name: str) -> str:
+        """
+        P17b — "QUOI AMÉLIORER" : action concrète + ancrage MIT, dérivée du
+        statut + score_gap + gap + drift C8. Réinjectable en YAML.
+        """
+        status    = str(metrics.get("status", "GOOD") or "GOOD")
+        score_gap = metrics.get("score_gap")
+        gap       = metrics.get("gap")
+        best_thr  = metrics.get("best_threshold_info")
+        thr       = metrics.get("threshold")
+        c8        = metrics.get("c8_needed", False)
+        ci_status = metrics.get("ci_status")
+        lines = []
+
+        if status == "UNDERFIT":
+            lines.append(f"  • UNDERFIT → lr ↓ (ex: 1e-3→3e-4) · warmup_epochs ↑ · epochs_{loss_name} ↑   [MIT L1]")
+        elif status == "OVERFIT":
+            lines.append("  • OVERFIT → dropout ↑ · weight_decay ↑ · scheduler cosine   [MIT L1]")
+        elif status == "COLLAPSE":
+            lines.append(f"  • COLLAPSE → margin ↑ · HNM on · lr_{loss_name} ↓ · vérifier temperature/NaN   [MIT L2]")
+
+        if score_gap is not None and score_gap < 0.10 and status != "COLLAPSE":
+            lines.append(f"  • Séparation faible (score_gap={score_gap:.3f}) → margin ↑ / HNM   [MIT L2]")
+
+        if c8 and best_thr is not None:
+            lines.append(f"  • Drift seuil C8 → threshold_{loss_name}: {thr} → {best_thr} (BTI empirique)   [MIT L1]")
+
+        if ci_status == "SUSPECT":
+            lines.append("  • CI large → lancer K-fold (menu [6]) pour resserrer l'incertitude   [ROBUST-B]")
+
+        if not lines:
+            lines.append("  • Aucune action — résultat sain. Prochaine étape : tuned [5] pour affiner.")
+        return "\n".join(lines)
 
     def _compute_decision(self, best_comp: float, statuses: dict) -> str:  # noqa: ARG002
         """Décision finale basée sur composite + statuts."""
@@ -1675,6 +1785,19 @@ class Tracker:
             duration_s=int(elapsed),
             all_trials=self._optuna_trials_log,
         )
+        self._save_optuna_console_log(
+            strategy=strategy,
+            best_trial=best_trial,
+            best_n=best_n,
+            best_comp=best_comp,
+            best_params=best_params,
+            top5=top5,
+            worst=worst,
+            importance=importance,
+            n_trials=n_trials,
+            n_pruned=n_pruned,
+            elapsed=elapsed,
+        )
         self._optuna_start      = None
         self._optuna_trials_log = []
 
@@ -1800,8 +1923,66 @@ class Tracker:
         max_epochs  = _gt(epochs_key, 80)
         patience    = _gt(patience_key, 20)
 
-        # Hyperparamètres spécifiques à certaines losses/modèles
+        # P6 — Threshold PER-LOSS [0.70,0.95] : valeur réellement appliquée par Evaluator
+        try:
+            threshold_eff = self._cfg.get_threshold(self._model_name, loss_name)
+        except Exception:
+            threshold_eff = _gt("threshold", 0.80)
+
+        # ── Hyperparamètres FILTRÉS par loss × modèle (CLAUDE.md §9 P17b) ──
+        # On n'affiche QUE ce qui s'applique : pas de "N/A" inutile.
         extra_rows = []
+
+        # Threshold per-loss — TOUJOURS affiché en tête des extras
+        extra_rows.append(
+            f"  │ threshold_{loss_name:<11} : {threshold_eff:<6}  ← per-loss [0.70-0.95]"
+            f"{' ' * 24}│\n"
+        )
+
+        # Scheduler — cosine_T0 + warmup (universels mais souvent ignorés)
+        cosine_t0 = _gt("cosine_T0", None)
+        scheduler = _gt("scheduler", _gt("scheduler_type", None))
+        if cosine_t0 is not None or scheduler is not None:
+            extra_rows.append(
+                f"  │ CosineT0  : {str(cosine_t0):<8}  │ Scheduler  : {str(scheduler):<8} │\n"
+            )
+
+        # Filtrés par LOSS
+        if loss_name == "focal":
+            fa = _gt("focal_alpha", None); fg = _gt("focal_gamma", None)
+            ls = _gt("label_smoothing", None)
+            if fa is not None or fg is not None:
+                extra_rows.append(f"  │ Focal α   : {str(fa):<8}  │ Focal γ    : {str(fg):<8} │\n")
+            if ls is not None:
+                extra_rows.append(f"  │ LabelSmooth: {str(ls):<7}  │ {'':<22}│\n")
+        elif loss_name == "bce":
+            pw = _gt("pos_weight", None); ls = _gt("label_smoothing", None)
+            if pw is not None or ls is not None:
+                extra_rows.append(f"  │ PosWeight : {str(pw):<8}  │ LabelSmooth: {str(ls):<8} │\n")
+        elif loss_name == "contrastive":
+            mc = _gt("margin_contrastive", _gt("margin", None))
+            lrc = _gt("lr_contrastive", None)
+            if mc is not None:
+                extra_rows.append(f"  │ Margin_C  : {str(mc):<8}  │ lr_contr   : {str(lrc):<8} │\n")
+        elif loss_name == "triplet":
+            mt = _gt("margin_triplet", _gt("margin", None))
+            if mt is not None:
+                extra_rows.append(f"  │ Margin_T  : {str(mt):<8}  │ {'':<22}│\n")
+
+        # Filtrés par MODÈLE
+        if self._model_name in ("tfidf", "char_cnn"):
+            ti = _gt("temperature_init", None)
+            if ti is not None:
+                extra_rows.append(f"  │ TempInit  : {str(ti):<8}  │ {'':<22}│\n")
+        if self._model_name == "char_phonetic":
+            pr = _gt("phonetic_ratio", None)
+            if pr is not None:
+                extra_rows.append(f"  │ PhonRatio : {str(pr):<8}  │ {'':<22}│\n")
+        if self._model_name in ("rnn_attention", "char_transformer", "ngram_rnn"):
+            nl = _gt("num_layers", None)
+            if nl is not None:
+                extra_rows.append(f"  │ NumLayers : {str(nl):<8}  │ {'':<22}│\n")
+
         rdrop_alpha = _gt("rdrop_alpha", None)
         grad_accum  = _gt("gradient_accumulation", None)
         if rdrop_alpha is not None:
@@ -1809,6 +1990,12 @@ class Tracker:
         num_heads   = _gt("num_heads", None)
         if num_heads is not None:
             extra_rows.append(f"  │ Num heads : {num_heads:<8}  │ Vocab type : {vocab_type:<8} │\n")
+
+        # HNM — mining_start_epoch si activé
+        hnm = _gt("hard_negative_mining", _gt("use_hnm", None))
+        mining_ep = _gt("mining_start_epoch", None)
+        if hnm and mining_ep is not None:
+            extra_rows.append(f"  │ HNM start : ep {str(mining_ep):<5} │ {'':<22}│\n")
 
         # Formatage des valeurs
         lr_s   = f"{float(lr):.2e}"      if lr    is not None else "N/A"
@@ -2115,6 +2302,16 @@ class Tracker:
                                else "⚠ distributions quasi-confondues — problème structurel"))
             sgap_line = f"  Score gap      : {score_gap:.4f}  ← {sgap_hint}\n"
 
+        # Robustesse statistique [ROBUST-A] — solidité du composite
+        ci_width  = metrics.get("ci_width")
+        ci_status = metrics.get("ci_status")
+        ci_comp   = metrics.get("ci_composite")
+        ci_line = ""
+        if ci_status and ci_status != "N/A":
+            ci_line = (f"  Robustesse     : CI 95%={ci_comp} width={ci_width} "
+                       f"→ {ci_status}"
+                       f"{'  ← K-fold recommandé' if ci_status == 'SUSPECT' else ''}\n")
+
         # Auto-interprétation
         interp = self._interpret_metrics(comp, prec, recall, f1, gap, status, best_thr, thr)
 
@@ -2127,12 +2324,19 @@ class Tracker:
             self._write_loss_log(eff_line)
         if sgap_line:
             self._write_loss_log(sgap_line)
+        if ci_line:
+            self._write_loss_log(ci_line)
         if thr_line:
             self._write_loss_log(thr_line)
         self._write_loss_log(
             f"  Interprétation : {interp}\n"
             f"  Décision       : {decision}   (0.40×AUC + 0.40×F1 + 0.20×Recall)\n"
         )
+
+        # ── QUOI AMÉLIORER — action concrète dérivée du statut + drift C8 ──
+        reco = self._build_improvement_hint(metrics, loss_name)
+        if reco:
+            self._write_loss_log(f"\n  ── QUOI AMÉLIORER ──\n{reco}\n")
         if delta is not None:
             delta_rest = metrics.get("delta_restaurants")
             if delta >= -0.05:
@@ -2571,6 +2775,74 @@ class Tracker:
         if done <= 0:
             return 0.0
         return elapsed / done * (total - done)
+
+    def _save_optuna_console_log(
+        self,
+        strategy: str,
+        best_trial: dict,
+        best_n,
+        best_comp: float,
+        best_params: dict,
+        top5: list,
+        worst: Optional[dict],
+        importance: Optional[dict],
+        n_trials: int,
+        n_pruned: int,
+        elapsed: float,
+    ) -> None:
+        """Sauvegarde le résumé final Optuna en plain text dans logs/optuna_{strategy}_console.log."""
+        _W = 20
+        lines = []
+        lines.append("═" * 64)
+        lines.append(f"  ✅ OPTUNA DONE — {self._model_name} | {strategy}")
+        lines.append(f"  Trials : {n_trials}  |  Pruned : {n_pruned}  |  Durée : {self._format_time(int(elapsed))}")
+        lines.append("  " + "═" * 60)
+        lines.append(f"  🏆 BEST TRIAL — #{best_n}")
+        lines.append(f"     composite  = {best_comp:.4f}")
+        lines.append(f"     auc        = {best_trial.get('auc', 0):.4f}")
+        lines.append(f"     f1         = {best_trial.get('f1', 0):.4f}")
+        lines.append(f"     precision  = {best_trial.get('precision', 0):.4f}")
+        lines.append(f"     recall     = {best_trial.get('recall', 0):.4f}")
+        lines.append(f"     accuracy   = {best_trial.get('accuracy', 0):.4f}")
+        g = best_trial.get("gap", 0)
+        lines.append(f"     gap        = {g:.4f}  {'✅ GOOD' if g < 0.10 else '⚠️ OVERFIT'}")
+        lines.append("  " + "─" * 60)
+        lines.append("  🔧 BEST HYPERPARAMÈTRES :")
+        for k, v in best_params.items():
+            lines.append(f"     {k:<22} = {v}")
+        lines.append("  " + "─" * 60)
+        lines.append("  📊 TOP 5 TRIALS :")
+        for t in top5:
+            p = t["params"]
+            lines.append(
+                f"     #{t['trial_n']:<3}  composite={t['composite']:.4f}"
+                f"  lr={p.get('lr', 0):.5f}"
+                f"  hidden={p.get('hidden_dim', 0)}"
+                f"  drop={p.get('dropout', 0):.2f}"
+                f"  batch={p.get('batch_size', 0)}"
+            )
+        if worst:
+            lines.append("  " + "─" * 60)
+            lines.append(f"  📉 PIRE TRIAL : #{worst['trial_n']}  composite={worst['composite']:.4f}")
+        if importance:
+            lines.append("  " + "─" * 60)
+            lines.append("  💡 IMPORTANCE HYPERPARAMÈTRES (fANOVA) :")
+            max_imp = max(importance.values()) if importance else 1
+            for k, v in sorted(importance.items(), key=lambda x: -x[1]):
+                filled = int(v / max_imp * _W)
+                bar = "█" * filled + "░" * (_W - filled)
+                lines.append(f"     {k:<22} {bar}  {int(v * 100)}%")
+        lines.append("═" * 64)
+
+        logs_dir = self._results_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / f"optuna_{strategy}_console.log"
+        try:
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            self.info(f"optuna_{strategy}_console.log sauvegardé → {log_path}")
+        except Exception as exc:
+            self.warning(f"Impossible de sauvegarder optuna_{strategy}_console.log : {exc}")
 
     def _save_optuna_json(
         self,

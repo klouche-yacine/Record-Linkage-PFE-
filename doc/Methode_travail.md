@@ -39,7 +39,7 @@ ZÉRO DATA LEAKAGE       → split RECORDS avant génération des paires
 ZÉRO DUPLICATION        → core/trainer.py = chef d'orchestre unique
 TESTS ESSENTIELS        → 15 tests MIT obligatoires par modèle
 MIT PARTOUT             → chaque ligne de code mappée à un concept MIT
-REPRODUCTIBILITÉ        → seed=42 partout, threshold par modèle (lu YAML, jamais en dur)
+REPRODUCTIBILITÉ        → seed=42 partout, threshold PER-LOSS [0.70-0.95] (config.get_threshold, jamais en dur)
 ```
 
 ### Règle d'or
@@ -1122,6 +1122,7 @@ FINAL (couche 7)
 
 ---
 
-*Méthode de travail v2.0 — mis à jour le 11 Mai 2026*
-*Règle unique fixe : threshold = 0.8*
-*Toutes les autres valeurs sont ajustables selon les vrais résultats*
+*Méthode de travail v2.1 — mis à jour le 04 Juin 2026*
+*Règles fixes : seed=42 · composite 0.40/0.40/0.20 · threshold PER-LOSS borné [0.70-0.95] (config.get_threshold)*
+*Audit des résultats : 14 critères · 4 méthodes (normal/tuned/holdout 2-modes) · 25 skills · comparison_master.md*
+*Toutes les autres valeurs sont ajustables selon les vrais résultats (data-driven, drift C8)*

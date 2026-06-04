@@ -109,9 +109,11 @@ class Evaluator:
     def __init__(self, cfg: Config, model_name: Optional[str] = None):
         # TITLE MIT L1 — Reproductibilité : tout depuis config.get, jamais en dur
         self._cfg = cfg
+        self._model_name = model_name   # P6 — résolution threshold PER-LOSS dans evaluate()
 
-        # Threshold par modèle : models.{model}.training.threshold → fallback metric.threshold
-        # Plage [0.7, 0.9] selon dataset×modèle (P6 CLAUDE.md)
+        # Threshold per-modèle : models.{model}.training.threshold → fallback metric.threshold
+        # Sert de fallback quand evaluate() n'a pas de loss_name ou model_name (tests).
+        # Le threshold PER-LOSS [0.70,0.95] est résolu dans evaluate() via cfg.get_threshold().
         _per_model: Optional[float] = None
         if model_name:
             _per_model = self._cfg.get("models", f"{model_name}.training.threshold", default=None)
@@ -215,8 +217,15 @@ class Evaluator:
         else:
             auc = float(roc_auc_score(labels_np, scores_np))
 
-        # ── Décisions binaires — threshold par modèle (ou source pour holdout) ──
-        threshold = threshold_override if threshold_override is not None else self._threshold
+        # ── Décisions binaires — threshold PER-LOSS [0.70,0.95] (ou source pour holdout) ──
+        # P6 — priorité : override holdout > threshold_{loss} YAML > per-modèle > global.
+        # threshold_override est fourni par trainer.py en holdout (threshold de la source).
+        if threshold_override is not None:
+            threshold = float(threshold_override)
+        elif self._model_name is not None and hasattr(self._cfg, "get_threshold"):
+            threshold = self._cfg.get_threshold(self._model_name, loss_name)
+        else:
+            threshold = self._threshold
         preds = (scores_np >= threshold).astype(int)
 
         # ── Métriques sklearn ──
@@ -289,6 +298,16 @@ class Evaluator:
         if self._bootstrap_enabled:
             ci = self.compute_bootstrap_ci(scores_np, labels_np, threshold)
 
+        # ── Largeur + solidité du CI composite [ROBUST-A] ──
+        # ci_width = ci_upper - ci_lower → quantifie la fiabilité du composite.
+        # SOLIDE (<0.10) · FRAGILE (<0.15) · SUSPECT (≥0.15) → recommande K-fold.
+        ci_width, ci_status = self._classify_ci(ci["ci_composite"] if ci else None)
+
+        # ── Drift seuil C8 : best_threshold_info vs threshold utilisé ──
+        # >0.05 → réalignement YAML recommandé (per-loss). Calculé ici pour le report.
+        threshold_drift = round(abs(float(best_thresh_info) - float(threshold)), 4)
+        c8_needed = threshold_drift > 0.05
+
         return {
             # Métriques principales
             "composite":            composite_val,
@@ -334,6 +353,12 @@ class Evaluator:
             "ci_precision":         ci["ci_precision"] if ci else None,
             "n_bootstrap":          ci["n_bootstrap"]  if ci else 0,
             "ci_level":             self._ci_level,
+            # Solidité du composite [ROBUST-A] — SOLIDE/FRAGILE/SUSPECT
+            "ci_width":             ci_width,
+            "ci_status":            ci_status,
+            # Drift seuil C8 (per-loss) — réalignement YAML si c8_needed
+            "threshold_drift":      threshold_drift,
+            "c8_needed":            c8_needed,
         }
 
     # ==========================================================================
@@ -587,6 +612,31 @@ class Evaluator:
     # ==========================================================================
     # SECTION 6 — HELPERS PRIVÉS
     # ==========================================================================
+
+    @staticmethod
+    def _classify_ci(ci_composite: Optional[List[float]]) -> Tuple[Optional[float], str]:
+        """
+        Classe la solidité d'un résultat depuis la largeur du CI composite. [ROBUST-A]
+
+        ci_width = ci_upper - ci_lower :
+          < 0.05  → TRÈS SOLIDE  · < 0.10 → SOLIDE
+          < 0.15  → FRAGILE      · ≥ 0.15 → SUSPECT (recommande K-fold ROBUST-B)
+
+        Retourne (ci_width, ci_status). (None, "N/A") si CI indisponible.
+        """
+        if not ci_composite or len(ci_composite) != 2:
+            return None, "N/A"
+        lo, hi = float(ci_composite[0]), float(ci_composite[1])
+        width = round(hi - lo, 4)
+        if width < 0.05:
+            status = "TRÈS SOLIDE"
+        elif width < 0.10:
+            status = "SOLIDE"
+        elif width < 0.15:
+            status = "FRAGILE"
+        else:
+            status = "SUSPECT"
+        return width, status
 
     def _compute_confidence_counts(
         self, scores: np.ndarray, labels: np.ndarray

@@ -229,6 +229,12 @@ class Plotter:
             ("convergence_speed",    self.plot_convergence_speed),
             ("dataset_stats",        self.plot_dataset_stats),
             ("delta_generalization", self.plot_delta_generalization),
+            # Graphs HOLDOUT (G18-G22) — self-skip si non-holdout / données absentes
+            ("metric_degradation",     self.plot_metric_degradation),       # G18
+            ("score_shift",            self.plot_score_shift),              # G19
+            ("threshold_transfer",     self.plot_threshold_transfer),       # G20
+            ("delta_by_source_loss",   self.plot_delta_by_source_loss),     # G21
+            ("delta_normal_vs_tuned",  self.plot_delta_normal_vs_tuned),    # G22
         ]
         for key, fn in agg_plots:
             if not self._skip_if_disabled(key):
@@ -901,6 +907,250 @@ class Plotter:
         ax.legend()
 
         self._save_fig(fig, self._get_plot_path(None, "delta_generalization.png"))
+
+
+    # ==========================================================================
+    #  GRAPHS HOLDOUT (G18-G22) — uniquement dblp_acm (cross-domain)
+    #  MIT L2 — Généralisation : ces graphs répondent à « le modèle généralise-t-il
+    #  sur un domaine jamais vu ? ». Ne se génèrent QUE si is_holdout().
+    # ==========================================================================
+
+    def _load_source_metrics(self, source_dataset: str, loss_name: str,
+                             mode: str = None) -> dict | None:
+        """Charge metrics.json d'une SOURCE (amazon_google/restaurants) — None si absent."""
+        try:
+            src_cfg = Config(source_dataset)
+            src_cfg.cv_fold_idx = None  # type: ignore
+        except Exception:
+            return None
+        path = Path(src_cfg.get_output_dir(
+            self.model_name, loss_name, mode=mode or self.mode
+        )) / "metrics.json"
+        if not path.exists():
+            return None
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _best_loss_dblp(self) -> str | None:
+        """Loss au meilleur composite dblp (pour les graphs holdout best-loss)."""
+        best, best_c = None, -1.0
+        for ln in self.config.get_enabled_losses() or ["bce", "focal", "contrastive", "triplet"]:
+            m = self._load_metrics(ln)
+            if m and (m.get("composite", 0) or 0) > best_c:
+                best_c, best = m.get("composite", 0), ln
+        return best
+
+    def plot_metric_degradation(self) -> None:
+        """
+        G18 — Dégradation par métrique source → dblp (MIT L2).
+        Barres groupées composite/AUC/F1/Recall/Precision : source vs dblp holdout.
+        Montre OÙ la performance chute en cross-domain.
+        """
+        if not self.config.is_holdout():
+            return
+        loss_name = self._best_loss_dblp()
+        if not loss_name:
+            return
+        dblp = self._load_metrics(loss_name)
+        src_ds = self.config.get("cross_dataset", "source_dataset", "amazon_google")
+        src = self._load_source_metrics(src_ds, loss_name)
+        if not dblp or not src:
+            logger.info("[Plotter] G18 — métriques source ou dblp absentes — skip")
+            return
+
+        keys = ["composite", "auc", "f1", "recall", "precision"]
+        src_vals  = [float(src.get(k, 0) or 0)  for k in keys]
+        dblp_vals = [float(dblp.get(k, 0) or 0) for k in keys]
+
+        x = np.arange(len(keys)); width = 0.35
+        fig, ax = plt.subplots(figsize=FIGSIZE["single"])
+        ax.bar(x - width/2, src_vals,  width, label=f"Source ({src_ds})", color="#4C72B0", edgecolor="white")
+        ax.bar(x + width/2, dblp_vals, width, label="DBLP-ACM (holdout)", color="#55A868", edgecolor="white")
+        for i, (s, d) in enumerate(zip(src_vals, dblp_vals)):
+            dd = d - s
+            ax.annotate(f"{dd:+.2f}", xy=(i, max(s, d) + 0.02), ha="center",
+                        fontsize=8, fontweight="bold",
+                        color="#55A868" if dd >= -0.05 else "#C44E52")
+        ax.set_xticks(x); ax.set_xticklabels([k.upper() for k in keys])
+        ax.set_ylim(0, 1.05); ax.set_ylabel("Score")
+        ax.set_title(f"G18 — Dégradation cross-domain par métrique\n{self.model_name} / {loss_name} (source→dblp)")
+        ax.legend()
+        self._save_fig(fig, self._get_plot_path(None, "G18_metric_degradation.png"))
+
+    def plot_score_shift(self) -> None:
+        """
+        G19 — Distribution shift des scores source vs dblp (MIT L2).
+        2 panneaux : distribution match/non-match sur source | sur dblp.
+        Un écrasement sur dblp = modèle moins confiant sur l'inconnu (collapse cross-domain).
+        """
+        if not self.config.is_holdout():
+            return
+        loss_name = self._best_loss_dblp()
+        if not loss_name:
+            return
+        dblp_df = self._load_predictions(loss_name)
+        src_ds  = self.config.get("cross_dataset", "source_dataset", "amazon_google")
+        src_df = None
+        try:
+            src_cfg = Config(src_ds)
+            p = Path(src_cfg.get_output_dir(self.model_name, loss_name, mode=self.mode)) / f"predictions_{loss_name}.csv"
+            if p.exists():
+                src_df = pd.read_csv(p)
+        except Exception:
+            pass
+        if dblp_df is None:
+            logger.info("[Plotter] G19 — prédictions dblp absentes — skip")
+            return
+
+        fig, axes = plt.subplots(1, 2, figsize=FIGSIZE["double"], sharex=True, sharey=True)
+        for ax, df, title in ((axes[0], src_df, f"Source ({src_ds})"),
+                              (axes[1], dblp_df, "DBLP-ACM (holdout)")):
+            if df is None or "score" not in df:
+                ax.text(0.5, 0.5, "données absentes", ha="center", va="center")
+                ax.set_title(title); continue
+            ax.hist(df[df["label"] == 1]["score"], bins=25, alpha=0.6, color="#55A868", label="match")
+            ax.hist(df[df["label"] == 0]["score"], bins=25, alpha=0.6, color="#C44E52", label="non-match")
+            ax.axvline(self.threshold, color="purple", ls=":", label=f"seuil {self.threshold}")
+            ax.set_title(title); ax.set_xlabel("Score"); ax.legend(fontsize=8)
+        axes[0].set_ylabel("Fréquence")
+        fig.suptitle(f"G19 — Distribution shift des scores\n{self.model_name} / {loss_name}")
+        self._save_fig(fig, self._get_plot_path(None, "G19_score_shift.png"))
+
+    def plot_threshold_transfer(self) -> None:
+        """
+        G20 — Transfert du seuil cross-domain (MIT L1).
+        Courbe F1 vs threshold sur dblp + ligne seuil SOURCE (appliqué) + seuil OPTIMAL dblp.
+        L'écart = drift C8 cross-domain : le seuil de la source tient-il sur dblp ?
+        """
+        if not self.config.is_holdout():
+            return
+        loss_name = self._best_loss_dblp()
+        if not loss_name:
+            return
+        df = self._load_predictions(loss_name)
+        m  = self._load_metrics(loss_name) or {}
+        if df is None:
+            logger.info("[Plotter] G20 — prédictions dblp absentes — skip")
+            return
+
+        thresholds = np.arange(0.50, 0.96, 0.01)
+        f1s = []
+        for t in thresholds:
+            preds = (df["score"] >= t).astype(int)
+            tp = int(((preds == 1) & (df["label"] == 1)).sum())
+            fp = int(((preds == 1) & (df["label"] == 0)).sum())
+            fn = int(((preds == 0) & (df["label"] == 1)).sum())
+            prec = tp / (tp + fp) if (tp + fp) else 0.0
+            rec  = tp / (tp + fn) if (tp + fn) else 0.0
+            f1s.append(2 * prec * rec / (prec + rec) if (prec + rec) else 0.0)
+
+        src_thr  = float(m.get("threshold", self.threshold) or self.threshold)
+        opt_thr  = m.get("best_threshold_info")
+        fig, ax = plt.subplots(figsize=FIGSIZE["single"])
+        ax.plot(thresholds, f1s, color="#4C72B0", lw=2, label="F1 sur dblp")
+        ax.axvline(src_thr, color="#DD8452", ls="--", lw=1.5, label=f"seuil SOURCE appliqué ({src_thr:.2f})")
+        if opt_thr is not None:
+            ax.axvline(float(opt_thr), color="#55A868", ls="--", lw=1.5, label=f"seuil OPTIMAL dblp ({float(opt_thr):.2f})")
+            drift = abs(float(opt_thr) - src_thr)
+            ax.annotate(f"drift cross-domain = {drift:.2f}",
+                        xy=(0.5, 0.05), xycoords="axes fraction", ha="center",
+                        fontsize=9, fontweight="bold",
+                        color="#C44E52" if drift > 0.05 else "#55A868")
+        ax.set_xlabel("Threshold"); ax.set_ylabel("F1"); ax.set_ylim(0, 1)
+        ax.set_title(f"G20 — Transfert du seuil cross-domain\n{self.model_name} / {loss_name}")
+        ax.legend(fontsize=8)
+        self._save_fig(fig, self._get_plot_path(None, "G20_threshold_transfer.png"))
+
+    def plot_delta_by_source_loss(self) -> None:
+        """
+        G21 — Delta par source × loss (MIT L2).
+        Pour chaque loss : delta vs source primaire (amazon) et vs source(s) additionnelle(s).
+        Quelle source transfère le mieux ? Quelle loss généralise le mieux ?
+        """
+        if not self.config.is_holdout():
+            return
+        losses = self.config.get_enabled_losses() or ["bce", "focal", "contrastive", "triplet"]
+        primary = self.config.get("cross_dataset", "source_dataset", "amazon_google")
+        # additional_sources = liste de dicts {dataset, source_vocab_dir, ...} → extraire les noms
+        _extras_raw = self.config.get("cross_dataset", "additional_sources", []) or []
+        extras = [
+            (e.get("dataset") if isinstance(e, dict) else e)
+            for e in _extras_raw
+        ]
+        extras = [e for e in extras if e]
+        sources = [primary] + list(extras)
+
+        # data[source] = [delta par loss]
+        data = {s: [] for s in sources}
+        labels = []
+        any_data = False
+        for ln in losses:
+            m = self._load_metrics(ln)
+            if not m:
+                continue
+            labels.append(ln)
+            data[primary].append(m.get("delta_generalization"))
+            for ex in extras:
+                data[ex].append(m.get(f"delta_{ex}"))
+            any_data = True
+        if not any_data:
+            logger.info("[Plotter] G21 — aucun delta trouvé — skip")
+            return
+
+        x = np.arange(len(labels)); n = len(sources); width = 0.8 / max(n, 1)
+        fig, ax = plt.subplots(figsize=FIGSIZE["single"])
+        palette = ["#4C72B0", "#DD8452", "#55A868"]
+        for i, s in enumerate(sources):
+            vals = [v if v is not None else 0.0 for v in data[s]]
+            ax.bar(x + (i - (n-1)/2) * width, vals, width, label=f"vs {s}",
+                   color=palette[i % len(palette)], edgecolor="white")
+        ax.axhline(0, color="gray", lw=0.8)
+        ax.axhline(-0.15, color="#C44E52", ls=":", alpha=0.6, label="seuil sur-spécialisation")
+        ax.set_xticks(x); ax.set_xticklabels(labels)
+        ax.set_ylabel("Delta (dblp − source)")
+        ax.set_title(f"G21 — Delta cross-domain par source × loss\n{self.model_name}")
+        ax.legend(fontsize=8)
+        self._save_fig(fig, self._get_plot_path(None, "G21_delta_by_source_loss.png"))
+
+    def plot_delta_normal_vs_tuned(self) -> None:
+        """
+        G22 — Généralisation normal vs tuned (MIT L2).
+        Par loss : delta_normal vs delta_tuned. Le tuning AIDE ou NUIT à la généralisation ?
+        Lit metrics.json des deux modes (mode courant + l'autre).
+        """
+        if not self.config.is_holdout():
+            return
+        losses = self.config.get_enabled_losses() or ["bce", "focal", "contrastive", "triplet"]
+        labels, d_norm, d_tuned = [], [], []
+        for ln in losses:
+            mn = self._load_source_metrics("dblp_acm", ln, mode="normal")
+            mt = self._load_source_metrics("dblp_acm", ln, mode="tuned")
+            if not mn and not mt:
+                continue
+            labels.append(ln)
+            d_norm.append((mn or {}).get("delta_generalization") or 0.0)
+            d_tuned.append((mt or {}).get("delta_generalization") or 0.0)
+        if not labels:
+            logger.info("[Plotter] G22 — deltas normal/tuned absents (lancer holdout 2 modes) — skip")
+            return
+
+        x = np.arange(len(labels)); width = 0.35
+        fig, ax = plt.subplots(figsize=FIGSIZE["single"])
+        ax.bar(x - width/2, d_norm,  width, label="delta NORMAL", color="#4C72B0", edgecolor="white")
+        ax.bar(x + width/2, d_tuned, width, label="delta TUNED",  color="#DD8452", edgecolor="white")
+        for i, (dn, dt) in enumerate(zip(d_norm, d_tuned)):
+            verdict = "AIDE" if dt > dn + 0.01 else ("NUIT" if dt < dn - 0.05 else "≈")
+            ax.annotate(verdict, xy=(i, max(dn, dt) + 0.01), ha="center", fontsize=8,
+                        color="#55A868" if verdict == "AIDE" else ("#C44E52" if verdict == "NUIT" else "gray"))
+        ax.axhline(0, color="gray", lw=0.8)
+        ax.set_xticks(x); ax.set_xticklabels(labels)
+        ax.set_ylabel("Delta (dblp − source)")
+        ax.set_title(f"G22 — Généralisation : tuning AIDE ou NUIT ?\n{self.model_name}")
+        ax.legend(fontsize=8)
+        self._save_fig(fig, self._get_plot_path(None, "G22_delta_normal_vs_tuned.png"))
 
 
     # ==========================================================================

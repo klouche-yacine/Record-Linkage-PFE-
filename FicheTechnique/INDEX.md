@@ -1,7 +1,7 @@
 # FicheTechnique — Index
 
 > Projet : PFE Master 2 Record Linkage · Yacine Nobicho · Université d'Oran 1
-> 27 fichiers FINAL · Config v4 · 2026-05-23
+> 28 fichiers FINAL · Config v4 · MàJ 2026-06-04 (threshold per-loss · ci_status · build_comparison · 25 skills audit)
 
 ---
 
@@ -25,9 +25,10 @@
 | [DATASET.md](core/DATASET.md) | `core/dataset.py` | Split records, pairs, DataLoaders, ROBUST-C mapping_level |
 | [LOSSES.md](core/LOSSES.md) | `core/losses.py` | BCE, Focal, Contrastive, Triplet Loss |
 | [TRAINER.md](core/TRAINER.md) | `core/trainer.py` | Chef d'orchestre, 4 losses, holdout multi-source, P16b |
-| [EVALUATOR.md](core/EVALUATOR.md) | `core/evaluator.py` | ~30 métriques, threshold per-modèle [v4], ROBUST-A CI |
-| [TRACKER.md](core/TRACKER.md) | `core/tracker.py` | MLflow parent/child, LoggedModel, Tracing, logs |
+| [EVALUATOR.md](core/EVALUATOR.md) | `core/evaluator.py` | ~34 métriques, threshold PER-LOSS [v5], ci_status, drift C8, ROBUST-A CI |
+| [TRACKER.md](core/TRACKER.md) | `core/tracker.py` | MLflow parent/child, hyperparams filtrés [v1.7], bloc JSON, comparison_master auto |
 | [TUNER.md](core/TUNER.md) | `core/tuner.py` | Optuna TPE, 3 stratégies, tuning_best per-stratégie |
+| [BUILD_COMPARISON.md](core/BUILD_COMPARISON.md) | `core/build_comparison.py` | **[nouveau]** Génère comparison_master.md (ranking+CI, normal vs tuned, K-fold, holdout) |
 
 ---
 
@@ -77,21 +78,16 @@
 seed = 42                              # partout
 composite = 0.40×AUC + 0.40×F1 + 0.20×Recall  # jamais modifié
 PAD_IDX=0  UNK_IDX=1  BOS_IDX=2  EOS_IDX=3    # ordre FIXE
-threshold fallback global = 0.8        # metric.threshold YAML
+threshold PER-LOSS ∈ [0.70, 0.95]      # config.get_threshold(model, loss)
 ```
 
-## Thresholds per-modèle v4 (source de vérité : CLAUDE.md §2 P6)
+## Thresholds PER-LOSS × PER-DATASET v5 (source de vérité : CLAUDE.md §2 P6)
 
-| Modèle | Restaurants | Amazon |
-|--------|------------|--------|
-| tfidf | 0.80 | 0.75 |
-| char_cnn | 0.70 | 0.70 |
-| ngram_cnn | 0.75 | 0.70 |
-| char_lstm | 0.85 | 0.65 |
-| ngram_lstm | 0.85 | 0.75 |
-| char_bilstm | 0.85 | 0.70 |
-| ngram_bilstm | 0.75 | 0.75 |
-| ngram_rnn | 0.80 | 0.75 |
-| rnn_attention | 0.85 | 0.70 |
-| char_transformer | 0.85 | 0.75 |
-| char_phonetic | 0.70 | 0.75 |
+`config.get_threshold(model, loss)` résout `threshold_{loss}` → `threshold` per-modèle → global → défaut per-loss, clampé **[0.70, 0.95]**. 88 valeurs (11×4×2) à calibrer depuis `best_threshold_info` (C8 data-driven, drift>0.05 → réaligner). Valeurs proposées : `plan/threshold_perloss_proposed.md`. Tant qu'absent du YAML : fallback per-modèle (rétro-compatible).
+
+## Audit des résultats — 25 skills + comparison_master.md
+
+- **Méthode** : `plan/plan_action_audit.md` (14 critères · 4 méthodes : NORMAL/TUNED/HOLDOUT-NORMAL/HOLDOUT-TUNED).
+- **Vue d'ensemble** : `results/{device}/comparison_master.md` (auto). **Lire en premier.**
+- **Skills** : `audit-{normal,tuned,holdout-normal,holdout-tuned}-*` + `audit-model-complet` + `test-direct-ab`.
+- **Fiches d'analyse** : `resultats/{model}.md` (supprimées 2026-06-04, à refaire avec les nouvelles skills).

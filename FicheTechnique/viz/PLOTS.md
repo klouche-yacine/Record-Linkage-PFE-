@@ -1,6 +1,6 @@
 # Fiche Technique — plots.py
 
-> Chemin : `viz/plots.py` · Rôle : génère 15 graphiques diagnostic (G01-G15) en lisant `results/` · Statut : ✅ FINAL v1.0 (12/12 tests)
+> Chemin : `viz/plots.py` · Rôle : génère 15 graphiques diagnostic (G01-G15) + 5 graphs holdout (G18-G22) en lisant `results/` · Statut : ✅ FINAL v1.1 (12/12 tests)
 
 ## 1. Rôle
 
@@ -19,7 +19,7 @@
 
 **`plot_all()`** — appelé par `main.py` après tous les runs :
 1. `plot_per_loss()` pour chaque loss de `config.get_enabled_losses()`.
-2. Puis les 4 graphiques agrégés : `4losses_comparison`, `convergence_speed`, `dataset_stats`, `delta_generalization`, sous même contrôle `_skip_if_disabled()`.
+2. Puis les graphiques agrégés : `4losses_comparison`, `convergence_speed`, `dataset_stats`, `delta_generalization`, **+ 5 graphs HOLDOUT G18-G22** (`metric_degradation`, `score_shift`, `threshold_transfer`, `delta_by_source_loss`, `delta_normal_vs_tuned`), sous même contrôle `_skip_if_disabled()`. Les G18-G22 s'auto-skippent si `not is_holdout()` ou données source/dblp absentes.
 
 Chaque méthode `plot_*` : charge sa source (`_load_log` / `_load_predictions` / `_load_metrics`), guard fichier absent → return, construit `fig, ax = plt.subplots()`, trace, puis `_save_fig()` (DPI 150, `bbox_inches=tight`, `plt.close()`).
 
@@ -45,6 +45,16 @@ Chaque méthode `plot_*` : charge sa source (`_load_log` / `_load_predictions` /
 | G14 | `lr_curve.png` | log + config | warmup linéaire + cosine reconstruit |
 | G15 | `gap_evolution.png` | log | gap composite par epoch |
 
+**Les 5 graphs HOLDOUT (G18-G22) — dblp_acm uniquement (`is_holdout()`), MIT L2 généralisation :**
+
+| ID | Fichier | Source | Contenu |
+|----|---------|--------|---------|
+| G18 | `G18_metric_degradation.png` | metrics source + dblp | barres composite/AUC/F1/R/P : source vs dblp (où ça chute) |
+| G19 | `G19_score_shift.png` | predictions source + dblp | distribution scores match/non-match : source vs dblp (collapse cross-domain) |
+| G20 | `G20_threshold_transfer.png` | predictions + metrics dblp | F1 vs threshold sur dblp + seuil source vs seuil optimal dblp (drift C8 cross-domain) |
+| G21 | `G21_delta_by_source_loss.png` | metrics dblp | delta par source (amazon/restaurants) × loss (quelle source/loss généralise) |
+| G22 | `G22_delta_normal_vs_tuned.png` | metrics dblp normal + tuned | delta_normal vs delta_tuned (le tuning AIDE/NUIT la généralisation) |
+
 **Autres éléments :** `PlotterError`, constantes globales `LOSS_COLORS`, `CONVERGENCE_COLORS`, `STATUS_COLORS`, `FIGSIZE` ; helpers `_load_log` (JSON Lines `.jsonl` prioritaire sur `.log`), `_load_predictions`, `_load_metrics`, `_get_plot_path`, `_save_fig`, `_style_setup`, `_skip_if_disabled`, `_get_target_composite`.
 
 ## 5. Points d'attention / pièges
@@ -62,7 +72,7 @@ Chaque méthode `plot_*` : charge sa source (`_load_log` / `_load_predictions` /
 ## 6. MIT mapping
 
 - **MIT L1** : Overfitting gap (G01, G15), Empirical Loss (G01), convergence composite (G02), AUC/ROC (G03), courbe PR (G04), Confusion Matrix (G05), Score Distribution (G06), calibration threshold 0.8 (G07), comparaison expérimentale des losses (G08), confidence FP/FN (G11), distribution des données (G12).
-- **MIT L2** : convergence speed fast/normal/slow (G09), Active Learning — near misses [0.75,0.85] (G10), généralisation cross-domain delta (G13), LR Warmup + CosineAnnealingWarmRestarts (G14), évolution du gap d'overfit (G15).
+- **MIT L2** : convergence speed fast/normal/slow (G09), Active Learning — near misses [0.75,0.85] (G10), généralisation cross-domain delta (G13), LR Warmup + CosineAnnealingWarmRestarts (G14), évolution du gap d'overfit (G15), **généralisation holdout (G18 dégradation par métrique · G19 distribution shift · G20 transfert de seuil · G21 delta source×loss · G22 tuning normal vs tuned)**.
 
 ## 7. Tests
 

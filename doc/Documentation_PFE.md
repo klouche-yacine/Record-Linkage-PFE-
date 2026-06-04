@@ -4,7 +4,7 @@
 > **Encadrant :** —
 > **Institution :** Université d'Oran 1 Ahmed Ben Bella — Master 2 Informatique
 > **Année :** 2025–2026
-> **Version :** v2.1 · 2026-05-18 — YAML V3 (cleaning par dataset + tuning_search_space), threshold par modèle
+> **Version :** v2.2 · 2026-06-04 — threshold PER-LOSS [0.70-0.95] (config.get_threshold) · ci_status · comparison_master.md auto · 25 skills audit (14 critères · 4 méthodes)
 
 ---
 
@@ -244,7 +244,7 @@ Phase E — Commit    : git commit + mise à jour CLAUDE.md
 ┌─────────────────────────────────────────────────────────────────┐
 │                         YAML (config/)                          │
 │     restaurants.yaml · amazon_google.yaml · dblp_acm.yaml      │
-│        threshold par modèle · seed=42 · device=cpu            │
+│     threshold per-loss [0.70-0.95] · seed=42 · device=cpu     │
 └────────────────────────────┬────────────────────────────────────┘
                              │ Config (core/config.py)
                              │ (seul fichier qui lit les YAML)
@@ -883,8 +883,9 @@ Pondération justifiée :
   F1     → équilibre précision et recall (critique pour jury)
   Recall → favorise la détection des matches (penalty faux-négatifs)
 
-Seuil  : threshold par modèle (models.{model}.training.threshold) — lu YAML, jamais en dur
-         restaurants 0.80 · amazon 0.75 · dblp 0.75 (char_transformer monte à 0.85)
+Seuil  : threshold PER-LOSS × PER-DATASET (config.get_threshold(model, loss)) — borné [0.70, 0.95]
+         threshold_{loss} → threshold per-modèle → metric.threshold → défaut per-loss. Jamais en dur.
+         BCE/focal hauts (~0.78-0.85) · contrastive/triplet bas (~0.70-0.75). Drift C8 auto (c8_needed).
          holdout : evaluator applique le threshold de la SOURCE (threshold_override)
 ```
 
@@ -1270,7 +1271,7 @@ Project_PFE/
 [R01] ZÉRO valeur en dur → tout depuis config.get() YAML
 [R02] ZÉRO data leakage → split RECORDS avant build_pairs()
 [R03] ZÉRO duplication → core/trainer.py = chef d'orchestre unique
-[R04] threshold = 0.8 → JAMAIS modifié, lu YAML uniquement
+[R04] threshold PER-LOSS borné [0.70, 0.95] → config.get_threshold(model, loss), lu YAML, jamais en dur
 [R05] seed = 42 → partout (torch, numpy, random, DataLoader, StratifiedShuffleSplit)
 [R06] composite = 0.40×AUC + 0.40×F1 + 0.20×Recall → pondération immuable
 [R07] encode() → TOUJOURS retourner F.normalize(emb, p=2, dim=1)

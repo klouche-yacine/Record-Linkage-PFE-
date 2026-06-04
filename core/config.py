@@ -63,6 +63,21 @@ LOSS_TO_TUNING_KEY = {
     "triplet":     "triplet",
 }
 
+# P6 — Threshold PER-LOSS × PER-DATASET, plage [0.70, 0.95] (CLAUDE.md).
+# Bornes dures : toute valeur YAML hors plage est refusée par _validate().
+THRESHOLD_MIN = 0.70
+THRESHOLD_MAX = 0.95
+
+# Défauts per-loss si threshold_{loss} absent du YAML.
+# BCE/focal → scores calibrés (seuil haut) · contrastive/triplet → scores
+# comprimés (seuil bas). Utilisés seulement en dernier recours (fallback final).
+THRESHOLD_DEFAULTS_BY_LOSS = {
+    "bce":         0.80,
+    "focal":       0.78,
+    "contrastive": 0.72,
+    "triplet":     0.72,
+}
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SÉLECTION DEVICE — helper PARTAGÉ (main.py + tous les models/*.py)
@@ -249,6 +264,28 @@ class Config:
                 yaml_file=str(self._yaml_path),
                 hint="Valeurs typiques : 0.75, 0.80, 0.85"
             )
+
+        # P6 — Validation thresholds PER-LOSS [0.70, 0.95] (CLAUDE.md)
+        # Tout threshold (per-modèle ou threshold_{loss}) doit être dans la plage.
+        for m_name, m_cfg in models.items():
+            training = m_cfg.get("training", {})
+            for key, val in training.items():
+                if key != "threshold" and not key.startswith("threshold_"):
+                    continue
+                if val is None:
+                    continue
+                if not isinstance(val, (int, float)):
+                    raise ConfigError(
+                        f"models.{m_name}.training.{key} = {val!r} → doit être un nombre",
+                        yaml_file=str(self._yaml_path),
+                        hint="threshold per-loss : nombre dans [0.70, 0.95]"
+                    )
+                if not (THRESHOLD_MIN <= float(val) <= THRESHOLD_MAX):
+                    raise ConfigError(
+                        f"models.{m_name}.training.{key} = {val} hors plage [0.70, 0.95]",
+                        yaml_file=str(self._yaml_path),
+                        hint="P6 CLAUDE.md : threshold per-loss obligatoirement dans [0.70, 0.95]"
+                    )
 
     def _resolve_dot(self, data: dict, key: str, default: Any = None) -> Any:
         """
@@ -468,6 +505,56 @@ class Config:
 
         # Fallback → get_training sans loss (évite boucle infinie)
         return self.get_training(model_name, key, default=default)
+
+    def get_threshold(self, model_name: str, loss: Optional[str] = None) -> float:
+        """
+        P6 — Threshold PER-LOSS × PER-DATASET, plage [0.70, 0.95].
+
+        Hiérarchie de résolution :
+          1. models.{model}.training.threshold_{loss}   ← per-loss (nouveau système)
+          2. models.{model}.training.threshold          ← per-modèle (rétro-compat)
+          3. metric.threshold                            ← global YAML
+          4. THRESHOLD_DEFAULTS_BY_LOSS[loss]            ← défaut per-loss
+          5. 0.80                                        ← fallback absolu
+
+        La valeur retournée est garantie dans [0.70, 0.95] (clampée + warning si
+        désalignement YAML — la validation dure est faite par _validate()).
+
+        MIT L1 — Calibration : chaque loss a sa distribution de scores propre
+        (BCE/focal calibrés ~0.78-0.85, contrastive/triplet comprimés ~0.70-0.75).
+
+        Parameters
+        ----------
+        model_name : str  Nom du modèle (ex: "char_lstm")
+        loss       : str  "bce"|"focal"|"contrastive"|"triplet" — None → per-modèle
+        """
+        models = self._cfg.get("models", {})
+        training = models.get(model_name, {}).get("training", {})
+
+        val = None
+        # Niveau 1 — threshold_{loss}
+        if loss is not None:
+            val = training.get(f"threshold_{loss}")
+        # Niveau 2 — threshold per-modèle
+        if val is None:
+            val = training.get("threshold")
+        # Niveau 3 — global
+        if val is None:
+            val = self._cfg.get("metric", {}).get("threshold")
+        # Niveau 4 — défaut per-loss
+        if val is None and loss is not None:
+            val = THRESHOLD_DEFAULTS_BY_LOSS.get(loss)
+        # Niveau 5 — fallback absolu
+        if val is None:
+            val = 0.80
+
+        val = float(val)
+        # Clamp défensif (la validation dure est dans _validate())
+        if val < THRESHOLD_MIN:
+            val = THRESHOLD_MIN
+        elif val > THRESHOLD_MAX:
+            val = THRESHOLD_MAX
+        return val
 
     # ──────────────────────────────────────────────────────────────────────────
     # CHEMINS RÉSULTATS
