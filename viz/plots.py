@@ -851,7 +851,10 @@ class Plotter:
         MIT L2 — Généralisation cross-domain amazon→dblp_acm
         Uniquement si delta_generalization présent dans metrics
         """
-        losses  = self.config.get_enabled_losses()
+        # Holdout : losses.enabled=[] dans dblp_acm.yaml → fallback 4 losses
+        # (même pattern que G21 plot_delta_by_source_loss). La boucle skippe
+        # ensuite toute loss sans metrics.json / sans delta_generalization.
+        losses  = self.config.get_enabled_losses() or ["bce", "focal", "contrastive", "triplet"]
         has_delta = False
 
         fig, ax = plt.subplots(figsize=FIGSIZE["single"])

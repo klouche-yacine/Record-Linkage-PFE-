@@ -425,17 +425,24 @@ class Trainer:
         self.tracker.save_run_report(all_results)
         self.tracker.end_parent_run()
 
-        # ── Graphiques agrégés : G08, G09, G12, G13 ───────────────────────────
+        # ── Graphiques agrégés : G08, G09, G12, G13 + holdout G18-G22 ─────────
         # C11 — après end_parent_run() pour que tous les fichiers soient fermés
         try:
             from viz.plots import Plotter
             plotter = Plotter(self.config, self.model_name, self.mode)
-            # Agrégés uniquement — per-loss déjà fait dans _run_one_loss()
+            # Agrégés uniquement — per-loss déjà fait dans _run_one_loss().
+            # Les G18-G22 holdout s'auto-skippent hors holdout (guard is_holdout).
             agg_plots = [
                 ("4losses_comparison",   plotter.plot_4losses_comparison),
                 ("convergence_speed",    plotter.plot_convergence_speed),
                 ("dataset_stats",        plotter.plot_dataset_stats),
                 ("delta_generalization", plotter.plot_delta_generalization),
+                # Graphs HOLDOUT (G18-G22) — dblp_acm uniquement (guard is_holdout)
+                ("metric_degradation",    plotter.plot_metric_degradation),    # G18
+                ("score_shift",           plotter.plot_score_shift),           # G19
+                ("threshold_transfer",    plotter.plot_threshold_transfer),    # G20
+                ("delta_by_source_loss",  plotter.plot_delta_by_source_loss),  # G21
+                ("delta_normal_vs_tuned", plotter.plot_delta_normal_vs_tuned), # G22
             ]
             for key, fn in agg_plots:
                 try:
