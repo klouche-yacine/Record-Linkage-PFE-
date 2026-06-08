@@ -444,6 +444,43 @@ class SiameseBase(nn.Module, ABC):
 
 
     # ==========================================================================
+    #  hnm_loss — Hard Negative Mining [MIT L2]
+    #  [AUDIT 2026-06] Remonté dans SiameseBase : était dupliqué et limité à
+    #  rnn_attention/char_transformer alors que le trainer ne l'appelait jamais
+    #  (code mort). Générique (n'utilise que encode()) → tous les encodeurs
+    #  neuronaux non-text peuvent l'utiliser (ngram_lstm, char_bilstm, etc.).
+    # ==========================================================================
+
+    def hnm_loss(self, ids: torch.Tensor, mask: torch.Tensor,
+                 labels: torch.Tensor, margin: float = 0.3) -> torch.Tensor:
+        """
+        Hard Negative Mining — triplet avec le négatif le PLUS difficile.
+
+        MIT L2 — HNM : pour chaque ancre, hard positive (le + loin) + hard negative
+        (le + proche) → triplet le + informatif → fight le collapse des triplets faciles.
+        L = max(0, d(anchor, hard_pos) − d(anchor, hard_neg) + margin), d = 1 − cosine.
+        Appelée par trainer comme régulariseur additionnel (R02 — hors forward()).
+        Retourne 0 (avec gradient) si aucun triplet valide dans le batch.
+        """
+        labels = labels.view(-1)                   # [B,1] → [B] (sinon pos_mask devient 2-D)
+        embs = self.encode(ids, mask)              # [batch, hidden] L2-normalisé
+        dist = 1.0 - torch.mm(embs, embs.t())      # distance cosine (L2-norm → dot=cosine)
+        losses = []
+        for i in range(labels.size(0)):
+            pos_mask = (labels == labels[i]).clone()
+            pos_mask[i] = False
+            neg_mask = labels != labels[i]
+            if pos_mask.sum() == 0 or neg_mask.sum() == 0:
+                continue
+            d_pos = dist[i][pos_mask].max()        # hard positive (le + loin)
+            d_neg = dist[i][neg_mask].min()        # hard negative (le + proche)
+            losses.append(torch.relu(d_pos - d_neg + margin))
+        if not losses:
+            return torch.tensor(0.0, device=embs.device, requires_grad=True)
+        return torch.stack(losses).mean()
+
+
+    # ==========================================================================
     #  __repr__
     # ==========================================================================
 

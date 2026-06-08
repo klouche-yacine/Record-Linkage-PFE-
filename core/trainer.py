@@ -213,6 +213,17 @@ class Trainer:
         # [C-fix B4] clé YAML correcte : "gradient_accumulation" (pas "grad_accum")
         self.grad_accum = config.get_training(model_name, "gradient_accumulation", default=1) or 1
 
+        # MIT L2 — Hard Negative Mining (modèles lourds : rnn_attention, char_transformer).
+        # [AUDIT 2026-06] hnm_loss() était du CODE MORT (jamais appelé par le trainer) → câblé
+        # dans _train_epoch comme régulariseur métrique sur contrastive/triplet.
+        # Flag per-modèle (models.{m}.training.hard_negative_mining) OU global (losses.triplet).
+        self.use_hnm = bool(
+            config.get_training(model_name, "hard_negative_mining", default=False)
+            or config.get("losses", "triplet.hard_negative_mining", default=False)
+        )
+        self.mining_start_epoch = config.get_training(model_name, "mining_start_epoch", default=0) or 0
+        self.hnm_weight = config.get_training(model_name, "hnm_weight", default=0.5) or 0.5
+
         # holdout dblp_acm
         self.is_holdout = config.is_holdout()
 
@@ -1247,6 +1258,18 @@ class Trainer:
             else:
                 raise TrainerError(f"Loss inconnue : {loss_name}")
 
+            # MIT L2 — Hard Negative Mining : régulariseur métrique additionnel pour les modèles
+            # lourds implémentant hnm_loss() (rnn_attention, char_transformer). Actif sur les losses
+            # metric-learning (contrastive/triplet) après mining_start_epoch. Fight collapse via le
+            # négatif le plus dur intra-batch. hnm_loss() retourne 0 (avec grad) si batch invalide.
+            if (self.use_hnm and loss_name in ("contrastive", "triplet")
+                    and epoch >= self.mining_start_epoch
+                    and self.vocab_type != "text"
+                    and hasattr(model, "hnm_loss")):
+                # labels.view(-1) : le batch fournit [B,1] → hnm_loss attend [B] (sinon pos_mask 2-D)
+                hnm = model.hnm_loss(ids_a, mask_a, labels.view(-1))
+                loss = loss + self.hnm_weight * hnm
+
             # MIT L1 — nan_guard : skip batch si loss=NaN/Inf (lu depuis YAML training.nan_guard)
             # continue (pas break) : saute CE batch et continue l'epoch
             # optimizer.zero_grad() obligatoire → évite accumulation gradients corrompus
@@ -1634,9 +1657,13 @@ class Trainer:
             dropout_val = hyperparams.get("dropout", 0.3)
             wd_val      = hyperparams.get("weight_decay", 1e-5)
 
-            # Dual TF-IDF ?
-            dual = self.config.get("preprocessor", "tfidf_use_dual", default=False)
-            dual_str = "oui (char_wb + word)" if dual else "non"
+            # Dual TF-IDF ? — flag PROPRE au modèle tfidf uniquement (les neuronaux
+            # n'utilisent aucun vectorizer TF-IDF → affichage honnête par modèle).
+            if self.model_name == "tfidf":
+                dual = self.config.get("preprocessor", "tfidf_use_dual", default=False)
+                dual_str = "oui (char_wb + word)" if dual else "non"
+            else:
+                dual_str = "n/a (tfidf seul)"
 
             # HNM actif ?
             hnm_active = self.config.get("losses", f"triplet.hard_negative_mining", default=False)
