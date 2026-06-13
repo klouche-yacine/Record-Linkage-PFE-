@@ -78,7 +78,9 @@ champion_par_dataset:
 tuning:
   disponible: [amazon_google, restaurants]
   manquant: [dblp_holdout]
-  optuna_trials: {bce_focal: 22, contrastive: 30, triplet: 20}
+  optuna_trials:
+    amazon_google: {bce_focal: 22, contrastive: 30, triplet: 20}
+    restaurants:   {bce_focal: 32, contrastive: 48, triplet: 34}
   tpe_actif: true              # tous ≥ 8 trials
 runs_disponibles:
   restaurants: {normal: true, tuned: true, cv: true}
@@ -97,6 +99,29 @@ date_audit: 2026-06-12
 > **Comment lire cette fiche** : §1 = ce que le modèle *apprend* (dynamique train/val) · §2 = résultats *réels*
 > sur test (les 4 losses) · §3 = sont-ils *robustes* (CI + K-fold) · §4 = seuil objectif · §5 = le *tuning*
 > aide-t-il (Optuna + fANOVA + logs console) · §6 = *généralise*-t-il (holdout) · §7 = actions · §8 = décision.
+
+---
+
+## §1.0 — ARCHITECTURE PAS-À-PAS (comment une paire traverse le modèle)
+
+> Trace du forward réel (`models/tfidf.py` `_ResidualMLP` + `encode()` → `forward()` overridé). tfidf est la
+> **seule baseline non-neuronale** : pas d'`nn.Embedding`, mais un `TfidfVectorizer` sklearn (`needs_fit=True`,
+> ajusté sur `df_train` uniquement). La colonne **pourquoi** est ancrée sur une preuve de CET audit.
+
+| # | Étape (code) | Transformation des dimensions | Pourquoi (preuve audit) |
+|---|--------------|-------------------------------|--------------------------|
+| 1 | **clean** `_clean_text` | `"Art's Deli"` → `"art's deli"` | NFC + lowercase ; restaurants `normalize_phone`, amazon `strip_html` |
+| 2 | **TF-IDF** `TfidfVectorizer.transform` | `"art's deli"` → vecteur sparse `[batch, vocab]` | **pas de tokens appris** : pondération lexicale directe. Amazon = `dual` (char_wb **+** word concaténés) → capte le recouvrement de caractères |
+| 3 | **MLP résiduel (lazy)** `_ResidualMLP` | `[batch, vocab]` → `[batch, 256]` | construit **après** le 1ᵉʳ batch (vocab inconnu avant fit). main: Linear(vocab→512)→BN→ReLU→drop→Linear(512→256)→LayerNorm→Linear(256→256) **+ skip** Linear(vocab→256) |
+| 4 | **résidu** `main(x)+skip(x)` | `[batch, 256]` | skip connection (MIT L1 deep MLP) : préserve le signal lexical brut |
+| 5 | **F.normalize** `p=2, dim=1` [R01] | `[batch, 256]` sur l'hypersphère | metric learning angulaire |
+| 6 | **forward Siamese OVERRIDÉ** [R02] | `encode(A),encode(B)`→ `sigmoid(temperature × cosine)` | **score = `sigmoid(t·cosine)`**, `temperature` ∈ [0.1, 5.0] **apprise** (t=5 permissif, t=2 sélectif) |
+
+**Pourquoi TF-IDF domine transformer/attention sur amazon (preuve §0).** La tâche est **lexicale** : matcher
+`katsu`↔`katsu` = recouvrement de caractères. `char_wb` capte ce signal **directement**, sans pré-entraînement,
+là où un transformer part de `nn.Embedding` aléatoire. Sur ~4500 records, faible variance > profondeur brute →
+tfidf finit **#2/11 sur les deux datasets**. La **temperature apprise** remplace une couche profonde : elle calibre
+seule la pente de décision (sigmoid) → c'est tout l'avantage de la baseline à coût minimal.
 
 ---
 
@@ -374,8 +399,8 @@ bce/triplet n'y arrivent qu'en **écrasant le recall** (0.71-0.74 amazon). → c
 
 ## §5 — LE TUNING AIDE-T-IL ? (Optuna TPE · fANOVA · logs console embarqués)
 
-> Tuned disponible : **amazon_google uniquement** (restaurants + dblp à venir). 3 études Optuna : `bce_focal`
-> (bce+focal partagent UNE étude), `contrastive`, `triplet`. TPE actif (tous ≥ 8 trials).
+> Tuned disponible : **amazon_google ET restaurants** (dblp holdout-tuned à venir). 3 études Optuna par dataset :
+> `bce_focal` (bce+focal partagent UNE étude), `contrastive`, `triplet`. TPE actif partout (tous ≥ 8 trials).
 
 ### Bilan : le tuning sur tfidf est **NEUTRE à AMBIVALENT**
 
@@ -438,11 +463,63 @@ l'étude partagée**. C'est la preuve la plus solide de la fiche que `bce_focal`
 
 *(Logs complets — train/val par epoch + QUOI AMÉLIORER — visibles dans le dashboard, onglet Détail → Amazon tuned.)*
 
+### Restaurants tuned — le tuning **répare contrastive** et **casse focal** (même pattern qu'amazon)
+
+> 3 études Optuna sur restaurants (test 38 paires). **Particularité micro-test** : presque tous les trials atteignent
+> `composite=1.0000` (1 paire = 2.6 % → plafond saturé) → le composite val ne discrimine plus les trials, mais le
+> **best_params choisi** (seuil, marge, lr) a un effet **réel** mesuré sur le test (§2 tuned restaurants).
+
+| Étude | Trials | Best trial (val) | Test normal → tuned | Verdict | Pourquoi (fANOVA) |
+|-------|--------|------------------|---------------------|---------|-------------------|
+| **bce_focal** | 32 | #1 = 1.0000 (gap −0.003) | bce +0.028 · **focal −0.142** 🔴 | **AMBIVALENT** | best bce-flavored (`pos_weight 1.91`, `label_smoothing 0.081`) appliqué à focal → recall s'effondre 0.938→**0.625** |
+| **contrastive** | 48 | #11 = 1.0000 (gap −0.008) | **+0.101** ✓ | **AIDE (répare)** | `margin 83 %` domine → TPE trouve `margin 2.39 + threshold 0.779` → corrige le mis-seuil normal (prec 0.615→1.000) |
+| **triplet** | 34 | #0 = 1.0000 | +0.012 (non signif.) | **NEUTRE** | `lr 67 %` domine ; triplet était déjà champion normal → gain marginal |
+
+**Insight restaurants.** Le tuning produit ici le **même clivage qu'amazon** : il **répare** la loss mal-seuillée
+(contrastive : le TPE remonte le seuil 0.70→0.779 et la marge à 2.39 → prec 0.615→1.000, +0.101) **et casse focal**
+(−0.142, le pire dégât de la fiche) **par la même cause** — l'étude `bce_focal` partagée impose un best *bce-flavored*
+à focal. La preuve est désormais **doublée sur 2 datasets indépendants** → l'action §7 (scinder `bce_focal`) est
+confirmée. contrastive sort donc gagnant **deux fois** : champion robuste K-fold (§3) **et** seule loss que le tuning
+améliore franchement sur restaurants.
+
+### 📜 Logs Optuna console — restaurants `bce_focal` (32 trials · 1 h 00)
+
+```
+🏆 BEST TRIAL — #1   composite=1.0000  auc=1.0000  f1=1.0000  prec=1.0000  rec=1.0000  acc=1.0000  gap=-0.0025 ✅
+🔧 BEST : lr=2.66e-4  batch=32  wd=1.12e-4  warmup=8  scheduler=plateau  threshold=0.764
+         focal_alpha=0.688  focal_gamma=1.416  pos_weight=1.912  label_smoothing=0.0807
+📊 TOP 5 : #1 1.0000(lr0.00027) · #2 1.0000(lr0.00025) · #11 1.0000(lr0.00028) · #12 1.0000(lr0.00025) · #14 1.0000(lr0.00017)
+📉 PIRE : #4 = 0.8911
+💡 fANOVA : lr 21% │ label_smoothing 15% │ focal_gamma 15% │ batch_size 15% │ (reste réparti)
+```
+
+### 📜 Logs Optuna console — restaurants `contrastive` (48 trials · 0 h 40)
+
+```
+🏆 BEST TRIAL — #11   composite=1.0000  auc=1.0000  f1=1.0000  prec=1.0000  rec=1.0000  acc=1.0000  gap=-0.0083 ✅
+🔧 BEST : lr=4.60e-4  batch=32  wd=3.04e-4  warmup=3  scheduler=cosine  threshold=0.779  margin=2.394
+📊 TOP 5 : #11 1.0000(lr0.00046) · #13 1.0000(lr0.00034) · #16 1.0000(lr0.00026) · #19 1.0000(lr0.00012) · #20 1.0000(lr0.00017)
+📉 PIRE : #10 = 0.6970
+💡 fANOVA : margin 83% │ threshold 8% │ lr 3% │ scheduler 1% │ warmup 1% │ batch_size 1%
+```
+
+### 📜 Logs Optuna console — restaurants `triplet` (34 trials · 0 h 31)
+
+```
+🏆 BEST TRIAL — #0   composite=1.0000  auc=1.0000  f1=1.0000  prec=1.0000  rec=1.0000  acc=1.0000  gap=-0.2080 ✅
+🔧 BEST : lr=5.61e-4  batch=8  wd=2.05e-5  warmup=5  scheduler=plateau  threshold=0.810  margin=1.445  HNM=False  mining_start=13
+📊 TOP 5 : #0 1.0000(lr0.00056) · #1 1.0000(lr0.00027) · #7 1.0000(lr0.00011) · #8 1.0000(lr0.00099) · #11 1.0000(lr0.00027)
+📉 PIRE : #4 = 0.9289
+💡 fANOVA : lr 67% │ warmup_epochs 9% │ weight_decay 6% │ margin 6% │ batch_size 3%
+```
+
+*(Logs complets — train/val par epoch + QUOI AMÉLIORER — visibles dans le dashboard, onglet Détail → Restaurants tuned.)*
+
 ---
 
 ## §6 — GÉNÉRALISATION CROSS-DOMAIN (holdout DBLP — **2 SOURCES**)
 
-> **DBLP-ACM est un holdout évalué depuis 2 sources distinctes** (CLAUDE.md §5). Chaque source **ré-encode DBLP avec
+> **DBLP-ACM est un holdout évalué depuis 2 sources distinctes** (cf. §5 — protocole datasets). Chaque source **ré-encode DBLP avec
 > SON propre vocabulaire et SES poids** → **2 deltas indépendants** par loss. C'est une double preuve de généralisation :
 > le même DBLP est jugé une fois par le vocab Amazon, une fois par le vocab Restaurants. `delta = composite(dblp via
 > vocab source) − composite(source sur son propre test)`. Tout est dans `run_report.json` (`delta_generalization` =
