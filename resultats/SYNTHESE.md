@@ -167,3 +167,53 @@ substituent l'un à l'autre. Deuxièmement, le **feature engineering** ne paie q
 domaine** — le phonétique sauve les noms et bruite les produits. Troisièmement, le **tuning n'aide que
 correctement budgété** : en deçà de huit essais, il redevient une recherche aléatoire et peut nuire. Le
 champion polyvalent est `ngram_cnn`, la baseline imbattable de simplicité est `tfidf`.
+
+---
+
+## 7. Du modèle entraîné à l'usage : test en direct et active learning
+
+Les chiffres précédents décrivent des modèles figés sur disque. Pour les rendre **manipulables**, une
+interface de démonstration charge les poids déjà entraînés (`model.pt`) et les fait fonctionner en
+**inférence pure** : on ne réentraîne rien, on évalue une paire d'enregistrements à la volée. Deux
+garanties la rendent solide. D'abord, le **déterminisme** : le modèle est mis en mode évaluation, ce qui
+coupe le dropout (seule couche stochastique) — la même paire donne donc **toujours exactement le même
+score**, sur n'importe quelle machine. Ensuite, l'**isolation** : l'interface lit les 44 runs sans en
+modifier un octet.
+
+**Comment une paire devient une décision — la décomposition géométrique.** Chaque enregistrement est
+projeté par l'encodeur en un **vecteur L2-normalisé** vivant sur une **hypersphère unité** (MIT L2,
+metric learning). La similarité de deux enregistrements est alors le **cosinus de l'angle** entre leurs
+deux vecteurs, dans `[-1, +1]` : `+1` pour une même direction (même entité), `0` pour des directions sans
+rapport. On retient le cosinus plutôt qu'une distance euclidienne précisément parce que la normalisation
+efface la longueur — **seule la direction porte le sens**, et un nom court peut alors pointer comme un nom
+long vers la même entité. Ce cosinus devient un score `[0,1]` par une transformation explicite :
+`(cosinus + 1)/2` pour la plupart des modèles, ou `sigmoid(température × cosinus)` pour `tfidf` et
+`char_cnn`, où la **température apprise** durcit la frontière de décision (calibration, MIT L1). Le seuil
+**per-loss** tranche enfin entre MATCH et NON-MATCH. L'intérêt pédagogique est que rien n'est opaque : on
+montre la chaîne complète `cosinus → score → seuil → verdict`, accompagnée d'une **explicabilité de
+surface** (Jaccard des n-grammes, Jaro-Winkler, distance d'édition, proximité phonétique) qui dit, en
+mots, *pourquoi* deux chaînes se ressemblent.
+
+**Un garde-fou pour rester honnête sur le périmètre.** Le modèle compare des **entités** — des
+enregistrements multi-champs (nom, adresse, téléphone…) — et non le sens de deux mots. Soumettre deux
+mots isolés, surtout des **anagrammes** comme « dear » et « read », sort de la tâche : les encodeurs
+caractère insensibles à l'ordre (`char_cnn`, et surtout `char_phonetic` qui *moyenne* ses caractères) y
+voient une composition identique et concluent à tort à un MATCH, là où les modèles sensibles à l'ordre
+(`char_lstm`, `tfidf`) tranchent correctement. L'interface **détecte** ce régime hors-domaine (saisie
+trop courte, anagramme, désaccord entre un Jaccard nul et un score élevé) et l'affiche. Cette frontière
+est cohérente avec le reste du mémoire : le **holdout DBLP** prouve une robustesse **cross-domaine sur des
+entités** (entraîné sur restaurants/produits, évalué sur des publications jamais vues) — il ne prétend
+rien sur des mots isolés, qui ne relèvent pas du record linkage.
+
+**Apprendre plus, en annotant moins — l'active learning.** Annoter coûte cher ; plutôt qu'étiqueter au
+hasard, on cible les paires que le modèle juge **incertaines** — celles dont le score frôle le seuil, la
+« zone grise » déjà instrumentée par la détection des near-miss (MIT L2, *uncertainty sampling*).
+L'interface en fait une boucle vérifiable : le jeu de test est scindé en un **ensemble d'évaluation figé**
+(jamais entraîné, pour exclure toute fuite) et un **pool de candidates** ; à chaque tour, les `K` paires
+les plus incertaines sont sélectionnées, leur vrai label est révélé par un **oracle** (la vérité terrain),
+ajoutées au jeu d'entraînement, et le modèle est **fine-tuné** sur l'accumulé avant d'être ré-évalué. La
+**courbe composite vs nombre de paires annotées** matérialise le résultat : si la performance monte vite
+avec peu de paires bien choisies, c'est la **preuve** qu'un étiquetage ciblé sur l'incertitude atteint un
+bon niveau avec une fraction des annotations. Conformément à la discipline du projet, ces fine-tunings
+n'écrasent **jamais** les modèles de référence : ils sont sauvegardés dans un répertoire isolé,
+`active_learning/round_n/`, laissant les 44 runs canoniques intacts.
