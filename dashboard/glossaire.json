@@ -1,0 +1,475 @@
+{
+  "_meta": {
+    "titre": "Glossaire Théorie & Implémentation — source unique (DRY)",
+    "usage": "Alimente l'onglet « 🔬 Théorie & Implémentation ». Composé à l'écran avec les hyperparamètres réels (run_report.json), le YAML réel (config/{dataset}.yaml), l'importance fANOVA (optuna_*.json) et le forward pas-à-pas (§1.0 des fiches).",
+    "composite": "0.40·AUC + 0.40·F1 + 0.20·Recall",
+    "objectif": "accuracy > 0.80 ET precision > 0.80, recall maximisé"
+  },
+
+  "pipeline": [
+    {
+      "titre": "Split 70/15/15 sur les enregistrements AVANT les paires",
+      "texte": "Le découpage train/val/test (70/15/15) est fait sur les **enregistrements**, puis les paires sont formées **à l'intérieur** de chaque sous-ensemble. Former les paires d'abord laisserait une même entité apparaître côté train ET côté test via deux paires différentes → fuite. Séparer les records d'abord garantit qu'aucune entité du test n'a été vue à l'entraînement."
+    },
+    {
+      "titre": "Vocabulaire construit uniquement sur le train",
+      "texte": "Le vocabulaire (char, n-gramme ou TF-IDF) est appris **sur `df_train` seulement**. Construire le vocabulaire sur tout le corpus laisserait fuiter la distribution du test dans l'encodeur. Même règle en K-fold : le vocabulaire est reconstruit sur le `df_train` du fold courant — aucune fuite cross-fold."
+    },
+    {
+      "titre": "Amazon — split au niveau des mappings (composantes connexes)",
+      "texte": "Amazon-Google est hétérogène (deux sources). Le split isole les **composantes connexes** du graphe de mappings positifs : une entité reliée par plusieurs paires reste entièrement d'un seul côté du split. C'est ce qui empêche la fuite d'entité sur un jeu hétérogène (ROBUST-C)."
+    },
+    {
+      "titre": "DBLP — holdout jamais entraîné",
+      "texte": "DBLP-ACM n'est **jamais** entraîné : il est évalué avec le vocabulaire et les poids d'une source (amazon ou restaurants). C'est une mesure de **généralisation pure** cross-domain. Entraîner un modèle directement sur DBLP (vocab construit sur DBLP) serait de la mémorisation, pas de la généralisation — interdit."
+    },
+    {
+      "titre": "Composite vs objectif — deux niveaux de décision",
+      "texte": "Le **composite** (0.40·AUC + 0.40·F1 + 0.20·Recall) sert à *classer* les modèles. L'**objectif métier** (`accuracy > 0.80 ET precision > 0.80`) décide du *déploiement*. Un composite ≥ 0.85 avec une précision < 0.80 reste un REVIEW : le composite peut flatter une sur-prédiction."
+    },
+    {
+      "titre": "Reproductibilité — seed=42 partout",
+      "texte": "La graine est fixée à 42 dans tout le pipeline (init des poids, mélange des batchs, bootstrap). Comparer deux modèles entraînés avec des graines différentes serait invalide. La formule composite et les indices spéciaux (PAD/UNK/BOS/EOS) sont également immuables."
+    }
+  ],
+
+  "tokenisation": {
+    "intro": "Avant l'encodeur, chaque champ texte passe par un nettoyage commun puis une tokenisation **dépendante de la famille de vocabulaire**. Le grain du token (caractère, n-gramme, mot pondéré) est le premier facteur de performance sur texte long.",
+    "nettoyage": {
+      "fonction": "_clean_text",
+      "etapes": [
+        "Normalisation Unicode **NFC** (formes équivalentes fusionnées)",
+        "**lowercase** (casse non discriminante en record linkage)",
+        "**strip_html** sur Amazon (descriptions produit contiennent des balises)",
+        "**normalize_phone** sur restaurants (formats de téléphone unifiés)",
+        "min_token=2 sur Amazon (tokens d'un caractère écartés)"
+      ]
+    },
+    "familles": [
+      {
+        "nom": "char",
+        "operation": "list(text)",
+        "description": "Le texte est découpé en **caractères isolés**. Vocabulaire minuscule (~42 symboles). Suffisant pour des champs courts (noms), mais un caractère seul ne porte aucun signal local sur une description longue → cause documentée des collapses char sur Amazon.",
+        "modeles": "char_cnn, char_lstm, char_bilstm, char_transformer, char_phonetic"
+      },
+      {
+        "nom": "ngram",
+        "operation": "text[i:i+n] pour n ∈ {2, 3}",
+        "description": "**N-grammes de CARACTÈRES** (pas de mots) : toutes les fenêtres glissantes de 2 et 3 caractères. Capture des motifs locaux (sous-chaînes) robustes aux fautes et aux variantes. C'est le vocabulaire qui *répare* les collapses du char sur texte long.",
+        "modeles": "ngram_cnn, ngram_lstm, ngram_bilstm, ngram_rnn, rnn_attention"
+      },
+      {
+        "nom": "text (TF-IDF)",
+        "operation": "TfidfVectorizer",
+        "description": "Pondération lexicale directe (terme × rareté), sans embedding appris. Sur Amazon, vectoriseur **dual** (char_wb + word concaténés) pour capter le recouvrement de caractères. Baseline forte et interprétable.",
+        "modeles": "tfidf, char_phonetic (canal phonétique parallèle)"
+      }
+    ],
+    "exemple": {
+      "mot": "katsu",
+      "char": ["k", "a", "t", "s", "u"],
+      "ngram_2": ["ka", "at", "ts", "su"],
+      "ngram_3": ["kat", "ats", "tsu"],
+      "ngram_total": ["ka", "at", "ts", "su", "kat", "ats", "tsu"],
+      "lecture": "Le même mot produit 5 tokens en char, 7 en n-gramme (2+3). Les n-grammes encodent des sous-séquences (« kat », « tsu ») absentes du grain caractère."
+    }
+  },
+
+  "jetons_speciaux": {
+    "intro": "Quatre indices d'embedding sont réservés à des rôles fixes. **L'ordre est immuable** (`PAD=0 · UNK=1 · BOS=2 · EOS=3`) : toute modification est un bug, car les poids et le cache de tokens sont indexés sur cet ordre.",
+    "jetons": [
+      {
+        "nom": "PAD",
+        "idx": 0,
+        "role": "Remplissage. Les séquences d'un batch sont alignées à la même longueur en complétant par PAD.",
+        "pourquoi": "C'est le `padding_idx` de `nn.Embedding` : son vecteur reste **figé à zéro** et il est **masqué au pooling** (mean_pool ignore les positions PAD) → le remplissage ne pollue ni le gradient ni la représentation."
+      },
+      {
+        "nom": "UNK",
+        "idx": 1,
+        "role": "Inconnu. Tout token absent du vocabulaire (construit sur le train) est remplacé par UNK.",
+        "pourquoi": "Indispensable au holdout DBLP et au test : des n-grammes/caractères jamais vus à l'entraînement reçoivent un vecteur dédié au lieu de planter (index hors borne)."
+      },
+      {
+        "nom": "BOS",
+        "idx": 2,
+        "role": "Début de séquence (Begin Of Sequence). Borne gauche insérée avant les tokens.",
+        "pourquoi": "Utilisé par **char_transformer** (`use_bos_eos: true`) : donne à l'attention un repère de début stable (proche d'un jeton CLS pour agréger la séquence)."
+      },
+      {
+        "nom": "EOS",
+        "idx": 3,
+        "role": "Fin de séquence (End Of Sequence). Borne droite insérée après les tokens.",
+        "pourquoi": "Marque la longueur réelle de la séquence pour l'attention (char_transformer) ; sépare le contenu du remplissage PAD."
+      }
+    ]
+  },
+
+  "briques": [
+    {
+      "nom": "Embedding (padding_idx=0)",
+      "role": "Table de vecteurs apprise : chaque token → vecteur dense de dimension emb_dim. L'indice 0 (PAD) est figé à zéro.",
+      "pourquoi": "Transforme des indices discrets en représentations continues entraînables. Le padding_idx évite que les jetons de remplissage polluent le gradient.",
+      "modeles": "tous les neuronaux (sauf TF-IDF pur)",
+      "mit": "L1+L2"
+    },
+    {
+      "nom": "mean_pool / mix_pool",
+      "role": "Agrège une séquence de vecteurs en un seul vecteur : mean = moyenne masquée (ignore le PAD) ; mix = concat moyenne + max.",
+      "pourquoi": "Donne une représentation de taille fixe quelle que soit la longueur. Le masque (guard div0, clamp 1e-9) garantit que seuls les tokens réels comptent.",
+      "modeles": "mix → char_cnn, ngram_cnn · mean → les récurrents (lstm, bilstm, rnn, attention)",
+      "mit": "L2"
+    },
+    {
+      "nom": "Siamese (poids partagés)",
+      "role": "Le **même** encodeur traite A et B : encode(A), encode(B) → cosinus → score.",
+      "pourquoi": "Partager les poids force les deux côtés dans le même espace métrique, condition d'une comparaison de similarité valide.",
+      "modeles": "les 11 modèles (SiameseBase)",
+      "mit": "L2"
+    },
+    {
+      "nom": "F.normalize (L2)",
+      "role": "Projette chaque embedding sur l'hypersphère unité (norme L2 = 1) en fin d'encode() [contrat R01].",
+      "pourquoi": "Rend la similarité purement **angulaire** : le cosinus devient un produit scalaire stable, condition du metric learning (contrastive/triplet).",
+      "modeles": "les 11 modèles (contrat R01)",
+      "mit": "L2"
+    },
+    {
+      "nom": "sigmoid · temperature",
+      "role": "Score = sigmoid(temperature × cosinus). La température (∈ [0.1, 5.0]) est **apprise**.",
+      "pourquoi": "Calibre la pente de décision sans changer l'encodeur : t=5 permissif (cosinus_min 0.277), t=2 sélectif (cosinus_min 0.693).",
+      "modeles": "tfidf, char_cnn (forward overridé R02)",
+      "mit": "L1"
+    },
+    {
+      "nom": "BatchNorm",
+      "role": "Normalise les activations par batch (moyenne 0, variance 1) puis ré-échelonne.",
+      "pourquoi": "Stabilise et accélère l'entraînement, réduit la sensibilité à l'initialisation (per-Conv BN dans char_cnn).",
+      "modeles": "char_cnn, ngram_cnn (per-Conv BN)",
+      "mit": "L1"
+    },
+    {
+      "nom": "skip connection (résidu)",
+      "role": "Ajoute l'entrée d'un bloc à sa sortie : main(x) + skip(x).",
+      "pourquoi": "Préserve le signal brut et facilite la rétropropagation du gradient dans un MLP/encodeur profond (MLP résiduel de tfidf).",
+      "modeles": "tfidf (MLP résiduel), char_cnn / ngram_cnn (skip)",
+      "mit": "L1"
+    },
+    {
+      "nom": "BiLSTM / BiGRU",
+      "role": "Réseau récurrent **bidirectionnel** : lit la séquence dans les deux sens, concatène les deux états.",
+      "pourquoi": "Chaque position voit son contexte gauche ET droit. Utile sur texte court ; ne suffit pas à réparer le collapse char sur texte long (la bidirectionnalité ne change pas le grain du token).",
+      "modeles": "char_bilstm, ngram_bilstm (BiLSTM) · ngram_rnn, rnn_attention (GRU)",
+      "mit": "L2"
+    },
+    {
+      "nom": "BPTT (rétropropagation dans le temps)",
+      "role": "Déroule le RNN sur toute la séquence et propage le gradient à travers les pas de temps.",
+      "pourquoi": "Mécanisme d'apprentissage des dépendances séquentielles ; sensible aux séquences longues (gradient qui s'évanouit) → motive l'attention.",
+      "modeles": "tous les récurrents : char_lstm, ngram_lstm, char_bilstm, ngram_bilstm, ngram_rnn, rnn_attention",
+      "mit": "L2"
+    },
+    {
+      "nom": "multi-head attention",
+      "role": "Chaque position pondère toutes les autres via plusieurs têtes parallèles (num_heads).",
+      "pourquoi": "**Cœur des deux modèles lourds.** Vue **globale** de la séquence : relie directement des positions distantes. Dans **rnn_attention** (★★★★, num_heads=4), la self-attention coiffe un GRU pour repondérer la séquence (top restaurants). Dans **char_transformer** (★★★★★), l'attention multi-tête + CLS remplace la récurrence et rend le **vocabulaire char de nouveau viable** sur Amazon (le seul char qui ne collapse jamais).",
+      "modeles": "**rnn_attention** (GRU + self-attention, num_heads=4) · **char_transformer** (MultiheadAttention + CLS)",
+      "mit": "L2"
+    },
+    {
+      "nom": "SinusoidalPE (positional encoding)",
+      "role": "Ajoute aux embeddings un signal sinusoïdal codant la position.",
+      "pourquoi": "L'attention est invariante à l'ordre ; le PE réinjecte l'information de position, indispensable pour un transformer sur caractères.",
+      "modeles": "char_transformer",
+      "mit": "L2"
+    },
+    {
+      "nom": "R-Drop (KL)",
+      "role": "Deux passes avec dropout différents sur le même batch + terme KL entre les deux sorties (α=0.1).",
+      "pourquoi": "Régularise en forçant la cohérence des prédictions sous deux masques de dropout → réduit l'overfit sans baisser la capacité.",
+      "modeles": "char_bilstm (+ grad_accum ×4)",
+      "mit": "L2"
+    },
+    {
+      "nom": "HNM (hard negative mining)",
+      "role": "Sélectionne les négatifs les plus difficiles (proches de la frontière) après mining_start_epoch.",
+      "pourquoi": "Concentre l'apprentissage sur les paires informatives. **Piège observé** : si mining_start est trop tard (ex. 10) et la convergence trop rapide, le mining ne se déclenche jamais (collapse rnn_attention non réparé).",
+      "modeles": "rnn_attention, char_transformer, char_phonetic, ngram_bilstm",
+      "mit": "L2"
+    },
+    {
+      "nom": "semi-hard sampling",
+      "role": "Échantillonne des triplets de difficulté intermédiaire (négatif plus loin que le positif mais dans la marge).",
+      "pourquoi": "Stabilise l'apprentissage triplet en évitant les négatifs trivialement faciles ou destructeurs.",
+      "modeles": "modèles à loss triplet (option, désactivée par défaut)",
+      "mit": "L2"
+    }
+  ],
+
+  "hyperparametres": [
+    { "nom": "lr", "categorie": "Optimisation", "importance": "haute", "mit": "L1", "plage": "1e-4 à 1e-3",
+      "role": "Taux d'apprentissage de l'optimiseur AdamW.",
+      "note": "Trop élevé → UNDERFIT (convergence prématurée ep=2 ; char_lstm/ngram_lstm amazon corrigés 1e-3→3e-4)." },
+    { "nom": "lr_contrastive", "categorie": "Optimisation", "importance": "moyenne", "mit": "L1", "plage": "1e-5 à 5e-4",
+      "role": "lr spécifique à la loss contrastive (override per-loss, mode normal).",
+      "note": "Scores contrastive comprimés → lr plus faible stabilise la calibration sans toucher les autres losses." },
+    { "nom": "batch_size", "categorie": "Optimisation", "importance": "moyenne", "mit": "L1", "plage": "16 à 64",
+      "role": "Taille du mini-batch (SGD).",
+      "note": "Petit batch = gradient plus bruité mais meilleure généralisation sur petits jeux." },
+    { "nom": "scheduler", "categorie": "Optimisation", "importance": "faible", "mit": "L1", "plage": "cosine · plateau · constant",
+      "role": "Politique d'évolution du lr.",
+      "note": "Couplé à warmup + cosine_T0 (cosine dominant dans les best_params)." },
+    { "nom": "warmup_epochs", "categorie": "Optimisation", "importance": "moyenne", "mit": "L2", "plage": "5 à 8",
+      "role": "Montée linéaire du lr depuis warmup_start_lr sur les premières epochs.",
+      "note": "Critique pour la contrastive (≈8 epochs à structurer l'espace avant de séparer)." },
+    { "nom": "warmup_start_lr", "categorie": "Optimisation", "importance": "faible", "mit": "L2", "plage": "~1e-6",
+      "role": "lr de départ du warmup.",
+      "note": "Très bas pour éviter de casser l'espace métrique au tout début." },
+    { "nom": "cosine_T0", "categorie": "Optimisation", "importance": "faible", "mit": "L2", "plage": "10 à 50",
+      "role": "Période du 1er redémarrage de CosineAnnealingWarmRestarts.",
+      "note": "Cycles de lr qui réchauffent périodiquement pour échapper aux minima locaux." },
+    { "nom": "gradient_clip", "categorie": "Optimisation", "importance": "moyenne", "mit": "L2", "plage": "~1.0",
+      "role": "Borne la norme du gradient avant le pas d'optimisation.",
+      "note": "Stabilise les RNN (gradient explosif) ; sans clip, BPTT diverge sur séquences longues." },
+    { "nom": "gradient_accumulation", "categorie": "Optimisation", "importance": "faible", "mit": "L2", "plage": "×1 à ×4",
+      "role": "Cumule N batchs avant un pas (char_bilstm ×4).",
+      "note": "Simule un plus gros batch à mémoire constante." },
+
+    { "nom": "dropout", "categorie": "Régularisation", "importance": "haute", "mit": "L1", "plage": "0.25 à 0.5",
+      "role": "Probabilité de mise à zéro aléatoire d'activations à l'entraînement.",
+      "note": "Lève l'OVERFIT (gap train/val) ; restaurants 0.4, amazon 0.25–0.35 selon modèle." },
+    { "nom": "weight_decay", "categorie": "Régularisation", "importance": "moyenne", "mit": "L1", "plage": "1e-5 à 1e-4",
+      "role": "Pénalité L2 sur les poids (AdamW).",
+      "note": "Complément du dropout contre l'overfit." },
+    { "nom": "rdrop_alpha", "categorie": "Régularisation", "importance": "faible", "mit": "L2", "plage": "~0.1",
+      "role": "Poids du terme KL de R-Drop (char_bilstm).",
+      "note": "Régularisation par cohérence sous deux masques de dropout." },
+    { "nom": "label_smoothing", "categorie": "Régularisation", "importance": "faible", "mit": "L1", "plage": "0.0 à 0.05",
+      "role": "Lisse les cibles binaires de la BCE/focal (1→0.95, 0→0.05).",
+      "note": "Évite la sur-confiance et calibre mieux les scores." },
+    { "nom": "max_epochs / patience", "categorie": "Régularisation", "importance": "moyenne", "mit": "L1", "plage": "epochs 40–100 · patience 10–40",
+      "role": "Plafond d'epochs et patience de l'early stopping (min_delta).",
+      "note": "Patience trop courte coupe avant le pic (char_phonetic restaurants au pic ep=57 → epochs_bce 60→100)." },
+
+    { "nom": "emb_dim", "categorie": "Architecture", "importance": "haute", "mit": "L1", "plage": "char 64 · ngram 128 · text 0",
+      "role": "Dimension des vecteurs d'embedding par token.",
+      "note": "Trop petit → UNDERFIT capacité (char_cnn amazon 64→128)." },
+    { "nom": "hidden_dim", "categorie": "Architecture", "importance": "haute", "mit": "L1", "plage": "128 à 256",
+      "role": "Dimension de l'état caché / de la représentation finale.",
+      "note": "Souvent l'hyperparamètre #1 en fANOVA (ex. ngram_rnn contrastive ~0.61 d'importance)." },
+    { "nom": "num_kernels", "categorie": "Architecture", "importance": "moyenne", "mit": "L1", "plage": "64 à 128",
+      "role": "Nombre de filtres par taille de noyau (CNN).",
+      "note": "Capacité de détection de motifs locaux (char_cnn, ngram_cnn)." },
+    { "nom": "kernel_sizes", "categorie": "Architecture", "importance": "moyenne", "mit": "L1", "plage": "[2,3,4,5]",
+      "role": "Largeurs des fenêtres de convolution.",
+      "note": "Capturent des n-grammes de longueurs variées en parallèle." },
+    { "nom": "pool_type", "categorie": "Architecture", "importance": "faible", "mit": "L2", "plage": "mean · mix",
+      "role": "Mode d'agrégation séquence → vecteur.",
+      "note": "mix (mean+max) garde plus de signal que mean seul." },
+    { "nom": "use_residual", "categorie": "Architecture", "importance": "faible", "mit": "L1", "plage": "true · false",
+      "role": "Active la skip connection (résidu) dans l'encodeur/MLP.",
+      "note": "Préserve le signal brut (MLP résiduel tfidf, skip char_cnn)." },
+    { "nom": "num_heads", "categorie": "Architecture", "importance": "moyenne", "mit": "L2", "plage": "2 à 4",
+      "role": "Nombre de têtes d'attention parallèles.",
+      "note": "Réduit (4→2) sur char_transformer : attention trop profonde sur vocab char → overfit petits jeux." },
+    { "nom": "num_layers", "categorie": "Architecture", "importance": "moyenne", "mit": "L2", "plage": "1 à 2",
+      "role": "Nombre de couches récurrentes / d'attention empilées.",
+      "note": "ngram_rnn=2 (GRU léger) ; char_transformer réduit 2→1." },
+    { "nom": "temperature_init", "categorie": "Architecture", "importance": "moyenne", "mit": "L1", "plage": "0.1 à 5.0",
+      "role": "Valeur initiale de la température apprise (tfidf, char_cnn).",
+      "note": "Init 2.0 ; ajuste la pente sigmoid pendant l'entraînement." },
+    { "nom": "phonetic_ratio", "categorie": "Architecture", "importance": "moyenne", "mit": "L1", "plage": "0.25 à 0.5",
+      "role": "Part du canal phonétique dans hidden_dim (char_phonetic).",
+      "note": "Réduit à 0.25 sur Amazon (le phonétique bruite les descriptions produit)." },
+    { "nom": "use_bos_eos", "categorie": "Architecture", "importance": "faible", "mit": "L2", "plage": "true · false",
+      "role": "Insère les bornes BOS/EOS autour de la séquence.",
+      "note": "Activé pour char_transformer (repères de début/fin pour l'attention)." },
+
+    { "nom": "focal_alpha", "categorie": "Losses", "importance": "moyenne", "mit": "L1", "plage": "0.75 à 0.85",
+      "role": "Pondération de classe de la focal loss (α).",
+      "note": "Par dataset : restaurants 0.75 · amazon 0.85 · dblp 0.80." },
+    { "nom": "focal_gamma", "categorie": "Losses", "importance": "moyenne", "mit": "L1", "plage": "1.0 à 2.0",
+      "role": "Facteur de focalisation (γ) : concentre la loss sur les exemples difficiles.",
+      "note": "Par dataset : restaurants 1.0 · amazon 2.0 · dblp 1.5." },
+    { "nom": "pos_weight", "categorie": "Losses", "importance": "moyenne", "mit": "L1", "plage": "1.0 à 2.0",
+      "role": "Poids des positifs dans la BCE (compense le déséquilibre).",
+      "note": "Amazon pos_neg_ratio=2.0 → pos_weight 2.0." },
+    { "nom": "margin", "categorie": "Losses", "importance": "haute", "mit": "L2", "plage": "contrastive 1.5–2.0 · triplet 0.8–1.25",
+      "role": "Marge de séparation imposée entre paires similaires et dissimilaires.",
+      "note": "Marge trop faible → COLLAPSE (ngram_rnn triplet 0.5 → prec 0.421 ; réparé margin 1.25). Souvent #2 en fANOVA." },
+    { "nom": "hard_negative_mining", "categorie": "Losses", "importance": "moyenne", "mit": "L2", "plage": "true · false",
+      "role": "Active la sélection des négatifs difficiles (HNM).",
+      "note": "Activé pour réparer des collapses (char_phonetic, ngram_bilstm)." },
+    { "nom": "mining_start_epoch", "categorie": "Losses", "importance": "moyenne", "mit": "L2", "plage": "5 à 10",
+      "role": "Epoch à partir de laquelle le HNM se déclenche.",
+      "note": "Piège : trop tard (10) + convergence rapide → ne se déclenche jamais (rnn_attention amazon)." },
+    { "nom": "semi_hard", "categorie": "Losses", "importance": "faible", "mit": "L2", "plage": "true · false",
+      "role": "Échantillonnage de triplets de difficulté intermédiaire.",
+      "note": "Stabilise l'apprentissage triplet ; ne pas augmenter par défaut (risque élevé)." },
+
+    { "nom": "threshold", "categorie": "Décision", "importance": "haute", "mit": "L1", "plage": "0.70 à 0.95 (per-loss)",
+      "role": "Seuil de décision MATCH / non-MATCH, **par loss × par dataset**.",
+      "note": "BCE/focal calibrés (~0.78–0.85), contrastive/triplet comprimés (~0.70–0.75). Drift C8 si écart > 0.05 vs best_threshold_info → réaligner." }
+  ],
+
+  "acronymes": [
+    {"sigle": "MIT L1", "sens": "Cours 1 — fondamentaux : BCE/focal, dropout, weight decay, early stopping, BatchNorm, baseline TF-IDF, temperature scaling, AUC/ROC, feature engineering."},
+    {"sigle": "MIT L2", "sens": "Cours 2 — avancé : contrastive/triplet, metric learning (F.normalize), Siamese, warmup, gradient clipping, R-Drop, HNM, BPTT, attention, cross-domain holdout, K-fold, Bootstrap CI."},
+    {"sigle": "BCE", "sens": "Binary Cross-Entropy — loss de classification binaire (avec pos_weight, label smoothing)."},
+    {"sigle": "AUC", "sens": "Area Under the ROC Curve — qualité de séparation indépendante du seuil."},
+    {"sigle": "CI", "sens": "Confidence Interval — intervalle de confiance (Bootstrap stratifié n=1000, 95 %)."},
+    {"sigle": "TPE", "sens": "Tree-structured Parzen Estimator — sampler bayésien d'Optuna, actif après ≥ 8 essais (sinon Random Search)."},
+    {"sigle": "fANOVA", "sens": "functional ANOVA — décompose la variance de la performance par hyperparamètre (importance Optuna, en %)."},
+    {"sigle": "HNM", "sens": "Hard Negative Mining — sélection des négatifs difficiles après mining_start_epoch."},
+    {"sigle": "BPTT", "sens": "BackPropagation Through Time — rétropropagation déroulée sur les pas de temps d'un RNN."},
+    {"sigle": "PE", "sens": "Positional Encoding — signal de position (sinusoïdal) ajouté aux embeddings d'un transformer."},
+    {"sigle": "MLP", "sens": "Multi-Layer Perceptron — réseau dense (tête résiduelle de tfidf)."},
+    {"sigle": "R-Drop", "sens": "Regularized Dropout — deux passes dropout + terme KL pour la cohérence."},
+    {"sigle": "CNN", "sens": "Convolutional Neural Network — filtres Conv1D glissants sur la séquence (char_cnn, ngram_cnn)."},
+    {"sigle": "RNN", "sens": "Recurrent Neural Network — famille récurrente traitant la séquence pas à pas (LSTM, GRU, BiLSTM)."},
+    {"sigle": "LSTM", "sens": "Long Short-Term Memory — RNN à portes (input/forget/output) qui mémorise les dépendances longues (char_lstm, ngram_lstm)."},
+    {"sigle": "GRU", "sens": "Gated Recurrent Unit — RNN à portes plus léger que le LSTM (2 portes) ; cœur récurrent de ngram_rnn et rnn_attention."},
+    {"sigle": "BiGRU / BiLSTM", "sens": "Versions bidirectionnelles du GRU / LSTM (séquence lue dans les deux sens, états concaténés)."},
+    {"sigle": "CLS", "sens": "Jeton de classification — position agrégatrice dont l'état final résume la séquence (char_transformer, avec BOS/EOS)."},
+    {"sigle": "TF-IDF", "sens": "Term Frequency–Inverse Document Frequency — pondération lexicale terme × rareté ; baseline (tfidf), canal du char_phonetic."},
+    {"sigle": "PAD / UNK / BOS / EOS", "sens": "Jetons spéciaux d'indices fixes 0/1/2/3 : remplissage · inconnu · début · fin de séquence."},
+    {"sigle": "SGD", "sens": "Stochastic Gradient Descent — descente de gradient par mini-batch (base d'AdamW)."},
+    {"sigle": "AdamW", "sens": "Adam avec weight decay découplé — l'optimiseur utilisé partout (lr + weight_decay)."},
+    {"sigle": "KL", "sens": "Kullback-Leibler — divergence entre deux distributions ; terme de cohérence du R-Drop."},
+    {"sigle": "NFC", "sens": "Normalization Form C — normalisation Unicode appliquée par _clean_text (formes équivalentes fusionnées)."},
+    {"sigle": "F1", "sens": "F1-score — moyenne harmonique précision/recall ; pèse 0.40 dans le composite."},
+    {"sigle": "ROC", "sens": "Receiver Operating Characteristic — courbe TPR vs FPR ; son aire = AUC (graphe G03)."},
+    {"sigle": "AP / PR", "sens": "Average Precision / courbe Precision-Recall — métrique robuste au déséquilibre (graphe G04)."},
+    {"sigle": "TP / TN / FP / FN", "sens": "Vrais/Faux Positifs/Négatifs — matrice de confusion ; base de precision/recall et de l'explorateur d'erreurs."},
+    {"sigle": "CV", "sens": "Cross-Validation — K-fold (ROBUST-B) ; composite mean ± std sur K folds (départage le test restaurants à 38 paires)."},
+    {"sigle": "C8", "sens": "Drift de seuil — écart > 0.05 entre le threshold YAML et best_threshold_info empirique → réaligner (data-driven)."},
+    {"sigle": "BTI", "sens": "best_threshold_info — seuil optimal F1 calculé post-hoc sur le test (INFO seulement, sert à calibrer le YAML)."},
+    {"sigle": "CPU / MPS / GPU", "sens": "Devices (device_label) : Intel/AMD · Metal Performance Shaders (Apple) · CUDA ; isolent les sorties results/{device}/."},
+    {"sigle": "composite", "sens": "0.40·AUC + 0.40·F1 + 0.20·Recall — métrique unique de classement."},
+    {"sigle": "score_gap", "sens": "Écart moyen des scores match − non-match ; > 0.20 sain, < 0.10 collapse imminent (seul révélateur des collapses)."},
+    {"sigle": "ROBUST-A/B/C", "sens": "Bootstrap CI / K-fold CV / split mapping-level Amazon — les trois mécanismes de fiabilisation."}
+  ],
+
+  "scores": {
+    "intro": "Chaque modèle encode A et B, normalise (F.normalize L2) puis compare par **cosinus**. Deux familles convertissent ce cosinus en score [0,1].",
+    "formules": [
+      {
+        "nom": "Score linéaire (SiameseBase)",
+        "formule": "score = (cosinus(A,B) + 1) / 2",
+        "modeles": "les 9 modèles neuronaux (char/ngram : cnn, lstm, bilstm, rnn, attention, transformer, phonetic)",
+        "plage": "[0, 1] linéaire (cosinus −1→0, +1→1)",
+        "note": "Sortie par défaut du contrat Siamese. Le seuil per-loss tranche MATCH/non-MATCH directement sur cette valeur."
+      },
+      {
+        "nom": "Score sigmoïde à température",
+        "formule": "score = sigmoid(temperature × cosinus(A,B))",
+        "modeles": "tfidf, char_cnn (forward overridé, contrat R02)",
+        "plage": "[0, 1] non linéaire · temperature ∈ [0.1, 5.0] apprise",
+        "note": "La température calibre la pente : t=5 permissif (cosinus_min 0.277), t=2 sélectif (cosinus_min 0.693)."
+      }
+    ]
+  },
+
+  "losses": {
+    "intro": "Chaque modèle est entraîné avec **4 fonctions de perte** et on garde la meilleure (best_loss). Deux familles : **classification** (BCE/Focal, MIT L1) qui apprend une probabilité de match, et **metric learning** (Contrastive/Triplet, MIT L2) qui sculpte la géométrie de l'espace d'embedding.",
+    "items": [
+      {
+        "nom": "BCE (Binary Cross-Entropy)",
+        "famille": "Classification",
+        "mit": "L1",
+        "optimise": "La probabilité P(match) directement sur le score, via l'entropie croisée binaire.",
+        "quand_gagne": "Datasets équilibrés/larges, scores bien calibrés. Souvent best sur amazon (ngram_lstm bce).",
+        "hyperparams": "pos_weight (compense le déséquilibre), label_smoothing (calibre, évite la sur-confiance), threshold ~0.78–0.85."
+      },
+      {
+        "nom": "Focal",
+        "famille": "Classification",
+        "mit": "L1",
+        "optimise": "Variante de la BCE qui **sous-pondère les exemples faciles** (facteur γ) et pondère les classes (α) → se concentre sur les paires difficiles.",
+        "quand_gagne": "Déséquilibre marqué, frontière difficile. **Loss best la plus fréquente du projet (6 modèles).**",
+        "hyperparams": "alpha (poids classe), gamma (focalisation), label_smoothing, threshold ~0.78–0.85."
+      },
+      {
+        "nom": "Contrastive",
+        "famille": "Metric learning",
+        "mit": "L2",
+        "optimise": "**Rapproche** les paires positives et **éloigne** les négatives au-delà d'une **marge**, sur les distances d'embeddings L2-normalisés.",
+        "quand_gagne": "Quand la géométrie de l'espace prime (tfidf/ngram_cnn contrastive). Sensible au warmup (~8 epochs pour structurer l'espace).",
+        "hyperparams": "margin (1.0–2.0), warmup_epochs, lr_contrastive (plus faible). **Collapse si margin trop faible** ; scores comprimés → threshold ~0.70–0.75."
+      },
+      {
+        "nom": "Triplet",
+        "famille": "Metric learning",
+        "mit": "L2",
+        "optimise": "Sur un triplet (**ancre, positif, négatif**) : rapproche ancre/positif et éloigne ancre/négatif d'au moins une marge.",
+        "quand_gagne": "Séparation fine. **Champion amazon** (ngram_cnn / ngram_lstm triplet). Bénéficie du HNM / semi-hard.",
+        "hyperparams": "margin (0.5–1.25), hard_negative_mining, mining_start_epoch, semi_hard. Scores comprimés → threshold ~0.70–0.75."
+      }
+    ]
+  },
+
+  "statuts": {
+    "intro": "Vocabulaire de l'audit : l'evaluator attribue un **statut de santé** par run, qui mène à une **décision** de déploiement. Le statut se lit sur la dynamique (convergence, gap, séparation), la décision sur l'objectif métier (acc & prec > 0.80).",
+    "evaluator": [
+      {"nom": "GOOD", "sens": "Converge bien, distributions séparées (score_gap > 0.20), généralise (gap train/val faible).", "action": "Valider → décision DEPLOY possible."},
+      {"nom": "OVERFIT", "sens": "Gap train↔val élevé (gap_tv) : mémorise le train, généralise mal.", "action": "+dropout / +weight_decay / scheduler / warmup (MIT L1)."},
+      {"nom": "UNDERFIT", "sens": "best_epoch trop précoce (ex. ep=2) : n'a pas assez appris (souvent lr trop élevé).", "action": "+epochs / +lr ajusté / +capacité (emb_dim, hidden_dim)."},
+      {"nom": "COLLAPSE", "sens": "score_gap < 0.05 : les scores match/non-match se confondent (l'AUC peut rester haute, mais le seuil est inutilisable).", "action": "Vérifier margin / temperature / HNM / NaN (MIT L2). Seul le score_gap le révèle — pas le CI."}
+    ],
+    "metriques_sante": [
+      {"nom": "gap_tv (gap train/val)", "sens": "Écart de composite train − val. Élevé → OVERFIT ; > +0.20 critique."},
+      {"nom": "score_gap", "sens": "mean(score|match) − mean(score|non-match). > 0.20 sain · < 0.10 collapse imminent."},
+      {"nom": "best_epoch / max_epochs", "sens": "Epoch du pic (early stopping). Très précoce → UNDERFIT ; = max → patience/epochs à augmenter."}
+    ],
+    "decisions": [
+      {"nom": "DEPLOY", "sens": "composite ≥ cible ET objectif atteint (acc & prec > 0.80) → modèle déployable sur ce dataset."},
+      {"nom": "REVIEW", "sens": "OVERFIT/UNDERFIT corrigeable, ou precision < 0.80 (sur-prédiction) → à retoucher avant déploiement."},
+      {"nom": "REJECT", "sens": "Échec non corrigeable (collapse structurel non réparable) → écarté."}
+    ]
+  },
+
+  "datasets": {
+    "intro": "Trois jeux aux rôles complémentaires. Les hyperparamètres de loss (focal α/γ, margins, pos_weight) sont **réglés par dataset** (valeurs réelles ci-dessous, lues dans config/*.yaml).",
+    "items": [
+      {
+        "nom": "Restaurants",
+        "type": "Homogène (1 CSV)",
+        "taille": "864 records · 752 clusters",
+        "test": "38 paires (16 pos / 22 neg) → **CI large, non significatif** : départager au K-fold (ROBUST-B)",
+        "colonnes": "name, address, city, phone, category",
+        "losses": "focal α=0.75 γ=1.0 · contrastive margin 1.5 · triplet margin 0.8 · pos_neg 1.0",
+        "cible": "composite 0.82 · cleaning normalize_phone · dropout 0.4 · max_len_ngram 64"
+      },
+      {
+        "nom": "Amazon-Google",
+        "type": "Hétérogène (3 CSV Magellan)",
+        "taille": "~4589 records",
+        "test": "588 paires (196 pos / 392 neg) → **CI étroit, fiable** sans K-fold",
+        "colonnes": "name, description, manufacturer, price",
+        "losses": "focal α=0.85 γ=2.0 · contrastive margin 1.5 · triplet margin 1.0 · pos_neg 2.0 · **pos_weight 3.5**",
+        "cible": "composite 0.75 · cleaning strip_html + min_token=2 · tfidf dual · split mapping_level (ROBUST-C) · max_len_ngram 96"
+      },
+      {
+        "nom": "DBLP-ACM",
+        "type": "Holdout (1 CSV) — jamais entraîné",
+        "taille": "test 100 % (4448 paires)",
+        "test": "Évalué avec le vocab+poids d'une source (amazon ET restaurants) → 2 deltas cross-domain, 2 modes (normal+tuned)",
+        "colonnes": "title, authors, venue, year",
+        "losses": "focal α=0.80 γ=1.5 · contrastive margin 1.0 · triplet margin 0.5",
+        "cible": "composite 0.70 · aucun cleaning · max_len_ngram 80 · delta = composite(dblp) − composite(source)"
+      }
+    ]
+  },
+
+  "tracking": {
+    "intro": "Suivi d'expériences reproductible (MLflow + logs structurés), isolé par device (`mlruns/{device}/`, `results/{device}/`).",
+    "points": [
+      "**MLflow hiérarchique** : un Parent Run `{model}_{mode}` → 4 Child Runs `{model}_{loss}_{mode}` (un par loss).",
+      "**LoggedModel par loss** (E23) · **Tracing par epoch** (E21) · **Evaluation classifier** (E22) dans l'UI MLflow.",
+      "**`run_{loss}.log`** : hyperparamètres filtrés par loss × modèle + sections train/val/test + bloc **« QUOI AMÉLIORER »** (action concrète + MIT) + robustesse CI + drift seuil C8.",
+      "**`run_report.json`** : bloc `hyperparameters` par loss + `threshold`, `ci_width`, `ci_status`, `threshold_drift`, `c8_needed`.",
+      "**`comparison_master.md`** (auto) : ranking + CI · normal vs tuned (Δ + overlap) · K-fold · solidité CI · holdout 2-modes · décisions.",
+      "**Reproductibilité** : seed=42 partout, vocab sur df_train, split records-avant-pairs, deepcopy(config) par trial Optuna."
+    ]
+  }
+}

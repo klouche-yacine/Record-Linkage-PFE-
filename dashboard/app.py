@@ -39,6 +39,10 @@ FICHES_DIR = ROOT / "resultats"
 RESULTS_DIR = ROOT / "results" / "cpu"
 COMPARISON_MASTER = RESULTS_DIR / "comparison_master.md"
 BILAN_PATH = FICHES_DIR / "BILAN.md"
+SYNTHESE_PATH = FICHES_DIR / "SYNTHESE.md"
+GLOSSAIRE_PATH = ROOT / "dashboard" / "glossaire.json"
+CONFIG_DIR = ROOT / "config"
+IMPORTANCE_ICON = {"haute": "🔴 haute", "moyenne": "🟠 moyenne", "faible": "⚪ faible"}
 
 DATASET_LABELS = {
     "restaurants": "Restaurants",
@@ -349,6 +353,288 @@ def _dblp_delta_str(dh: dict) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Théorie & Implémentation — glossaire.json (source unique DRY) + §1.0 fiches
+# --------------------------------------------------------------------------- #
+def load_glossaire() -> dict:
+    try:
+        return json.loads(GLOSSAIRE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _esc(s) -> str:
+    """Échappe les pipes pour ne pas casser les tables markdown."""
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def glossaire_pipeline_md(g) -> str:
+    out = ["### A · Pipeline & split (zéro fuite)", ""]
+    for it in g.get("pipeline", []):
+        out.append(f"**{it['titre']}**  \n{it['texte']}\n")
+    return "\n".join(out)
+
+
+def glossaire_tokenisation_md(g) -> str:
+    t = g.get("tokenisation", {})
+    out = ["### B · Du texte aux tokens", "", t.get("intro", ""), ""]
+    nz = t.get("nettoyage", {})
+    out.append(f"**Nettoyage commun** (`{nz.get('fonction', '_clean_text')}`) :")
+    for e in nz.get("etapes", []):
+        out.append(f"- {e}")
+    out += ["", "**Trois familles de vocabulaire :**", "",
+            "| Famille | Opération | Description | Modèles |", "|---|---|---|---|"]
+    for f in t.get("familles", []):
+        out.append(f"| **{_esc(f['nom'])}** | `{_esc(f['operation'])}` | "
+                   f"{_esc(f['description'])} | {_esc(f['modeles'])} |")
+    ex = t.get("exemple", {})
+    if ex:
+        out += ["", f"**Exemple réel — `{ex.get('mot')}`** :",
+                f"- char ({len(ex.get('char', []))}) : `{ex.get('char')}`",
+                f"- n-gramme 2+3 ({len(ex.get('ngram_total', []))}) : `{ex.get('ngram_total')}`",
+                "", f"> {ex.get('lecture', '')}"]
+    return "\n".join(out)
+
+
+def glossaire_briques_md(g) -> str:
+    out = ["### C · Briques d'architecture (+ modèles, MIT)", "",
+           "| Brique | Rôle | Pourquoi | Modèles | MIT |", "|---|---|---|---|---|"]
+    for b in g.get("briques", []):
+        out.append(f"| **{_esc(b['nom'])}** | {_esc(b['role'])} | {_esc(b['pourquoi'])} | "
+                   f"{_esc(b.get('modeles', '—'))} | {_esc(b['mit'])} |")
+    return "\n".join(out)
+
+
+def glossaire_jetons_md(g) -> str:
+    j = g.get("jetons_speciaux", {})
+    out = ["### Jetons spéciaux (PAD · UNK · BOS · EOS)", "", j.get("intro", ""), "",
+           "| Jeton | idx | Rôle | Pourquoi |", "|---|---|---|---|"]
+    for t in j.get("jetons", []):
+        out.append(f"| **{_esc(t['nom'])}** | {t['idx']} | {_esc(t['role'])} | {_esc(t['pourquoi'])} |")
+    return "\n".join(out)
+
+
+def glossaire_hyperparams_md(g) -> str:
+    """Section D — exhaustive, groupée par catégorie, avec importance qualitative."""
+    cats = ["Optimisation", "Régularisation", "Architecture", "Losses", "Décision"]
+    hps = g.get("hyperparametres", [])
+    out = ["### D · Hyperparamètres (tous · rôle · importance · MIT · plage)", "",
+           "*Importance qualitative générale ; l'importance chiffrée (fANOVA) est dans le panneau "
+           "« détail par modèle » plus bas.*", ""]
+    for cat in cats:
+        rows = [h for h in hps if h.get("categorie") == cat]
+        if not rows:
+            continue
+        out += [f"#### {cat}", "", "| Hyperparamètre | Rôle | Importance | MIT | Plage | Note |",
+                "|---|---|---|---|---|---|"]
+        for h in rows:
+            imp = IMPORTANCE_ICON.get(h.get("importance", ""), h.get("importance", "—"))
+            out.append(f"| **{_esc(h['nom'])}** | {_esc(h['role'])} | {imp} | {_esc(h['mit'])} | "
+                       f"`{_esc(h.get('plage', '—'))}` | {_esc(h.get('note', ''))} |")
+        out.append("")
+    return "\n".join(out)
+
+
+def glossaire_acronymes_md(g) -> str:
+    out = ["### E · Acronymes", "", "| Sigle | Sens |", "|---|---|"]
+    for a in g.get("acronymes", []):
+        out.append(f"| **{_esc(a['sigle'])}** | {_esc(a['sens'])} |")
+    return "\n".join(out)
+
+
+def glossaire_datasets_md(g) -> str:
+    d = g.get("datasets", {})
+    out = ["### Datasets (restaurants · amazon · dblp)", "", d.get("intro", ""), "",
+           "| Dataset | Type | Taille | Test | Colonnes | Losses (réglées par dataset) | Cible & specifics |",
+           "|---|---|---|---|---|---|---|"]
+    for it in d.get("items", []):
+        out.append(f"| **{_esc(it['nom'])}** | {_esc(it['type'])} | {_esc(it['taille'])} | "
+                   f"{_esc(it['test'])} | {_esc(it['colonnes'])} | {_esc(it['losses'])} | "
+                   f"{_esc(it['cible'])} |")
+    return "\n".join(out)
+
+
+def glossaire_scores_md(g) -> str:
+    s = g.get("scores", {})
+    out = ["### Score : du cosinus à [0,1]", "", s.get("intro", ""), "",
+           "| Formule de score | Calcul | Modèles | Plage | Note |", "|---|---|---|---|---|"]
+    for f in s.get("formules", []):
+        out.append(f"| **{_esc(f['nom'])}** | `{_esc(f['formule'])}` | {_esc(f['modeles'])} | "
+                   f"{_esc(f['plage'])} | {_esc(f['note'])} |")
+    return "\n".join(out)
+
+
+def glossaire_losses_md(g) -> str:
+    L = g.get("losses", {})
+    out = ["### Les 4 fonctions de perte", "", L.get("intro", ""), "",
+           "| Loss | Famille | MIT | Optimise | Quand elle gagne | Hyperparamètres |",
+           "|---|---|---|---|---|---|"]
+    for it in L.get("items", []):
+        out.append(f"| **{_esc(it['nom'])}** | {_esc(it['famille'])} | {_esc(it['mit'])} | "
+                   f"{_esc(it['optimise'])} | {_esc(it['quand_gagne'])} | {_esc(it['hyperparams'])} |")
+    return "\n".join(out)
+
+
+def glossaire_statuts_md(g) -> str:
+    s = g.get("statuts", {})
+    out = ["### Statuts & décisions de l'audit", "", s.get("intro", ""), "",
+           "**Statuts evaluator (santé du run) :**", "",
+           "| Statut | Sens | Action (MIT) |", "|---|---|---|"]
+    for it in s.get("evaluator", []):
+        out.append(f"| **{_esc(it['nom'])}** | {_esc(it['sens'])} | {_esc(it['action'])} |")
+    out += ["", "**Métriques de santé :**", "", "| Métrique | Sens |", "|---|---|"]
+    for it in s.get("metriques_sante", []):
+        out.append(f"| **{_esc(it['nom'])}** | {_esc(it['sens'])} |")
+    out += ["", "**Décisions de déploiement :**", "", "| Décision | Sens |", "|---|---|"]
+    for it in s.get("decisions", []):
+        out.append(f"| **{_esc(it['nom'])}** | {_esc(it['sens'])} |")
+    return "\n".join(out)
+
+
+def glossaire_tracking_md(g) -> str:
+    t = g.get("tracking", {})
+    out = ["### Suivi d'expériences (MLflow & logs)", "", t.get("intro", ""), ""]
+    for p in t.get("points", []):
+        out.append(f"- {p}")
+    return "\n".join(out)
+
+
+def forward_steps(meta: dict) -> list[list[str]]:
+    """Extrait les lignes de la table §1.0 (forward pas-à-pas) d'une fiche — DRY total."""
+    lines = meta.get("_body", "").splitlines()
+    start = next((i for i, l in enumerate(lines) if "§1.0" in l), None)
+    if start is None:
+        return []
+    steps = []
+    for ln in lines[start + 1:]:
+        s = ln.strip()
+        if s.startswith("## "):
+            break
+        if s.startswith("|"):
+            cells = [c.strip() for c in s.strip("|").split("|")]
+            if cells and cells[0].isdigit():
+                steps.append(cells)
+    return steps
+
+
+def forward_step_md(steps, k) -> str:
+    if not steps:
+        return "_Pas de §1.0 forward dans cette fiche._"
+    k = max(1, min(int(k), len(steps)))
+    out = [f"**Forward pass — étape {k} / {len(steps)}**", ""]
+    for i, st in enumerate(steps, 1):
+        etape = st[1] if len(st) > 1 else ""
+        transfo = st[2] if len(st) > 2 else ""
+        pourquoi = st[3] if len(st) > 3 else ""
+        if i < k:
+            out.append(f"{i}. ✅ {etape} — `{transfo}`")
+        elif i == k:
+            out.append(f"\n### ▶ {i}. {etape}\n"
+                       f"- **transformation des dimensions** : {transfo}\n"
+                       f"- **pourquoi** : {pourquoi}\n")
+        else:
+            out.append(f"{i}. ◻︎ _{etape}_")
+    return "\n".join(out)
+
+
+def model_hp_df(model, ds):
+    """Table hyperparamètre × loss lue du run_report.json normal."""
+    rp = cell_dir(model, ds, "normal") / "run_report.json"
+    if not rp.exists():
+        return None
+    try:
+        hp = json.loads(rp.read_text(encoding="utf-8")).get("hyperparameters", {})
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(hp, dict) or not hp:
+        return None
+    keys = []
+    for loss in LOSSES:
+        d = hp.get(loss)
+        if isinstance(d, dict):
+            for k in d:
+                if k not in keys:
+                    keys.append(k)
+    if not keys:
+        return None
+    rows = []
+    for k in keys:
+        row = {"hyperparamètre": k}
+        for loss in LOSSES:
+            d = hp.get(loss)
+            v = d.get(k, "—") if isinstance(d, dict) else "—"
+            row[loss] = f"{v:.4g}" if isinstance(v, float) else str(v)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def hp_defs_md(present_keys, glos) -> str:
+    """Définitions glossaire des hyperparamètres réellement présents (match par sous-chaîne)."""
+    out = []
+    for d in glos.get("hyperparametres", []):
+        nom = d["nom"]
+        if any(k in nom for k in present_keys):
+            note = f" ({d['note']})" if d.get("note") else ""
+            out.append(f"- **{nom}** · _{d.get('mit', '')}_ · plage `{d.get('plage', '—')}` — "
+                       f"{d.get('role', '')}{note}")
+    return "\n".join(out)
+
+
+def model_fanova_df(model, ds):
+    """Importance fANOVA (Optuna) par stratégie, lue dans optuna_{strategy}.json (mode tuned)."""
+    base = cell_dir(model, ds, "tuned")
+    strategies = ["bce_focal", "contrastive", "triplet"]
+    data, params = {}, []
+    for strat in strategies:
+        p = base / f"optuna_{strat}.json"
+        if not p.exists():
+            continue
+        try:
+            imp = json.loads(p.read_text(encoding="utf-8")).get("importance", {})
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(imp, dict) or not imp:
+            continue
+        data[strat] = imp
+        for k in imp:
+            if k not in params:
+                params.append(k)
+    if not data:
+        return None
+    params.sort(key=lambda k: max(data[s].get(k, 0) for s in data), reverse=True)
+    rows = []
+    for k in params:
+        row = {"hyperparamètre": k}
+        for strat in strategies:
+            v = data.get(strat, {}).get(k)
+            row[strat] = f"{v * 100:.1f}%" if isinstance(v, (int, float)) else "—"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def model_yaml_md(model, ds):
+    """Extrait réel du config/{ds}.yaml : models.{model}.training + bloc losses."""
+    p = CONFIG_DIR / f"{ds}.yaml"
+    if not p.exists():
+        return None
+    try:
+        cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError:
+        return None
+    mblock = (cfg.get("models", {}) or {}).get(model)
+    if not mblock:
+        return None
+    snippet = {
+        "models": {model: {"training": mblock.get("training", {})}},
+        "losses": cfg.get("losses", {}),
+    }
+    try:
+        return yaml.safe_dump(snippet, sort_keys=False, allow_unicode=True,
+                              default_flow_style=False)
+    except yaml.YAMLError:
+        return None
+
+
+# --------------------------------------------------------------------------- #
 # Vue d'ensemble
 # --------------------------------------------------------------------------- #
 def build_overview(fiches) -> pd.DataFrame:
@@ -445,6 +731,8 @@ def build_app() -> gr.Blocks:
     # Bilan comparatif transversal (frontmatter YAML retiré pour un rendu propre)
     _bilan_raw = read_text(BILAN_PATH)
     bilan_txt = _bilan_raw.split("---", 2)[2] if _bilan_raw.startswith("---") else _bilan_raw
+    # Glossaire théorie (source unique DRY). SYNTHESE.md reste un fichier (base des slides), sans onglet.
+    glos = load_glossaire()
 
     with gr.Blocks(title="Record Linkage PFE — Dashboard") as app:
         gr.Markdown(
@@ -474,6 +762,89 @@ def build_app() -> gr.Blocks:
             gr.Markdown(
                 bilan_txt if bilan_txt.strip()
                 else "_`resultats/BILAN.md` introuvable._")
+
+        # ---- Onglet : Théorie & Implémentation (glossaire.json + §1.0) ---- #
+        with gr.Tab("🔬 Théorie & Implémentation"):
+            gr.Markdown(
+                "# 🔬 Théorie & Implémentation\n"
+                "*Source unique (DRY) : `dashboard/glossaire.json` pour les briques/hyperparamètres/"
+                "acronymes, et le **§1.0** des fiches pour le forward pas-à-pas.*")
+            with gr.Accordion("A · Pipeline & split (zéro fuite)", open=False):
+                gr.Markdown(glossaire_pipeline_md(glos))
+            with gr.Accordion("📚 Datasets (restaurants · amazon · dblp)", open=False):
+                gr.Markdown(glossaire_datasets_md(glos))
+            with gr.Accordion("B · Du texte aux tokens (char · ngram · TF-IDF)", open=False):
+                gr.Markdown(glossaire_tokenisation_md(glos))
+            with gr.Accordion("B′ · Jetons spéciaux (PAD · UNK · BOS · EOS)", open=False):
+                gr.Markdown(glossaire_jetons_md(glos))
+            with gr.Accordion("C · Glossaire des briques (+ modèles, MIT)", open=False):
+                gr.Markdown(glossaire_briques_md(glos))
+            with gr.Accordion("🎯 Score : (cosinus+1)/2 vs sigmoid·temperature", open=False):
+                gr.Markdown(glossaire_scores_md(glos))
+            with gr.Accordion("🧮 Les 4 fonctions de perte (BCE · Focal · Contrastive · Triplet)",
+                              open=False):
+                gr.Markdown(glossaire_losses_md(glos))
+            with gr.Accordion("D · Glossaire des hyperparamètres (+ MIT, plages, importance)",
+                              open=False):
+                gr.Markdown(glossaire_hyperparams_md(glos))
+            with gr.Accordion("🩺 Statuts & décisions (GOOD/OVERFIT/UNDERFIT/COLLAPSE → "
+                              "DEPLOY/REVIEW/REJECT)", open=False):
+                gr.Markdown(glossaire_statuts_md(glos))
+            with gr.Accordion("E · Acronymes", open=False):
+                gr.Markdown(glossaire_acronymes_md(glos))
+            with gr.Accordion("🧪 Suivi d'expériences (MLflow & logs)", open=False):
+                gr.Markdown(glossaire_tracking_md(glos))
+
+            gr.Markdown(
+                "---\n## 🧩 Détail composé par modèle\n"
+                "*Hyperparamètres réels (`run_report.json`) × définitions (glossaire) × "
+                "forward pas-à-pas (§1.0 de la fiche).*")
+            th_sel = gr.Dropdown(models, label="Modèle",
+                                 value=models[0] if models else None)
+
+            @gr.render(inputs=th_sel)
+            def render_theorie(model):
+                if not model:
+                    gr.Markdown("Aucun modèle.")
+                    return
+                meta = fiches.get(model, {})
+                gr.Markdown(f"### ⏯️ Forward pass pas-à-pas — `{model}`")
+                steps = forward_steps(meta)
+                if steps:
+                    gr.Markdown("*Glisse pour dérouler le forward étape par étape "
+                                "(dimensions + « pourquoi »).*")
+                    stp = gr.Slider(1, len(steps), value=1, step=1, label="étape du forward")
+                    fout = gr.Markdown(forward_step_md(steps, 1))
+                    stp.change(lambda k, _s=steps: forward_step_md(_s, k), stp, fout)
+                else:
+                    gr.Markdown("_Pas de §1.0 forward dans cette fiche._")
+
+                for ds in ("restaurants", "amazon_google"):
+                    df = model_hp_df(model, ds)
+                    ytxt = model_yaml_md(model, ds)
+                    fdf = model_fanova_df(model, ds)
+                    if df is None and ytxt is None and fdf is None:
+                        continue
+                    gr.Markdown(f"---\n#### 🗂️ {DATASET_LABELS.get(ds, ds)}")
+                    if ytxt:
+                        with gr.Accordion(f"📄 YAML réel — config/{ds}.yaml "
+                                          f"(models.{model}.training + losses)", open=False):
+                            gr.Code(ytxt, language="yaml")
+                    if df is not None:
+                        with gr.Accordion("⚙️ Hyperparamètres actifs (par loss) + définitions",
+                                          open=False):
+                            gr.Dataframe(value=df, interactive=False, wrap=True)
+                            defs = hp_defs_md(set(df["hyperparamètre"]), glos)
+                            if defs:
+                                gr.Markdown("**Définitions (glossaire) :**\n\n" + defs)
+                    if fdf is not None:
+                        with gr.Accordion("📊 Importance fANOVA (Optuna tuned) — quel hyperparam "
+                                          "pilote la perf", open=False):
+                            gr.Markdown(
+                                "*Part de variance de la performance expliquée par chaque "
+                                "hyperparamètre (fANOVA, en %), par stratégie de tuning. "
+                                "Plus c'est haut, plus le réglage compte.*")
+                            gr.Dataframe(value=fdf, interactive=False, wrap=True)
 
         # ---- Onglet 2 : Détail par modèle (viewer hiérarchique) ------------- #
         with gr.Tab("🔬 Détail par modèle"):
@@ -603,7 +974,11 @@ def build_app() -> gr.Blocks:
                 "- **Dashboard** = lecture disque de TOUT : `bilan_4losses.log`, table 30 métriques, "
                 "`run_{loss}.log` complet (train/val/test), sweep de seuil interactif + explorateur FP/FN "
                 "(`predictions_{loss}.csv`), plots clés + voir tout, Optuna console + fANOVA, "
-                "comparaison globale (`comparison_master.md`).\n\n"
+                "comparaison globale (`comparison_master.md`).\n"
+                "- **📊 Bilan comparatif** (`BILAN.md`) · **🔬 Théorie & Implémentation** (`glossaire.json` : "
+                "pipeline, tokenisation, jetons spéciaux, briques, hyperparamètres + importance, acronymes ; "
+                "par modèle : YAML réel, hyperparams actifs, importance fANOVA, forward pas-à-pas depuis le §1.0 "
+                "des fiches). *(La synthèse narrative `SYNTHESE.md` reste un fichier, base des slides.)*\n\n"
                 "Ajouter un modèle = écrire sa fiche `resultats/{model}.md` ; les cellules détectées sur disque "
                 "s'affichent automatiquement. Modèles chargés : "
                 f"`{', '.join(models) if models else 'aucun'}`.")

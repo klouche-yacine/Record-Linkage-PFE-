@@ -45,7 +45,7 @@ amazon_google (hétérogène, test 588), dblp_acm (holdout cross-domain, 4448 pa
 | Rang | Modèle | composite normal | K-fold (best loss) | lecture |
 |------|--------|------------------|--------------------|---------|
 | 1 | char_lstm | 1.000 focal | — | non significatif (38) |
-| 2 | tfidf | 0.9879 triplet | tfidf bce 0.9756±0.023 | baseline très solide |
+| 2 | tfidf | 0.9879 triplet | tfidf bce 0.9577±0.049 (instable) | baseline solide au point, instable en K-fold |
 | 3 | char_cnn | 0.9856 focal | stable | conv char efficace |
 | … | char_transformer | 0.9419 | focal 0.870±0.030 | le plus régulier en K-fold |
 | … | rnn_attention | 0.9148 | **focal 0.949±0.034** | **K-fold le plus stable du projet** |
