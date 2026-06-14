@@ -56,7 +56,8 @@ datasets:
     recall: 0.9901
     n_sources: 2
     delta_normal: 0.107188        # composite(dblp focal 0.9543) − composite(source amazon focal 0.8471)
-    delta_tuned: null
+    delta_tuned: 0.140867         # composite(dblp tuned bce 0.9572) − composite(source amazon bce tuned 0.8163)
+    tuning_holdout_verdict: NEUTRE   # best tuné bce DBLP 0.9572 ≈ 0.9543 normal focal (+0.003) ; G22 quasi nul (±0.01)
     source_dataset: amazon_google
     verdict: ROBUSTE_PARTIEL
     sources:                      # 2-source holdout — delta par source × loss
@@ -70,14 +71,30 @@ datasets:
         focal:       {dblp: 0.9203, src: 1.0000, delta: -0.080}   # focal resto parfait → ne peut que descendre
         contrastive: {dblp: 0.9355, src: 0.8225, delta: +0.113}
         triplet:     {dblp: 0.9213, src: 0.9102, delta: +0.011}
-    champion_cross_source: bce   # seul Δ+ depuis les 2 sources sans collapse (focal Δ− depuis resto)
+    sources_tuned:                # 2-source holdout TUNED (poids + vocab source TUNÉS)
+      amazon_google:
+        bce:         {dblp: 0.9572, src: 0.8163, delta: +0.141}
+        focal:       {dblp: 0.9456, src: 0.8227, delta: +0.123}
+        contrastive: {dblp: 0.8666, src: 0.8092, delta: +0.057}   # reste collapse prec 0.50
+        triplet:     {dblp: 0.8927, src: 0.8336, delta: +0.059}   # prec 0.58 — sur-prédit
+      restaurants:
+        bce:         {dblp: 0.9136, src: 0.9753, delta: -0.062}
+        focal:       {dblp: 0.9321, src: 0.8921, delta: +0.040}
+        contrastive: {dblp: 0.9552, src: 0.8848, delta: +0.070}
+        triplet:     {dblp: 0.9029, src: 1.0000, delta: -0.097}
+    delta_tuned_vs_normal:        # G22 — composite(dblp tuned) − composite(dblp normal), source amazon
+      bce: +0.0038
+      focal: -0.0087
+      contrastive: +0.0029
+      triplet: -0.0101
+    champion_cross_source: bce   # normal : bce seul Δ+ propre 2 sources ; tuned : bce devient best (DBLP 0.9572) mais Δ− depuis resto
 champion_par_dataset:
   restaurants: focal
   amazon_google: focal
   dblp_holdout: focal
 tuning:
   disponible: [amazon_google, restaurants]
-  manquant: [dblp_holdout]
+  manquant: []
   optuna_trials:
     amazon_google: {bce_focal: 11, contrastive: 18, triplet: 10}
     restaurants:   {bce_focal: 35, contrastive: 47, triplet: 40}
@@ -85,7 +102,7 @@ tuning:
 runs_disponibles:
   restaurants: {normal: true, tuned: true, cv: true}
   amazon_google: {normal: true, tuned: true, cv: false}
-  dblp_acm: {holdout_normal: true, holdout_tuned: false}
+  dblp_acm: {holdout_normal: true, holdout_tuned: true}
 date_audit: 2026-06-13
 ---
 
@@ -131,7 +148,7 @@ ce contraste qui **motive char_bilstm** (#6, ajoute la bidirectionnalité) et **
 |---------|----------|-----------------------|-----------------------------------|---------------|
 | **restaurants** | **DEPLOY** | focal **1.0000** (parfait) | **les 4 losses** ✓ (focal parfait) | **#1 du projet** — le LSTM excelle sur texte court |
 | **amazon_google** | **REVIEW** ⚠ | focal 0.8471 (acc 0.867 / prec 0.811 / rec 0.786) | **focal seule** (de justesse) — contrastive **COLLAPSE** | Le LSTM unidir. **peine sur les descriptions longues** |
-| **dblp (holdout)** | **ROBUSTE (partiel)** | focal 0.9543 · Δ=**+0.107** | bce / focal ✓ — contrastive/triplet **collapse** | bce/focal transfèrent ; les losses metric **s'effondrent** |
+| **dblp (holdout)** | **ROBUSTE (partiel)** | focal 0.9543 · Δ=**+0.107** | bce / focal ✓ — contrastive/triplet **collapse** | bce/focal transfèrent ; les losses metric **s'effondrent** ; **tuning NEUTRE** (bce tuné 0.9572) |
 
 **Verdict modèle.** **char_lstm est le modèle le plus "à deux visages" du projet.** Sur **restaurants** (noms/adresses
 courts), le LSTM unidirectionnel + mean_pool capture parfaitement la séquence de caractères → **focal atteint 1.0000,
@@ -481,7 +498,7 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 
 > **DBLP-ACM évalué depuis 2 sources** (cf. §5 — protocole datasets). `delta = composite(dblp via vocab source) −
 > composite(source)`. `run_report.json` : `delta_generalization` = amazon ; `delta_restaurants` +
-> `composite_restaurants_ref` = restaurants. HOLDOUT-TUNED 0/11.
+> `composite_restaurants_ref` = restaurants. DBLP évalué en **2 modes** : HOLDOUT-NORMAL **et** HOLDOUT-TUNED (G22).
 
 ### Les 2 sources côte à côte (vocab amazon char · vocab restaurants char)
 
@@ -502,7 +519,24 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 - **contrastive : le collapse amazon SE PROPAGE à DBLP** (prec 0.50, prédit tout positif) — la composite "0.8636" est
   trompeuse (AUC 0.99 mais aucun seuil utilisable). Ne jamais déployer la contrastive char_lstm en cross-domain.
 - **triplet sur-prédit** (prec 0.614). → **ROBUSTE partiel : holdout char_lstm = bce ou focal uniquement.**
-- **HOLDOUT-TUNED (0/11)** : Δ_tuned non calculable → G22 partiel.
+### HOLDOUT-TUNED — le tuning aide-t-il à généraliser ? (poids des sources TUNÉS · G22 complet)
+
+| Loss | DBLP·amz tuned | src amz tuned | **Δ_amz** | DBLP·rest tuned | src rest tuned | **Δ_rest** | Δ vs normal (amz) |
+|------|----------------|---------------|-----------|-----------------|----------------|------------|-------------------|
+| **bce ★ (tuned)** | 0.9572 | 0.8163 | **+0.141** | 0.9136 | 0.9753 | −0.062 | +0.004 |
+| focal | 0.9456 | 0.8227 | **+0.123** | 0.9321 | 0.8921 | **+0.040** | −0.009 |
+| contrastive | 0.8666 | 0.8092 | +0.057 | 0.9552 | 0.8848 | **+0.070** | +0.003 |
+| triplet | 0.8927 | 0.8336 | +0.059 | 0.9029 | 1.0000 | −0.097 | −0.010 |
+
+**Verdict HOLDOUT-TUNED : NEUTRE.** Le tuning ne change pas le diagnostic cross-domain :
+- **bce devient le meilleur holdout tuné** (DBLP 0.9572) — quasi identique au 0.9543 de focal normal (+0.003 composite,
+  G22 +0.004). Le tuning ne fait que confirmer bce/focal comme losses transférables.
+- **Le collapse contrastive char persiste en tuned** : DBLP 0.8666 avec prec ≈ 0.50 (tout prédit positif). Le tuning ne
+  répare PAS le collapse char amazon — c'est cohérent avec l'arc narratif du projet (seul le vocab **ngram** le sauve,
+  cf. ngram_lstm). G22 contrastive ≈ 0 (+0.003) : ni mieux ni pire.
+- **focal reste asymétrique** (amazon +0.123, restaurants +0.040 cette fois positif car la source focal restaurants tunée
+  est descendue de 1.0 à 0.892 → marge de généralisation rétablie).
+- **Bilan** : holdout char_lstm = **bce ou focal**, tuné ou non (équivalents) ; jamais contrastive/triplet.
 
 ### Graphiques holdout DBLP (G18-G22 — générés sur disque)
 
@@ -512,6 +546,8 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 | **G18** — dégradation par métrique | **G19** — décalage de distribution (bce/focal : matches DBLP > 0.85 ; contrastive : tout collapsé) |
 | ![G20 transfert de seuil](../results/cpu/dblp_acm/char_lstm/normal/plots/G20_threshold_transfer.png) | ![G21 delta par source/loss](../results/cpu/dblp_acm/char_lstm/normal/plots/G21_delta_by_source_loss.png) |
 | **G20** — drift du seuil cross-domain | **G21** — delta par source × loss : bce robuste 2 sources, contrastive/triplet fragiles |
+| ![G22 delta normal vs tuned](../results/cpu/dblp_acm/char_lstm/tuned/plots/G22_delta_normal_vs_tuned.png) | |
+| **G22** — généralisation normal vs tuned (COMPLET) : barres quasi égales (±0.01) → tuning NEUTRE ; collapse contrastive persiste | |
 
 ---
 
@@ -535,7 +571,7 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 |---------|----------|--------------------|-----------|
 | restaurants | **DEPLOY** | focal (normal 1.0 — **ne pas tuner**) | surveiller K-fold INSTABLE (volatilité 38 paires) |
 | amazon_google | **REVIEW** ⚠ | focal (0.8471, seul à tenir l'objectif) | **proscrire contrastive** ; envisager BiLSTM pour le texte long |
-| dblp (holdout) | **ROBUSTE (partiel)** | bce (robuste 2 sources) ou focal (depuis amazon) | **jamais** contrastive/triplet en cross-domain |
+| dblp (holdout) | **ROBUSTE (partiel)** | bce (tuné DBLP 0.9572) ou focal (depuis amazon) | **jamais** contrastive/triplet en cross-domain ; tuning NEUTRE |
 
 ### Méthodologie d'analyse (4 niveaux)
 1. **NORMAL** : apprentissage (§1, dont le collapse contrastive amazon), résultats test (§2), seuil objectif (§4),
@@ -543,7 +579,8 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 2. **TUNED** : TPE actif (10-47 trials), Δ normal→tuned, fANOVA, logs console (§5) — montre la limite architecturale.
 3. **HOLDOUT-NORMAL (2 sources)** : delta par loss × 2 vocabulaires (§6), plots G18-G22 — bce robuste, contrastive
    collapsé cross-domain.
-4. **HOLDOUT-TUNED** : absent (0/11) → limite identifiée.
+4. **HOLDOUT-TUNED (2 sources)** : FAIT — Δtuned par loss × 2 vocabulaires (§6), G22 complet, verdict NEUTRE
+   (bce tuné DBLP 0.9572 ≈ focal normal 0.9543 ; collapse contrastive char persiste).
 
 ### Limites / à compléter
 - **amazon = REVIEW** : limite **architecturale** (LSTM unidir. sur longues séquences) — non corrigeable par tuning.
@@ -551,7 +588,8 @@ normal est déjà à 1.0** (ou study `focal` dédié). Le tuning *aide* triplet 
 - **contrastive = collapse structurel irréparable** sur amazon ET dblp (1ère vraie limite irrécupérable du projet).
 - **focal cassée au tuning** sur les 2 datasets (piège `bce_focal`) → action §7.
 - **K-fold INSTABLE** sur restaurants (focal champion ponctuel mais std 0.068) : le 1.0000 est partiellement chanceux.
-- **holdout-tuned : 0/11** → §6 Δtuned vide, G22 partiel.
+- **holdout-tuned : FAIT** → §6 Δtuned rempli (bce tuné DBLP 0.9572, NEUTRE), G22 complet. Le tuning ne répare pas le
+  collapse contrastive char (prec 0.50 sur DBLP) → confirme que seul le vocab ngram le corrige (cf. ngram_lstm).
 
 ---
 *Sources disque : metrics.json · predictions_{loss}.csv · run_{loss}.log (train/val/test) · bilan_4losses.log ·

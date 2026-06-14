@@ -56,7 +56,8 @@ datasets:
     recall: 0.9910
     n_sources: 2                 # DBLP évalué via vocab amazon ET vocab restaurants
     delta_normal: 0.062229        # composite(dblp 0.9880) − composite(source amazon contrastive 0.9257)
-    delta_tuned: null             # holdout-tuned 0/11 — non produit
+    delta_tuned: 0.008420         # composite(dblp tuned contrastive 0.9578) − composite(source amazon contrastive tuned 0.9494)
+    tuning_holdout_verdict: NUIT  # toutes losses régressent sur DBLP (G22 : −0.019 à −0.030) ; champion 0.9880 → 0.9578
     source_dataset: amazon_google
     verdict: ROBUSTE              # le MEILLEUR holdout du projet (0.9880) — robuste depuis LES 2 sources
     sources:                      # 2-source holdout — delta par source × loss (TOUS POSITIFS)
@@ -70,14 +71,30 @@ datasets:
         focal:       {dblp: 0.9521, src: 0.9317, delta: +0.020}
         contrastive: {dblp: 0.9623, src: 0.9591, delta: +0.003}
         triplet:     {dblp: 0.9791, src: 0.9735, delta: +0.006}
-    champion_cross_source: contrastive   # toutes losses Δ+ depuis les 2 sources ; contrastive le plus haut
+    sources_tuned:                # 2-source holdout TUNED (poids + vocab source TUNÉS)
+      amazon_google:
+        bce:         {dblp: 0.9480, src: 0.8992, delta: +0.049}
+        focal:       {dblp: 0.9548, src: 0.9017, delta: +0.053}
+        contrastive: {dblp: 0.9578, src: 0.9494, delta: +0.008}
+        triplet:     {dblp: 0.9494, src: 0.9410, delta: +0.008}
+      restaurants:
+        bce:         {dblp: 0.9489, src: 1.0000, delta: -0.051}
+        focal:       {dblp: 0.9489, src: 1.0000, delta: -0.051}
+        contrastive: {dblp: 0.9822, src: 0.9602, delta: +0.022}
+        triplet:     {dblp: 0.8905, src: 1.0000, delta: -0.109}
+    delta_tuned_vs_normal:        # G22 — composite(dblp tuned) − composite(dblp normal), source amazon
+      bce: -0.0284
+      focal: -0.0293
+      contrastive: -0.0302
+      triplet: -0.0191
+    champion_cross_source: contrastive   # toutes losses Δ+ depuis les 2 sources (normal) ; seul contrastive reste Δ+ 2 sources en tuned
 champion_par_dataset:
   restaurants: triplet
   amazon_google: triplet          # normal ; contrastive en tuned (0.9494)
   dblp_holdout: contrastive
 tuning:
   disponible: [amazon_google, restaurants]
-  manquant: [dblp_holdout]
+  manquant: []
   optuna_trials:
     amazon_google: {bce_focal: 13, contrastive: 27, triplet: 26}
     restaurants:   {bce_focal: 42, contrastive: 67, triplet: 68}
@@ -85,8 +102,8 @@ tuning:
 runs_disponibles:
   restaurants: {normal: true, tuned: true, cv: true}
   amazon_google: {normal: true, tuned: true, cv: false}
-  dblp_acm: {holdout_normal: true, holdout_tuned: false}
-date_audit: 2026-06-12
+  dblp_acm: {holdout_normal: true, holdout_tuned: true}
+date_audit: 2026-06-13
 ---
 
 # ngram_cnn — CNN convolutionnel n-gramme Siamese (★★ · MIT L1+L2)
@@ -135,7 +152,7 @@ n-grammes la même invariance en position que char_cnn → robustesse K-fold + c
 |---------|----------|-----------------------|-----------------------------------|---------------|
 | **restaurants** | **DEPLOY** | triplet 0.9735 (acc 0.974 / prec **1.00** / rec 0.938) | **les 4 losses** ✓ | Excellent ; **aucun collapse**, K-fold STABLE |
 | **amazon_google** | **DEPLOY** | triplet 0.9468 (acc 0.937 / prec 0.870 / rec 0.954) | **les 4 losses** ✓ au seuil 0.70 | **#1 du projet** ; tuning AMBIVALENT (contrastive ↑, bce/focal ↓) |
-| **dblp (holdout)** | **ROBUSTE** | contrastive **0.9880** · Δ=**+0.062** | **les 4 losses** ✓ | **Meilleur holdout du projet**, robuste depuis **les 2 sources** |
+| **dblp (holdout)** | **ROBUSTE** | contrastive **0.9880** · Δ=**+0.062** | **les 4 losses** ✓ | **Meilleur holdout du projet**, robuste depuis **les 2 sources** ; **tuning NUIT** (−0.030 → garder le normal) |
 
 **Verdict modèle.** **C'est le meilleur modèle du projet, toutes catégories confondues.** Il est **#1 sur amazon**
 (triplet normal 0.9468, contrastive tuned **0.9494** = composite record du projet), produit le **meilleur holdout DBLP**
@@ -500,7 +517,8 @@ quand le seuil optimisé est trop haut** (0.781 amazon vs 0.758 restaurants).
 > **DBLP-ACM est un holdout évalué depuis 2 sources distinctes** (cf. §5 — protocole datasets). Chaque source **ré-encode
 > DBLP avec SON vocabulaire et SES poids** → **2 deltas indépendants** par loss. `delta = composite(dblp via vocab
 > source) − composite(source sur son propre test)`. `run_report.json` : `delta_generalization` = source amazon ;
-> `delta_restaurants` + `composite_restaurants_ref` = source restaurants. Mode HOLDOUT-NORMAL ; HOLDOUT-TUNED 0/11.
+> `delta_restaurants` + `composite_restaurants_ref` = source restaurants. DBLP évalué en **2 modes** : HOLDOUT-NORMAL
+> (poids normaux) **et** HOLDOUT-TUNED (poids tunés) — comparés ci-dessous (G22).
 
 ### Les 2 sources côte à côte (vocab amazon ngram · vocab restaurants ngram) — **TOUS LES DELTAS POSITIFS**
 
@@ -523,7 +541,24 @@ quand le seuil optimisé est trop haut** (0.781 amazon vs 0.758 restaurants).
   (titres/auteurs/venue) est dense en n-grammes propres → discrimination immédiate.
 - **contrastive est le champion cross-source** (DBLP 0.9880 depuis amazon, 0.9623 depuis restaurants) : robuste **et**
   le plus haut. C'est le choix de production cross-domain le plus défendable du projet.
-- **HOLDOUT-TUNED (0/11)** : Δ_tuned non calculable → G22 partiel. À produire après le tuned des 11 modèles.
+### HOLDOUT-TUNED — le tuning aide-t-il à généraliser ? (poids des sources TUNÉS · G22 complet)
+
+| Loss | DBLP·amz tuned | src amz tuned | **Δ_amz** | DBLP·rest tuned | src rest tuned | **Δ_rest** | Δ vs normal (amz) |
+|------|----------------|---------------|-----------|-----------------|----------------|------------|-------------------|
+| bce | 0.9480 | 0.8992 | **+0.049** | 0.9489 | 1.0000 | −0.051 | −0.028 |
+| focal | 0.9548 | 0.9017 | **+0.053** | 0.9489 | 1.0000 | −0.051 | −0.029 |
+| **contrastive ★** | 0.9578 | 0.9494 | +0.008 | 0.9822 | 0.9602 | **+0.022** | **−0.030** |
+| triplet | 0.9494 | 0.9410 | +0.008 | 0.8905 | 1.0000 | −0.109 | −0.019 |
+
+**Verdict HOLDOUT-TUNED : NUIT (le tuning dégrade le meilleur holdout du projet).**
+- **Les 4 losses régressent sur DBLP** une fois le modèle source tuné (G22 : −0.019 à −0.030). Le champion contrastive
+  chute de **0.9880 → 0.9578** (−0.030) : le tuning a optimisé pour le test source amazon (contrastive 0.9257→0.9494),
+  ce qui a **réduit la marge de généralisation** vers DBLP. Classique sur-ajustement au domaine source.
+- **La robustesse 2-sources se perd partiellement** : en normal les 8 deltas étaient positifs ; en tuned seul
+  **contrastive** reste Δ+ depuis les 2 vocabulaires (amazon +0.008, restaurants +0.022). bce/focal/triplet deviennent
+  négatifs depuis restaurants (source tunée saturée à 1.0 sur 38 paires → écart artificiel).
+- **Bilan production** : pour le cross-domain, **garder le modèle NORMAL contrastive** (DBLP 0.9880) — c'est le meilleur
+  transfert du projet, et le tuning ne fait que le dégrader. Le tuning ne sert qu'intra-domaine (§5).
 
 ### Graphiques holdout DBLP (G18-G22 — générés sur disque)
 
@@ -533,6 +568,8 @@ quand le seuil optimisé est trop haut** (0.781 amazon vs 0.758 restaurants).
 | **G18** — dégradation par métrique (ici : *amélioration* source → DBLP) | **G19** — décalage de distribution : les matches DBLP piquent net (>0.85) |
 | ![G20 transfert de seuil](../results/cpu/dblp_acm/ngram_cnn/normal/plots/G20_threshold_transfer.png) | ![G21 delta par source/loss](../results/cpu/dblp_acm/ngram_cnn/normal/plots/G21_delta_by_source_loss.png) |
 | **G20** — drift du seuil cross-domain (faible) | **G21** — delta par source × loss : **+ depuis les 2 vocabulaires** (robustesse totale) |
+| ![G22 delta normal vs tuned](../results/cpu/dblp_acm/ngram_cnn/tuned/plots/G22_delta_normal_vs_tuned.png) | |
+| **G22** — généralisation normal vs tuned (COMPLET) : les 4 barres tuned baissent (−0.019 à −0.030) → le tuning NUIT au transfert | |
 
 ---
 
@@ -556,18 +593,20 @@ quand le seuil optimisé est trop haut** (0.781 amazon vs 0.758 restaurants).
 |---------|----------|--------------------|-----------|
 | restaurants | **DEPLOY** | triplet (composite, prec 1.0) ou focal (plus stable K-fold) | rien à corriger |
 | amazon_google | **DEPLOY** | **contrastive tuned (0.9494, record)** ou triplet normal (0.9468) | ne pas appliquer le tuned bce/focal (seuil 0.781) |
-| dblp (holdout) | **ROBUSTE** | **contrastive (0.9880, meilleur holdout du projet)** | déployable depuis les 2 sources |
+| dblp (holdout) | **ROBUSTE** | **contrastive NORMAL (0.9880, meilleur holdout du projet)** | déployable depuis les 2 sources ; **ne pas tuner** pour le cross-domain (tuning NUIT, −0.030) |
 
 ### Méthodologie d'analyse (4 niveaux)
 1. **NORMAL** (resto + amazon) : apprentissage (§1), résultats test (§2), seuil objectif (§4), CI/K-fold (§3), plots.
 2. **TUNED** (resto + amazon) : TPE actif (13-68 trials), Δ normal→tuned, fANOVA, best trial, top-5, logs console (§5).
 3. **HOLDOUT-NORMAL (2 sources)** : delta par loss × 2 vocabulaires (§6), plots G18-G22, verdict ROBUSTE (8 deltas +).
-4. **HOLDOUT-TUNED** : absent (0/11) → limite identifiée.
+4. **HOLDOUT-TUNED (2 sources)** : FAIT — Δtuned par loss × 2 vocabulaires (§6), G22 complet, verdict NUIT
+   (les 4 losses régressent sur DBLP ; champion contrastive 0.9880 → 0.9578).
 
 ### Limites / à compléter
 - **tuning amazon AMBIVALENT** : contrastive record (+0.024) mais bce/focal régressent (étude `bce_focal` seuil 0.781) →
   action §7 (scinder bce_focal ou re-seuiller).
-- **holdout-tuned : 0/11** → §6 Δtuned vide, G22 partiel (à produire après le tuned des 11 modèles).
+- **holdout-tuned : FAIT** → §6 Δtuned rempli, G22 complet. Verdict NUIT : le tuning dégrade les 4 losses sur DBLP
+  (champion contrastive 0.9880 → 0.9578) → pour le cross-domain, déployer le modèle NORMAL, pas le tuné.
 - **résidu d'erreur** : abréviations (« dlx », « qckbks ») et espacement (« omni web ») non normalisés par le n-gramme.
 
 ---

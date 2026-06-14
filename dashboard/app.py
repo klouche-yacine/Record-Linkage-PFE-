@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 FICHES_DIR = ROOT / "resultats"
 RESULTS_DIR = ROOT / "results" / "cpu"
 COMPARISON_MASTER = RESULTS_DIR / "comparison_master.md"
+BILAN_PATH = FICHES_DIR / "BILAN.md"
 
 DATASET_LABELS = {
     "restaurants": "Restaurants",
@@ -441,6 +442,9 @@ def build_app() -> gr.Blocks:
     all_dec = ["DEPLOY", "ROBUSTE", "REVIEW", "FRAGILE", "REJECT", "REWORK"]
     n_deploy = int(overview["Décision"].str.contains("DEPLOY").sum()) if not overview.empty else 0
     comparison_master_txt = read_text(COMPARISON_MASTER)
+    # Bilan comparatif transversal (frontmatter YAML retiré pour un rendu propre)
+    _bilan_raw = read_text(BILAN_PATH)
+    bilan_txt = _bilan_raw.split("---", 2)[2] if _bilan_raw.startswith("---") else _bilan_raw
 
     with gr.Blocks(title="Record Linkage PFE — Dashboard") as app:
         gr.Markdown(
@@ -464,6 +468,12 @@ def build_app() -> gr.Blocks:
             with gr.Accordion("🏆 Vue comparative globale — comparison_master.md (ranking des 11 modèles)",
                               open=False):
                 gr.Markdown(comparison_master_txt)
+
+        # ---- Onglet : Bilan comparatif (fiche transversale BILAN.md) -------- #
+        with gr.Tab("📊 Bilan comparatif"):
+            gr.Markdown(
+                bilan_txt if bilan_txt.strip()
+                else "_`resultats/BILAN.md` introuvable._")
 
         # ---- Onglet 2 : Détail par modèle (viewer hiérarchique) ------------- #
         with gr.Tab("🔬 Détail par modèle"):

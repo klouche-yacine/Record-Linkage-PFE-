@@ -56,7 +56,8 @@ datasets:
     recall: 0.9960
     n_sources: 2                 # DBLP évalué via vocab amazon ET vocab restaurants
     delta_normal: 0.085304        # composite(dblp 0.9726) − composite(source amazon bce 0.8873)
-    delta_tuned: null             # holdout-tuned 0/11 — non produit
+    delta_tuned: 0.106528         # composite(dblp tuned focal 0.9783) − composite(source amazon focal tuned 0.8718)
+    tuning_holdout_verdict: AIDE_LÉGER   # focal devient best (DBLP 0.9783 > 0.9726 normal, +0.006) ; contrastive lui régresse (−0.061)
     source_dataset: amazon_google
     verdict: ROBUSTE_ASYMÉTRIQUE
     sources:                      # 2-source holdout — delta par source × loss
@@ -70,14 +71,30 @@ datasets:
         focal:       {dblp: 0.8626, src: 0.9856, delta: -0.123}
         contrastive: {dblp: 0.8658, src: 0.9742, delta: -0.108}
         triplet:     {dblp: 0.8647, src: 0.9742, delta: -0.109}
-    champion_cross_source: aucune   # aucune loss Δ+ depuis les 2 sources (amazon + / restaurants −)
+    sources_tuned:                # 2-source holdout TUNED (poids + vocab source TUNÉS)
+      amazon_google:
+        bce:         {dblp: 0.9689, src: 0.9070, delta: +0.062}
+        focal:       {dblp: 0.9783, src: 0.8718, delta: +0.107}
+        contrastive: {dblp: 0.8991, src: 0.9002, delta: -0.001}
+        triplet:     {dblp: 0.9408, src: 0.9227, delta: +0.018}
+      restaurants:
+        bce:         {dblp: 0.8626, src: 1.0000, delta: -0.137}
+        focal:       {dblp: 0.8630, src: 0.9867, delta: -0.124}
+        contrastive: {dblp: 0.8670, src: 1.0000, delta: -0.133}
+        triplet:     {dblp: 0.8601, src: 1.0000, delta: -0.140}
+    delta_tuned_vs_normal:        # G22 — composite(dblp tuned) − composite(dblp normal), source amazon
+      bce: -0.0037
+      focal: +0.0125
+      contrastive: -0.0614
+      triplet: -0.0046
+    champion_cross_source: aucune   # aucune loss Δ+ depuis les 2 sources (amazon + / restaurants −) — idem en tuned
 champion_par_dataset:
   restaurants: focal
   amazon_google: triplet
   dblp_holdout: bce
 tuning:
   disponible: [amazon_google, restaurants]
-  manquant: [dblp_holdout]
+  manquant: []
   optuna_trials:
     amazon_google: {bce_focal: 8, contrastive: 11, triplet: 14}
     restaurants:   {bce_focal: 37, contrastive: 65, triplet: 65}
@@ -85,8 +102,8 @@ tuning:
 runs_disponibles:
   restaurants: {normal: true, tuned: true, cv: true}
   amazon_google: {normal: true, tuned: true, cv: false}
-  dblp_acm: {holdout_normal: true, holdout_tuned: false}
-date_audit: 2026-06-12
+  dblp_acm: {holdout_normal: true, holdout_tuned: true}
+date_audit: 2026-06-13
 ---
 
 # char_cnn — CNN convolutionnel Siamese (★★ · MIT L1+L2)
@@ -135,7 +152,7 @@ amazon** a corrigé un sous-dimensionnement sur descriptions longues.
 |---------|----------|-----------------------|-----------------------------------|---------------|
 | **restaurants** | **DEPLOY** | focal 0.9856 (acc 0.974 / prec 0.941 / rec 1.00) | **les 4 losses** ✓ (focal et triplet en tête) | Excellent ; **aucun collapse**, K-fold **TRÈS STABLE** |
 | **amazon_google** | **DEPLOY** | triplet 0.8883 (acc 0.893 / prec 0.834 / rec 0.847) | **les 4 losses** ✓ au seuil 0.70 | Solide ; le **tuning aide réellement** (triplet → 0.9227) |
-| **dblp (holdout)** | **ROBUSTE (asymétrique)** | bce 0.9726 · Δ=**+0.085** (source amazon) | bce / focal / contrastive ✓ | **Généralise mieux** depuis amazon, **se spécialise** depuis restaurants |
+| **dblp (holdout)** | **ROBUSTE (asymétrique)** | bce 0.9726 · Δ=**+0.085** (source amazon) | bce / focal / contrastive ✓ | **Généralise mieux** depuis amazon, **se spécialise** depuis restaurants ; **tuning AIDE focal** (tuné 0.9783) |
 
 **Verdict modèle.** Premier modèle neuronal, **fiable et sans pathologie** : **les 16 cellules normal+tuned sont GOOD,
 aucun COLLAPSE**, contrairement à la baseline tfidf (bce/triplet en collapse sur amazon). Sa vraie force n'est pas le
@@ -525,8 +542,8 @@ régression est en soi une preuve de robustesse du modèle.
 > **DBLP-ACM est un holdout évalué depuis 2 sources distinctes** (cf. §5 — protocole datasets). Chaque source **ré-encode
 > DBLP avec SON propre vocabulaire et SES poids** → **2 deltas indépendants** par loss. `delta = composite(dblp via vocab
 > source) − composite(source sur son propre test)`. Tout est dans `run_report.json` (`delta_generalization` = source
-> amazon ; `delta_restaurants` + `composite_restaurants_ref` = source restaurants). Mode HOLDOUT-NORMAL ; HOLDOUT-TUNED
-> non produit (0/11).
+> amazon ; `delta_restaurants` + `composite_restaurants_ref` = source restaurants). DBLP est évalué en **2 modes** :
+> HOLDOUT-NORMAL (poids normaux des sources) **et** HOLDOUT-TUNED (poids tunés) — comparés ci-dessous via G22.
 
 ### Les 2 sources côte à côte (vocab amazon char · vocab restaurants char)
 
@@ -553,7 +570,25 @@ régression est en soi une preuve de robustesse du modèle.
 - **Le sens du transfert dépend de la richesse du domaine source.** Source riche (amazon, texte long) → généralise vers
   un domaine plus simple. Source pauvre (restaurants, texte court) → ne couvre pas un domaine plus riche. Plot **G19** :
   depuis amazon, les matches DBLP piquent net (>0.85) ; depuis restaurants, la distribution est plus floue.
-- **HOLDOUT-TUNED (0/11)** : Δ_tuned non calculable → G22 partiel. À produire après le tuned des 11 modèles.
+### HOLDOUT-TUNED — le tuning aide-t-il à généraliser ? (poids des sources TUNÉS · G22 complet)
+
+| Loss | DBLP·amz tuned | src amz tuned | **Δ_amz** | DBLP·rest tuned | src rest tuned | **Δ_rest** | Δ vs normal (amz) |
+|------|----------------|---------------|-----------|-----------------|----------------|------------|-------------------|
+| bce | 0.9689 | 0.9070 | **+0.062** | 0.8626 | 1.0000 | **−0.137** 🔴 | −0.004 |
+| **focal ★ (tuned)** | 0.9783 | 0.8718 | **+0.107** | 0.8630 | 0.9867 | **−0.124** 🔴 | **+0.013** |
+| contrastive | 0.8991 | 0.9002 | −0.001 | 0.8670 | 1.0000 | **−0.133** 🔴 | **−0.061** |
+| triplet | 0.9408 | 0.9227 | +0.018 | 0.8601 | 1.0000 | **−0.140** 🔴 | −0.005 |
+
+**Verdict HOLDOUT-TUNED : AIDE LÉGER (mais l'asymétrie 2-sources demeure).**
+- Le tuning **promeut focal en meilleur transfert** : DBLP·amz 0.9783 > 0.9726 du bce normal (+0.006 composite), et focal
+  gagne +0.013 vs son propre run normal (G22). C'est le seul gain net du tuning ici.
+- En sens inverse, **le tuning casse contrastive en cross-domain** : Δ_amz passe de +0.156 (normal) à −0.001 (DBLP 0.8991),
+  régression −0.061 (G22) — le tuning a sur-spécialisé contrastive sur amazon (source 0.804→0.900) au prix du transfert.
+- **L'asymétrie amazon (+) / restaurants (−) est INCHANGÉE** par le tuning : depuis restaurants, les 4 losses restent à
+  ~0.86 (Δ −0.124 à −0.140) car la source restaurants tunée monte à composite 1.0 (test 38 paires) → l'écart se creuse.
+  La signature « spécialisé au domaine source » de char_cnn (§ ci-dessus) **n'est pas un artefact du non-tuning**.
+- **Bilan production** : adopter **focal tuné depuis amazon** (DBLP 0.9783) si la cible est proche du domaine amazon ;
+  ne jamais déployer la variante restaurants en cross-domain (tuned comme normal).
 
 ### Graphiques holdout DBLP (G18-G22 — générés sur disque)
 
@@ -563,6 +598,8 @@ régression est en soi une preuve de robustesse du modèle.
 | **G18** — dégradation par métrique (source → DBLP) | **G19** — décalage de distribution : depuis amazon les matches DBLP piquent > 0.85 |
 | ![G20 transfert de seuil](../results/cpu/dblp_acm/char_cnn/normal/plots/G20_threshold_transfer.png) | ![G21 delta par source/loss](../results/cpu/dblp_acm/char_cnn/normal/plots/G21_delta_by_source_loss.png) |
 | **G20** — drift du seuil cross-domain | **G21** — delta par source × loss : **+ depuis amazon, − depuis restaurants** (asymétrie) |
+| ![G22 delta normal vs tuned](../results/cpu/dblp_acm/char_cnn/tuned/plots/G22_delta_normal_vs_tuned.png) | |
+| **G22** — généralisation normal vs tuned (COMPLET) : focal monte (+0.013), contrastive chute (−0.061) | |
 
 ---
 
@@ -587,7 +624,7 @@ régression est en soi une preuve de robustesse du modèle.
 |---------|----------|--------------------|-----------|
 | restaurants | **DEPLOY** | focal (composite + recall 1.0) ou contrastive (plus stable K-fold) | re-seuil contrastive/triplet à 0.75 |
 | amazon_google | **DEPLOY** | **triplet** (normal 0.888 → **tuned 0.923**, objectif strict tenu) | adopter le tuned (gain réel) |
-| dblp (holdout) | **ROBUSTE (asymétrique)** | bce (source **amazon** uniquement) | **ne pas** utiliser le modèle restaurants en cross-domain |
+| dblp (holdout) | **ROBUSTE (asymétrique)** | **focal tuné** (source **amazon**, DBLP 0.9783) | **ne pas** utiliser le modèle restaurants en cross-domain ; tuning AIDE focal |
 
 ### Méthodologie d'analyse (4 niveaux)
 1. **NORMAL** (resto + amazon) : apprentissage (§1, run logs PARTIE 1/2/3), résultats test (§2), seuil objectif (§4),
@@ -595,13 +632,15 @@ régression est en soi une preuve de robustesse du modèle.
 2. **TUNED** (resto + amazon) : TPE actif (8-65 trials), Δ normal→tuned, fANOVA, best trial, top-5, logs console (§5).
 3. **HOLDOUT-NORMAL (2 sources)** : delta par loss × 2 vocabulaires (amazon + restaurants, §6), plots G18-G22,
    verdict ROBUSTE asymétrique.
-4. **HOLDOUT-TUNED** : absent (0/11) → limite identifiée.
+4. **HOLDOUT-TUNED (2 sources)** : FAIT — Δtuned par loss × 2 vocabulaires (§6), G22 complet, verdict AIDE LÉGER
+   (focal tuné DBLP 0.9783 > 0.9726 normal ; asymétrie amazon+/restaurants− inchangée).
 
 ### Limites / à compléter
 - **Asymétrie cross-domain** : robuste depuis amazon (Δ+), spécialisé depuis restaurants (Δ−) → documenter quelle source
   déployer selon le domaine cible. Aucune loss robuste depuis les 2 sources (vs tfidf/contrastive).
 - **contrastive amazon sous-prédit** au normal (recall 0.633) → corrigé par le tuned (+0.096) ; à re-seuiller.
-- **holdout-tuned : 0/11** → §6 Δtuned vide, G22 partiel (à produire après le tuned des 11 modèles).
+- **holdout-tuned : FAIT** → §6 Δtuned rempli (focal tuné DBLP 0.9783, AIDE +0.013 ; contrastive régresse −0.061), G22 complet.
+  L'asymétrie 2-sources persiste en tuned (amazon + / restaurants −) → confirme que c'est structurel, pas un défaut de calibration.
 - **vocab caractère** : plafonne le composite normal amazon ≈ baseline ; le n-gramme (ngram_cnn) fait mieux (#1 amazon).
 
 ---

@@ -56,7 +56,8 @@ datasets:
     recall: 0.9915
     n_sources: 2                    # DBLP évalué via vocab amazon ET vocab restaurants
     delta_normal: 0.145322          # composite(dblp focal 0.9474) − composite(source focal amazon 0.8021)
-    delta_tuned: null               # holdout-tuned 0/11 — non produit
+    delta_tuned: 0.131236           # composite(dblp tuned bce 0.9456) − composite(source amazon bce tuned 0.8144)
+    tuning_holdout_verdict: NEUTRE  # best tuné bce DBLP 0.9456 ≈ 0.9474 normal focal ; focal régresse fort sur DBLP (−0.074, G22)
     source_dataset: amazon_google
     verdict: ROBUSTE_PAR_HEADROOM   # tous Δ_amz positifs MAIS source amazon faible (REVIEW) → généralise vers le haut faute de plafond source
     sources:                        # 2-source holdout — delta par source × loss
@@ -70,14 +71,30 @@ datasets:
         focal:       {dblp: 0.8778, src: 0.8730, delta: +0.005}
         contrastive: {dblp: 0.8851, src: 0.8523, delta: +0.033}
         triplet:     {dblp: 0.8722, src: 0.8402, delta: +0.032}
-    champion_cross_source: focal    # composite holdout le plus haut + Δ+ depuis les 2 sources
+    sources_tuned:                  # 2-source holdout TUNED (poids + vocab source TUNÉS)
+      amazon_google:
+        bce:         {dblp: 0.9456, src: 0.8144, delta: +0.131}
+        focal:       {dblp: 0.8731, src: 0.6773, delta: +0.196}   # source focal s'effondre (0.677) → Δ gonflé, DBLP descend
+        contrastive: {dblp: 0.8695, src: 0.7135, delta: +0.156}   # collapse char (prec 0.52)
+        triplet:     {dblp: 0.8875, src: 0.8413, delta: +0.046}
+      restaurants:
+        bce:         {dblp: 0.8951, src: 0.9510, delta: -0.056}
+        focal:       {dblp: 0.8942, src: 0.8898, delta: +0.004}
+        contrastive: {dblp: 0.8475, src: 0.8039, delta: +0.044}
+        triplet:     {dblp: 0.8524, src: 0.8905, delta: -0.038}
+    delta_tuned_vs_normal:          # G22 — composite(dblp tuned) − composite(dblp normal), source amazon
+      bce: +0.0124
+      focal: -0.0743
+      contrastive: +0.0105
+      triplet: +0.0135
+    champion_cross_source: focal    # normal : focal best + Δ+ 2 sources ; tuned : bce devient best (focal régresse −0.074)
 champion_par_dataset:
   restaurants: bce
   amazon_google: focal
   dblp_holdout: focal
 tuning:
   disponible: [amazon_google, restaurants]
-  manquant: [dblp_holdout]
+  manquant: []
   optuna_trials:
     amazon_google: {bce_focal: 7, contrastive: 7, triplet: 9}   # ⚠ <8 → TPE quasi pas activé (Random Search, timeouts)
     restaurants:   {bce_focal: 10, contrastive: 37, triplet: 21}
@@ -85,7 +102,7 @@ tuning:
 runs_disponibles:
   restaurants: {normal: true, tuned: true, cv: true}
   amazon_google: {normal: true, tuned: true, cv: false}
-  dblp_acm: {holdout_normal: true, holdout_tuned: false}
+  dblp_acm: {holdout_normal: true, holdout_tuned: true}
 date_audit: 2026-06-13
 ---
 
@@ -149,7 +166,7 @@ n'aide pas** : la limite n'est pas la direction de lecture mais le **grain char*
 |---------|----------|-----------------------|-----------------------------------|---------------|
 | **restaurants** | **DEPLOY** | bce 0.8894 (acc 0.868 / prec 0.824 / rec 0.875) | **bce & focal** ✓ (focal prec 0.867) | 4/4 losses GOOD, **zéro collapse** : bidirectionnalité + R-Drop stabilisent le texte court |
 | **amazon_google** | **REVIEW** | focal 0.8021 (acc 0.813 / prec 0.694 / rec 0.786) | **bce TUNED seul** (prec 0.848) — normal aucun | **2 collapses** (contrastive prec 0.333, triplet prec 0.395) : le char re-échoue sur texte long |
-| **dblp (holdout)** | **DEPLOY** | focal 0.9474 · Δ_amz=**+0.145** | focal (acc 0.872 / prec 0.800) | composite haut depuis amazon, **mais Δ gonflé par une source faible** (headroom) |
+| **dblp (holdout)** | **DEPLOY** | focal 0.9474 · Δ_amz=**+0.145** | focal (acc 0.872 / prec 0.800) | composite haut depuis amazon, **mais Δ gonflé par une source faible** (headroom) ; **tuning NEUTRE** (bce tuné 0.9456 ; focal régresse) |
 
 **Verdict modèle.** char_bilstm est **deux modèles selon le dataset**. Sur **restaurants** (texte court ≤64 car.),
 la bidirectionnalité + R-Drop livrent un encodeur **sain et déployable** : champion bce 0.8894, 4/4 GOOD, aucun
@@ -444,8 +461,8 @@ les 38 paires de validation. **Leçon : sur micro-validation, plus de trials ≠
 ## §6 — GÉNÉRALISATION CROSS-DOMAIN (holdout DBLP — 2 SOURCES)
 
 > DBLP-ACM évalué depuis 2 sources, chacune ré-encode DBLP avec SON vocab + SES poids → 2 deltas/loss.
-> `delta = composite(dblp via vocab source) − composite(source sur son test)`. Mode HOLDOUT-NORMAL ;
-> HOLDOUT-TUNED non produit (0/11).
+> `delta = composite(dblp via vocab source) − composite(source sur son test)`. DBLP évalué en **2 modes** :
+> HOLDOUT-NORMAL **et** HOLDOUT-TUNED (poids tunés des sources) — comparés ci-dessous (G22).
 
 ### Les 2 sources côte à côte (vocab amazon char · vocab restaurants char)
 
@@ -465,7 +482,25 @@ les 38 paires de validation. **Leçon : sur micro-validation, plus de trials ≠
 - **contrastive Δ_amz=+0.166 est trompeur** : DBLP composite 0.8589 mais **prec 0.50 (2224 FP, tout positif)** → le
   collapse amazon se propage. Le composite monte par l'AUC (0.981), pas par l'utilité. **Ne jamais déployer contrastive
   cross-domain pour ce modèle.**
-- **HOLDOUT-TUNED (0/11)** : Δ_tuned non calculable → G22 partiel. À produire après le tuned complet.
+### HOLDOUT-TUNED — le tuning aide-t-il à généraliser ? (poids des sources TUNÉS · G22 complet)
+
+| Loss | DBLP·amz tuned | src amz tuned | **Δ_amz** | DBLP·rest tuned | src rest tuned | **Δ_rest** | Δ vs normal (amz) |
+|------|----------------|---------------|-----------|-----------------|----------------|------------|-------------------|
+| **bce ★ (tuned)** | 0.9456 | 0.8144 | **+0.131** | 0.8951 | 0.9510 | −0.056 | +0.012 |
+| focal | 0.8731 | 0.6773 | **+0.196** | 0.8942 | 0.8898 | +0.004 | **−0.074** 🔴 |
+| contrastive | 0.8695 | 0.7135 | **+0.156** | 0.8475 | 0.8039 | +0.044 | +0.011 |
+| triplet | 0.8875 | 0.8413 | +0.046 | 0.8524 | 0.8905 | −0.038 | +0.014 |
+
+**Verdict HOLDOUT-TUNED : NEUTRE — et le piège du « headroom » s'aggrave.**
+- **bce devient le meilleur holdout tuné** (DBLP 0.9456), quasi égal au focal normal (0.9474) → le verdict de production
+  ne change pas (G22 bce +0.012).
+- **focal régresse fortement sur DBLP au tuning** (0.9474 → 0.8731, G22 **−0.074**) alors que son **Δ_amz GONFLE à +0.196**.
+  C'est l'illustration parfaite du piège déjà signalé : le tuning a **effondré la source focal amazon** (0.8021 → 0.6773,
+  l'étude partagée `bce_focal` casse focal, cf. §5) → le Δ explose artificiellement pendant que le DBLP réel descend.
+  **Un grand Δ_tuned ne signifie pas mieux généraliser** — il faut lire le composite DBLP absolu, pas le delta.
+- **contrastive reste une illusion** (DBLP 0.8695, prec ≈ 0.50, collapse char) en tuned comme en normal — le tuning ne le répare pas.
+- **Bilan** : holdout char_bilstm = **bce** (tuné, DBLP 0.9456) ou **focal normal** (0.9474) ; contrastive interdit. Le tuning
+  est NEUTRE sur le meilleur transfert et nuisible à focal → privilégier bce tuné ou focal non tuné.
 
 ### Graphiques holdout DBLP (G18-G22 — sur disque)
 
@@ -475,6 +510,8 @@ les 38 paires de validation. **Leçon : sur micro-validation, plus de trials ≠
 | **G18** — dégradation par métrique (source → DBLP) | **G19** — décalage de distribution des scores source vs DBLP |
 | ![G20 transfert de seuil](../results/cpu/dblp_acm/char_bilstm/normal/plots/G20_threshold_transfer.png) | ![G21 delta par source/loss](../results/cpu/dblp_acm/char_bilstm/normal/plots/G21_delta_by_source_loss.png) |
 | **G20** — drift du seuil cross-domain (+0.15 nécessaire) | **G21** — delta par source × loss : focal/bce Δ+ stables, contrastive trompeur |
+| ![G22 delta normal vs tuned](../results/cpu/dblp_acm/char_bilstm/tuned/plots/G22_delta_normal_vs_tuned.png) | |
+| **G22** — généralisation normal vs tuned (COMPLET) : bce stable, **focal s'effondre (−0.074)** car sa source tunée a collapsé | |
 
 ---
 
@@ -500,7 +537,7 @@ les 38 paires de validation. **Leçon : sur micro-validation, plus de trials ≠
 |---------|----------|--------------------|-----------|
 | restaurants | **DEPLOY** | bce (composite, tuné 0.951) couvert par contrastive (stabilité K-fold) | surveiller CI SUSPECT (38 paires) ; ne pas tuner contrastive (sur-tune) |
 | amazon_google | **REVIEW** | **bce tuné** (seul à tenir acc&prec>0.80) ou triplet tuné (composite) | **désactiver contrastive** (collapse irrécupérable) ; re-tuner avec ≥20 trials |
-| dblp (holdout) | **DEPLOY** | **focal uniquement** (prec 0.800) | contrastive INTERDIT cross-domain (prec 0.50) ; seuil +0.15 |
+| dblp (holdout) | **DEPLOY** | **bce tuné (0.9456) ou focal normal (0.9474)** | contrastive INTERDIT cross-domain (prec 0.50) ; seuil +0.15 ; ne pas tuner focal (régresse −0.074) |
 
 ### Verdict de recherche (la question posée en intro)
 **La bidirectionnalité ne corrige PAS le collapse char sur texte long.** char_bilstm re-collapse sur amazon
@@ -510,7 +547,8 @@ correctif structurel est le **vocabulaire n-gramme** → comparaison directe att
 
 ### Limites / à compléter
 - **TPE non activé sur amazon** (7-9 trials < 8 startup) → re-tuner avec timeouts relevés (les gains réels sont sous-estimés).
-- **holdout-tuned : 0/11** → §6 Δ_tuned vide, G22 partiel.
+- **holdout-tuned : FAIT** → §6 Δ_tuned rempli (bce tuné DBLP 0.9456, NEUTRE), G22 complet. focal régresse sur DBLP
+  (−0.074) car sa source tunée a collapsé → confirme le piège « grand Δ_tuned ≠ meilleure généralisation ».
 - **focal tuned = régression amazon** (−0.125) → étude `bce_focal` à scinder (action §7, 4ᵉ confirmation projet).
 - **Δ_amz gonflés par source faible** : interpréter la robustesse via Δ_rest (petite marge) + composite absolu, pas via Δ_amz seul.
 
