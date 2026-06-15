@@ -1,0 +1,1220 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Record Linkage par Réseaux Siamois — Soutenance · K. D. Yacine</title>
+<style>
+  :root{
+    --bg0:#eef2fb; --bg1:#f7f9fd; --paper:#ffffff;
+    --ink:#10203f; --ink2:#2b3a59; --muted:#5e6f8e; --line:#e1e8f4;
+    --blue:#1466d6; --teal:#0a9bb5; --purple:#6a32d8; --amber:#c9820a; --green:#1f8a52; --orange:#e8772e;
+    --good:#1aa86b; --warn:#d4880a; --bad:#d6455d;
+    --accent:#1466d6;
+    --glass:rgba(255,255,255,.78); --shadow:0 18px 44px rgba(20,40,90,.10);
+    --mono:"SFMono-Regular",ui-monospace,Menlo,Consolas,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;color:var(--ink);font-family:var(--sans);line-height:1.5;-webkit-font-smoothing:antialiased;
+    background:linear-gradient(180deg,var(--bg1),var(--bg0));overflow-x:hidden}
+  #bg-canvas{position:fixed;inset:0;width:100vw;height:100vh;z-index:0;display:block;opacity:.9}
+  .vign{position:fixed;inset:0;z-index:1;pointer-events:none;
+    background:radial-gradient(1100px 700px at 50% -5%,rgba(255,255,255,.6),transparent 60%)}
+  /* top bar */
+  #topbar{position:fixed;top:0;left:0;right:0;height:54px;z-index:40;display:flex;align-items:center;justify-content:space-between;
+    padding:0 20px;background:rgba(247,249,253,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  #topbar .l{display:flex;align-items:center;gap:12px}
+  #topbar img{height:30px;width:auto;display:block}
+  #topbar .t{font-size:12px;color:var(--ink2);font-weight:600;letter-spacing:.2px}
+  #topbar .t b{color:var(--blue)}
+  #topbar .r{font-size:11px;color:var(--muted);text-align:right}
+  #progress{position:fixed;top:0;left:0;height:3px;width:0%;z-index:41;
+    background:linear-gradient(90deg,var(--green),var(--blue),var(--orange))}
+  #slideno{position:fixed;left:16px;bottom:14px;z-index:40;font-family:var(--mono);font-size:14px;font-weight:700;
+    color:var(--ink2);background:rgba(255,255,255,.9);border:1px solid var(--line);border-radius:9px;padding:6px 13px;
+    backdrop-filter:blur(6px);box-shadow:0 4px 14px rgba(20,40,90,.10)}
+  #slideno b{color:var(--blue);font-size:15px}
+  #slideno::after{content:"";}
+  /* rail */
+  #rail{position:fixed;right:16px;top:50%;transform:translateY(-50%);z-index:40;display:flex;flex-direction:column;gap:13px}
+  #rail button{all:unset;cursor:pointer;width:10px;height:10px;border-radius:50%;background:#c7d3e8;
+    border:1px solid #aebfe0;transition:.25s;position:relative}
+  #rail button:hover{transform:scale(1.25)}
+  #rail button.active{background:var(--blue);border-color:var(--blue);box-shadow:0 0 0 4px rgba(20,102,214,.16)}
+  #rail button .lbl{position:absolute;right:18px;top:50%;transform:translateY(-50%);white-space:nowrap;font-size:10px;
+    color:var(--ink2);opacity:0;transition:.2s;pointer-events:none;background:#fff;padding:3px 8px;border-radius:6px;
+    border:1px solid var(--line);box-shadow:var(--shadow)}
+  #rail button:hover .lbl{opacity:1}
+  /* scenes */
+  .scene{position:relative;z-index:5;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:92px 24px 72px}
+  .scene.short{min-height:auto;padding:64px 24px}
+  .wrap{width:min(1120px,94vw);margin:0 auto}
+  .inner{opacity:0;transform:translateY(34px);will-change:transform,opacity}
+  .eyebrow{display:inline-flex;align-items:center;gap:9px;font-family:var(--mono);font-size:12px;letter-spacing:1.5px;
+    text-transform:uppercase;color:var(--blue);margin-bottom:12px;font-weight:600}
+  .eyebrow::before{content:"";width:24px;height:2px;background:var(--blue);border-radius:2px}
+  .partno{font-family:var(--mono);color:var(--orange);font-weight:700}
+  h1{font-size:clamp(30px,5vw,60px);line-height:1.05;margin:.08em 0;font-weight:800;letter-spacing:-.6px}
+  h2{font-size:clamp(24px,3.3vw,42px);margin:.06em 0 .35em;font-weight:780;letter-spacing:-.4px}
+  h3{font-size:17px;margin:0 0 6px;font-weight:700;color:var(--ink)}
+  p.lead{font-size:clamp(15px,1.55vw,19px);color:var(--ink2);max-width:64ch}
+  .grad{background:linear-gradient(95deg,var(--blue),var(--purple) 60%,var(--orange));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .card{background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:var(--shadow)}
+  .soft{background:var(--glass);backdrop-filter:blur(6px)}
+  .grid{display:grid;gap:15px}
+  .g2{grid-template-columns:repeat(2,1fr)} .g3{grid-template-columns:repeat(3,1fr)} .g4{grid-template-columns:repeat(4,1fr)}
+  @media(max-width:860px){.g2,.g3,.g4{grid-template-columns:1fr}}
+  .chip{display:inline-block;font-family:var(--mono);font-size:12px;padding:5px 10px;border-radius:999px;border:1px solid var(--line);background:#f1f5fc;color:var(--ink2);margin:3px}
+  .chip.b{background:#e9f1ff;border-color:#c7dbff;color:var(--blue)} .chip.g{background:#e7f6ee;border-color:#bfe6cf;color:var(--green)} .chip.a{background:#fdf1df;border-color:#f4d9a8;color:var(--amber)}
+  .mono{font-family:var(--mono)} .small{font-size:13px} .muted{color:var(--muted)}
+  .tag{font-family:var(--mono);font-size:11px;padding:2px 7px;border-radius:6px;border:1px solid var(--line)}
+  .l1{color:var(--teal);border-color:#bfe6ec;background:#e7f7fa} .l2{color:var(--amber);border-color:#f4d9a8;background:#fdf1df}
+  .stars{color:var(--amber);letter-spacing:2px;font-size:12px}
+  .pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700}
+  .deploy{background:#e7f6ee;color:var(--good);border:1px solid #bfe6cf}
+  .review{background:#fdf1df;color:var(--warn);border:1px solid #f4d9a8}
+  .robust{background:#e9f1ff;color:var(--blue);border:1px solid #c7dbff}
+  .rej{background:#fdeaec;color:var(--bad);border:1px solid #f4c2c9}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:8px 9px;border-bottom:1px solid var(--line)}
+  th{color:var(--muted);font-weight:600;font-size:11.5px;text-transform:uppercase;letter-spacing:.4px;background:#f4f7fc}
+  td.num,th.num{font-family:var(--mono);text-align:right}
+  tr:hover td{background:#f8fbff}
+  .figframe{background:#fff;border:1px solid var(--line);border-radius:12px;padding:10px;box-shadow:var(--shadow);text-align:center}
+  .figframe img{width:100%;height:auto;border-radius:8px;display:block}
+  .cap{font-size:12px;color:var(--muted);margin-top:8px}
+  .insight{border-left:3px solid var(--blue);background:#f2f7ff;padding:10px 14px;border-radius:0 10px 10px 0;font-size:14px;color:var(--ink2)}
+  .insight.g{border-color:var(--green);background:#eef9f2} .insight.a{border-color:var(--amber);background:#fdf6e8}
+  ul.clean{list-style:none;padding:0;margin:0}
+  ul.clean li{padding:6px 0 6px 22px;position:relative;color:var(--ink2)}
+  ul.clean li::before{content:"›";position:absolute;left:0;color:var(--blue);font-weight:800}
+  ul.clean li b{color:var(--ink)}
+  ol.steps{margin:8px 0 0;padding-left:22px} ol.steps li{padding:4px 0;color:var(--ink2)} ol.steps li b{color:var(--ink)} ol.steps li::marker{color:var(--blue);font-weight:800}
+  .statbig{font-family:var(--mono);font-weight:800;font-size:clamp(28px,3.6vw,46px);line-height:1;color:var(--ink)}
+  .divider{height:1px;background:var(--line);margin:16px 0}
+  .scroll-hint{position:absolute;bottom:22px;left:50%;transform:translateX(-50%);color:var(--muted);font-size:11px;letter-spacing:2px;text-transform:uppercase;display:flex;flex-direction:column;align-items:center;gap:7px}
+  .scroll-hint .m{width:20px;height:32px;border:2px solid #b9c6dd;border-radius:11px;position:relative}
+  .scroll-hint .m::after{content:"";position:absolute;top:5px;left:50%;transform:translateX(-50%);width:3px;height:6px;border-radius:2px;background:var(--blue);animation:wheel 1.6s infinite}
+  @keyframes wheel{0%{opacity:0;top:5px}40%{opacity:1}80%{opacity:0;top:16px}}
+  /* cover */
+  .cover{text-align:center}
+  .cover .rule{height:3px;width:120px;margin:14px auto;border-radius:3px;background:linear-gradient(90deg,var(--green),var(--orange))}
+  .cover .ministry{font-size:12px;color:var(--muted);line-height:1.7}
+  .cover .theme{font-size:clamp(17px,2.2vw,27px);font-weight:800;color:var(--ink);max-width:24ch;margin:6px auto;line-height:1.2}
+  .cover .meta{font-size:14px;color:var(--ink2)}
+  .cover .jury{display:inline-grid;grid-template-columns:auto auto;gap:4px 18px;text-align:left;font-size:13.5px;margin-top:6px}
+  .coverlogo{height:96px;width:auto;margin:0 auto 6px}
+  /* bars */
+  .barrow{margin:9px 0}
+  .barlabel{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:4px}
+  .barlabel .n{font-size:13px;color:var(--ink);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .barlabel .v{font-family:var(--mono);font-size:13px;font-weight:700;color:var(--ink);flex:none}
+  .bar{height:13px;border-radius:7px;background:#eef2fa;position:relative;overflow:hidden;border:1px solid var(--line)}
+  .bar > span{position:absolute;inset:0 auto 0 0;width:0;border-radius:7px;background:linear-gradient(90deg,var(--blue),var(--teal));transition:width 1.3s cubic-bezier(.2,.8,.2,1)}
+  .bar.gold > span{background:linear-gradient(90deg,var(--orange),var(--amber))}
+  /* siamese svg */
+  .dash{stroke-dasharray:6 6;animation:flowdash 1.1s linear infinite}
+  @keyframes flowdash{to{stroke-dashoffset:-24}}
+  /* interactive */
+  .io input{width:100%;background:#f7faff;border:1px solid var(--line);border-radius:10px;color:var(--ink);font-family:var(--mono);font-size:14px;padding:11px 12px;outline:none}
+  .io input:focus{border-color:var(--blue);box-shadow:0 0 0 3px rgba(20,102,214,.14)}
+  .io label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:1px}
+  .gauge{height:38px;border-radius:9px;background:linear-gradient(90deg,var(--bad),var(--amber),var(--good));position:relative;margin-top:8px}
+  .gauge .nub{position:absolute;top:-6px;width:4px;height:50px;background:#10203f;border-radius:3px;left:50%;box-shadow:0 0 0 2px #fff;transition:left .55s cubic-bezier(.2,.8,.2,1)}
+  .gauge .thr{position:absolute;top:-4px;bottom:-4px;width:2px;background:rgba(16,32,63,.45);left:75%}
+  .verdict{font-weight:800;font-size:21px;transition:.25s}
+  .btn{all:unset;cursor:pointer;display:inline-block;padding:9px 16px;border-radius:10px;font-weight:700;font-size:13.5px;background:linear-gradient(100deg,var(--blue),var(--purple));color:#fff;box-shadow:0 8px 20px rgba(20,102,214,.22)}
+  .btn.ghost{background:#fff;color:var(--ink2);border:1px solid var(--line);box-shadow:none}
+  .warnbox{margin-top:12px;padding:10px 12px;border-radius:10px;border:1px solid #f4d9a8;background:#fdf6e8;color:var(--amber);font-size:13px;display:none}
+  .warnbox.show{display:block}
+  .metricline{display:flex;justify-content:space-between;font-family:var(--mono);font-size:12px;color:var(--muted);padding:3px 0;border-bottom:1px dashed var(--line)}
+  /* arcs */
+  .arc{display:grid;grid-template-columns:1fr auto 1fr;gap:13px;align-items:center}
+  @media(max-width:860px){.arc{grid-template-columns:1fr}}
+  .arrow{font-size:26px;color:var(--blue);text-align:center}
+  .bad-b{border-color:#f4c2c9!important;background:#fdf1f3!important}
+  .good-b{border-color:#bfe6cf!important;background:#eef9f2!important}
+  .foot{color:var(--muted);font-size:12px;margin-top:10px}
+  /* mlflow tree */
+  .tree{font-family:var(--mono);font-size:12.5px;color:var(--ink2);line-height:1.9}
+  .tree .p{color:var(--purple);font-weight:700} .tree .c{color:var(--blue)}
+  /* dashboard mock */
+  .winbar{display:flex;align-items:center;gap:7px;padding:9px 12px;background:#f0f4fb;border-bottom:1px solid var(--line);border-radius:12px 12px 0 0}
+  .winbar i{width:11px;height:11px;border-radius:50%;display:inline-block}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;padding:12px}
+  .tab{font-size:12.5px;padding:7px 12px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink2);font-weight:600}
+  .tab.on{background:#e9f1ff;border-color:#c7dbff;color:var(--blue)}
+  .kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-radius:5px;padding:1px 6px;color:var(--muted);background:#fff}
+  .trophy{font-size:clamp(54px,11vw,120px);filter:drop-shadow(0 10px 20px rgba(201,130,10,.3))}
+  .center{text-align:center}
+  #vo{min-height:30px;color:var(--ink2);font-size:clamp(15px,1.6vw,19px);max-width:62ch}
+  #vo .cursor{display:inline-block;width:8px;height:1.05em;background:var(--blue);margin-left:2px;vertical-align:-2px;animation:blink 1s steps(2) infinite}
+  @keyframes blink{50%{opacity:0}}
+  .no3d #bg-canvas{display:none}
+  .agenda{display:grid;gap:10px}
+  .agenda a{display:flex;align-items:center;gap:14px;text-decoration:none;color:var(--ink);padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:#fff;transition:.2s;box-shadow:0 4px 14px rgba(20,40,90,.05)}
+  .agenda a:hover{transform:translateX(6px);border-color:#c7dbff;background:#f7fbff}
+  .agenda .n{font-family:var(--mono);font-weight:800;color:var(--orange);font-size:18px;min-width:30px}
+  .agenda .d{font-size:12.5px;color:var(--muted)}
+  .agenda .tm{margin-left:auto;font-size:12px;color:var(--muted);font-family:var(--mono)}
+
+  /* ===== PDF / impression : tout reste visible, une slide = une page ===== */
+  @media print{
+    *{ -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; }
+    html,body{ background:#fff !important; }
+    #bg-canvas,.vign,#progress,#rail,#slideno,#topbar{ display:none !important; }
+    .scene{ min-height:auto !important; padding:26px 24px !important; page-break-after:always; break-after:page; box-shadow:none !important; }
+    .scene:last-of-type{ page-break-after:auto; break-after:auto; }
+    .inner{ opacity:1 !important; transform:none !important; }
+    .bar span{ }
+    img{ max-width:100% !important; }
+  }
+</style>
+</head>
+<body>
+<canvas id="bg-canvas"></canvas>
+<div class="vign"></div>
+<div id="progress"></div>
+<div id="slideno"><b>1</b> / 41</div>
+<div id="topbar">
+  <div class="l"><img src="assets/logo_oran.png" alt="Université d'Oran 1"/><div class="t"><b>Record Linkage</b> · Réseaux Siamois &amp; Deep Learning</div></div>
+  <div class="r">Master 2 · SITW · Session 1 2026</div>
+</div>
+<nav id="rail"></nav>
+
+<!-- ===================== COVER ===================== -->
+<section class="scene" id="cover" data-part="0" data-accent="#1f8a52">
+  <div class="wrap inner cover">
+    <img class="coverlogo" src="assets/logo_oran.png" alt="Université d'Oran 1 Ahmed Ben Bella"/>
+    <div class="ministry">République Algérienne Démocratique et Populaire · Ministère de l'Enseignement Supérieur et de la Recherche Scientifique<br/>
+      <b>Université d'Oran 1 Ahmed Ben Bella</b> — Faculté des Sciences Exactes et Appliquées · Computer Science Department</div>
+    <div class="rule"></div>
+    <h1 style="font-size:clamp(26px,4vw,44px)">Mémoire de Fin d'Études</h1>
+    <p class="meta">Pour l'obtention du Diplôme de <b>Master en Informatique</b></p>
+    <div class="theme grad">Record Linkage with Deep Learning</div>
+    <p class="lead" style="margin:0 auto;max-width:40ch;font-size:15px">A Comparative Study of Eleven Siamese Architectures across Three Heterogeneous Benchmarks</p>
+    <div class="divider" style="max-width:520px;margin:16px auto"></div>
+    <div class="grid g3" style="max-width:760px;margin:0 auto;text-align:left">
+      <div><div class="muted small">Présenté par</div><b>Klouche Djedid Yacine</b></div>
+      <div><div class="muted small">Encadré par</div><b>Dr. BENKHALED Hamid Naceur</b></div>
+      <div><div class="muted small">Jury</div>
+        <div class="small"><b>Présidente</b> · Mme Nait Bahloul Safia</div>
+        <div class="small"><b>Examinateur</b> · M. Lebbah Yahia</div>
+      </div>
+    </div>
+    <div class="muted small" style="margin-top:14px">Domaine : Mathématiques &amp; Informatique · Spécialité : Systèmes d'Information et Technologie Web · Code SITW/81/2026 · Promotion 2025/2026</div>
+  </div>
+  <div class="scroll-hint"><div class="m"></div>défiler</div>
+</section>
+
+<!-- ===================== SOMMAIRE ===================== -->
+<section class="scene" id="toc" data-part="0" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow">Sommaire — plan de la soutenance</div>
+    <h2>De quoi nous allons parler.</h2>
+    <div class="agenda" style="margin-top:10px">
+      <a data-go="contexte"><span class="n">1</span><div><b>Contexte &amp; problématique</b><div class="d">qualité des données, résolution d'entités, coût FN &gt; FP, objectif</div></div><span class="tm">6′</span></a>
+      <a data-go="sota"><span class="n">2</span><div><b>État de l'art</b><div class="d">pipeline classique du record linkage · ML → deep learning · concepts MIT 6.S191</div></div><span class="tm">5′</span></a>
+      <a data-go="solution"><span class="n">3</span><div><b>Solution proposée — réseaux Siamois</b><div class="d">encodeur partagé → cosinus → score · 3 vocabulaires</div></div><span class="tm">5′</span></a>
+      <a data-go="methodo"><span class="n">4</span><div><b>Méthodologie &amp; dispositif expérimental</b><div class="d">3 datasets · 11 modèles · 4 losses · pipeline · MLflow · Optuna · robustesse</div></div><span class="tm">10′</span></a>
+      <a data-go="resultats"><span class="n">5</span><div><b>Résultats &amp; analyse</b><div class="d">apprentissage · matrice de confusion · seuil · 5 arcs · podiums · décisions</div></div><span class="tm">12′</span></a>
+      <a data-go="usage"><span class="n">6</span><div><b>Du modèle à l'usage</b><div class="d">géométrie · démo live A↔B · dashboard · active learning</div></div><span class="tm">5′</span></a>
+      <a data-go="conclusion"><span class="n">7</span><div><b>Conclusion &amp; perspectives</b><div class="d">ce que le projet prouve · limites · suites</div></div><span class="tm">2′</span></a>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== PART 1 — CONTEXTE ===================== -->
+<section class="scene" id="contexte" data-part="1" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">01</span>&nbsp; Contexte d'étude</div>
+    <h2>Les mêmes entités, <span class="grad">saisies mille fois</span>.</h2>
+    <div id="vo"></div>
+    <div class="grid g2" style="margin-top:14px">
+      <div class="card">
+        <p class="lead small">Bases clients, catalogues produits, références bibliographiques : la même entité réelle y apparaît sous des <b>formes différentes</b> — abréviations, fautes, ordres de champs, unités. Ces <b>doublons</b> dégradent la qualité des données et faussent toute analyse.</p>
+        <ul class="clean small" style="margin-top:8px">
+          <li><b>Déduplication</b> de bases clients / fournisseurs</li>
+          <li><b>Intégration</b> de sources hétérogènes (fusion de catalogues)</li>
+          <li><b>Rapprochement</b> bibliographique, conformité, KYC</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Le record linkage</h3>
+        <p class="small muted">Décider si deux enregistrements textuels désignent la <b style="color:var(--ink)">même entité du monde réel</b>.</p>
+        <div class="divider"></div>
+        <div class="mono small">A : « Pizza Hut, 123 Main St »</div>
+        <div class="mono small">B : « Pizza Hut Restaurant, 123 Main Street »</div>
+        <div class="insight" style="margin-top:10px">Même entité, graphies différentes. Une règle exacte échoue ; il faut <b>apprendre la similarité</b>.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="probleme" data-part="1" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">01</span>&nbsp; Problématique &amp; objectif</div>
+    <h2>Rater un match coûte <span class="grad">plus cher</span> qu'un faux match.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card bad-b">
+        <h3 style="color:var(--bad)">Coût asymétrique : FN &gt; FP</h3>
+        <p class="small muted">Un vrai match manqué (<b style="color:var(--ink)">faux négatif</b>) est une <b>perte définitive</b> — le doublon n'est jamais réconcilié. Un faux match se rattrape à la revue.</p>
+      </div>
+      <div class="card">
+        <h3>Objectif (décide du déploiement)</h3>
+        <div class="statbig">acc &gt; 0.80</div>
+        <div class="statbig">precision &gt; 0.80</div>
+        <p class="small muted" style="margin-top:8px">Plancher de qualité tenu → on <b style="color:var(--ink)">maximise le recall</b>.</p>
+      </div>
+      <div class="card">
+        <h3>Composite (classe, ne décide pas)</h3>
+        <div class="mono" style="color:var(--amber);font-size:15px">C = 0.40·AUC<br/>+ 0.40·F1 + 0.20·Recall</div>
+        <p class="small muted" style="margin-top:8px"><b style="color:var(--ink)">Le composite peut mentir</b> : C &gt; 0.85 possible avec precision &lt; 0.80. Le repérer est un résultat.</p>
+      </div>
+    </div>
+    <div class="insight a" style="margin-top:14px"><b>Question de recherche.</b> Parmi 11 architectures Siamese × 4 fonctions de perte, lesquelles tiennent l'objectif métier — et <b>pourquoi</b> — sur des données de difficulté croissante, y compris un domaine jamais vu ?</div>
+  </div>
+</section>
+
+<!-- ===================== PART 2 — ÉTAT DE L'ART ===================== -->
+<section class="scene" id="sota" data-part="2" data-accent="#0a9bb5">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">02</span>&nbsp; État de l'art — le pipeline classique</div>
+    <h2>Trois étapes, depuis 50 ans.</h2>
+    <div class="card" style="margin-top:8px">
+      <div class="mono small" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;line-height:2.4">
+        <span class="chip b">Indexing / Blocking</span> → <span class="chip">Comparaison de champs</span> → <span class="chip a">Classification (match / non-match)</span>
+      </div>
+      <div class="divider"></div>
+      <div class="grid g3">
+        <div><h3>Blocking</h3><p class="small muted">réduire le nombre de paires candidates (sinon quadratique).</p></div>
+        <div><h3>Comparaison</h3><p class="small muted">similarités par champ (Jaccard, Jaro-Winkler, Levenshtein…).</p></div>
+        <div><h3>Décision</h3><p class="small muted">déterministe → probabiliste (<b style="color:var(--ink)">Fellegi-Sunter</b>) → apprentissage.</p></div>
+      </div>
+    </div>
+    <p class="foot">Limite historique : des <b>règles et features faites main</b>, coûteuses et fragiles d'un domaine à l'autre.</p>
+  </div>
+</section>
+
+<section class="scene" id="sota2" data-part="2" data-accent="#0a9bb5">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">02</span>&nbsp; De l'apprentissage automatique au deep learning</div>
+    <h2>Apprendre la <span class="grad">représentation</span>, pas les règles.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card"><h3>ML « features »</h3><p class="small muted">SVM / arbres sur des vecteurs de similarité calculés à la main. Bon mais dépendant du <b>feature engineering</b>.</p></div>
+      <div class="card"><h3>Deep / representation</h3><p class="small muted">le réseau apprend <b>lui-même</b> les caractéristiques discriminantes à partir du texte brut (embeddings).</p></div>
+      <div class="card"><h3>Réseaux Siamois</h3><p class="small muted">deux entrées, un encodeur <b>partagé</b>, comparaison dans un espace métrique : conçu pour la <b>similarité</b>.</p></div>
+    </div>
+    <div class="insight" style="margin-top:14px"><b>Ancrage MIT 6.S191.</b> Briques mobilisées : CNN (motifs locaux), RNN/LSTM &amp; BPTT (séquences), attention &amp; transformer (dépendances longues), <b>metric learning</b> (contrastive / triplet), régularisation (dropout, BatchNorm, early stopping).</div>
+  </div>
+</section>
+
+<section class="scene" id="mit" data-part="2" data-accent="#0a9bb5">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">02</span>&nbsp; Ancrage théorique — mapping MIT 6.S191</div>
+    <h2>Chaque choix, <span class="grad">rattaché à un cours</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <div class="tag l1" style="font-size:12px">MIT L1 · Cours 1 — Deep Learning foundations</div>
+        <table style="margin-top:8px">
+          <tbody>
+            <tr><td>Pertes &amp; calibration</td><td class="small muted">BCE · Focal · label smoothing · temperature scaling</td></tr>
+            <tr><td>Régularisation</td><td class="small muted">dropout · weight decay (AdamW) · early stopping · BatchNorm</td></tr>
+            <tr><td>Optimisation</td><td class="small muted">mini-batch SGD · Kaiming init · per-loss lr</td></tr>
+            <tr><td>Baseline &amp; features</td><td class="small muted">TF-IDF · char_wb · Soundex/Metaphone · Jaccard</td></tr>
+            <tr><td>Évaluation</td><td class="small muted">AUC/ROC · matrice de confusion · overfitting gap</td></tr>
+            <tr><td>Reproductibilité</td><td class="small muted">seed = 42 · vocab empirique · skip connection · deep MLP</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="tag l2" style="font-size:12px">MIT L2 · Cours 2 — Séquences, attention &amp; metric learning</div>
+        <table style="margin-top:8px">
+          <tbody>
+            <tr><td>Metric learning</td><td class="small muted">Contrastive · Triplet · F.normalize · Siamese (poids partagés)</td></tr>
+            <tr><td>Séquences</td><td class="small muted">BPTT · PAD mask · BOS/EOS</td></tr>
+            <tr><td>Attention</td><td class="small muted">self-attention · hard negative mining · semi-hard sampling</td></tr>
+            <tr><td>Optim. avancée</td><td class="small muted">warmup LR · CosineAnnealingWarmRestarts · grad clipping · grad accumulation · R-Drop (KL)</td></tr>
+            <tr><td>Généralisation</td><td class="small muted">cross-domain holdout · delta généralisation · zéro leakage · convergence speed</td></tr>
+            <tr><td>Robustesse &amp; usage</td><td class="small muted">K-fold CV · Bootstrap CI · mapping-level split · active learning</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="foot">Tableau 3 — chaque brique d'architecture, de perte ou de protocole est justifiée par le concept MIT 6.S191 correspondant (L1 = fondations supervisées · L2 = séquences &amp; metric learning).</p>
+  </div>
+</section>
+
+<!-- ===================== PART 3 — SOLUTION ===================== -->
+<section class="scene" id="solution" data-part="3" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">03</span>&nbsp; Solution proposée — réseaux Siamois</div>
+    <h2>Un seul regard, projeté <span class="grad">deux fois</span>.</h2>
+    <div class="card" style="margin-top:8px">
+      <svg viewBox="0 0 920 220" role="img" aria-label="Architecture Siamese">
+        <defs><linearGradient id="enc" x1="0" x2="1"><stop offset="0" stop-color="#6a32d8"/><stop offset="1" stop-color="#1466d6"/></linearGradient></defs>
+        <rect x="8" y="20" width="168" height="52" rx="10" fill="#e9f1ff" stroke="#1466d6"/>
+        <text x="92" y="42" fill="#10203f" font-size="13" text-anchor="middle" font-family="monospace">Record A</text>
+        <text x="92" y="60" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">« Pizza Hut »</text>
+        <rect x="8" y="148" width="168" height="52" rx="10" fill="#fdf1df" stroke="#e8772e"/>
+        <text x="92" y="170" fill="#10203f" font-size="13" text-anchor="middle" font-family="monospace">Record B</text>
+        <text x="92" y="188" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">« Pizza Hut Rest. »</text>
+        <rect x="298" y="60" width="200" height="100" rx="14" fill="url(#enc)" opacity=".16" stroke="url(#enc)"/>
+        <text x="398" y="98" fill="#10203f" font-size="14" text-anchor="middle" font-weight="700">Encodeur PARTAGÉ</text>
+        <text x="398" y="119" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">poids identiques</text>
+        <text x="398" y="138" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">F.normalize (L2)</text>
+        <path d="M176 46 C 246 46, 246 92, 298 92" class="dash" stroke="#1466d6" stroke-width="2" fill="none"/>
+        <path d="M176 174 C 246 174, 246 130, 298 130" class="dash" stroke="#e8772e" stroke-width="2" fill="none"/>
+        <circle cx="582" cy="92" r="8" fill="#1466d6"/><text x="582" y="74" fill="#5e6f8e" font-size="10.5" text-anchor="middle">vec A</text>
+        <circle cx="582" cy="130" r="8" fill="#e8772e"/><text x="582" y="152" fill="#5e6f8e" font-size="10.5" text-anchor="middle">vec B</text>
+        <path d="M498 96 L 574 92" class="dash" stroke="#1466d6" stroke-width="2" fill="none"/>
+        <path d="M498 124 L 574 130" class="dash" stroke="#e8772e" stroke-width="2" fill="none"/>
+        <rect x="648" y="78" width="116" height="64" rx="12" fill="#f0e9ff" stroke="#6a32d8"/>
+        <text x="706" y="106" fill="#10203f" font-size="13" text-anchor="middle" font-weight="700">cosinus</text>
+        <text x="706" y="125" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">θ(A,B)</text>
+        <path d="M590 96 L 648 104" stroke="#1466d6" stroke-width="2" fill="none"/>
+        <path d="M590 126 L 648 120" stroke="#e8772e" stroke-width="2" fill="none"/>
+        <rect x="812" y="84" width="96" height="52" rx="12" fill="#e7f6ee" stroke="#1aa86b"/>
+        <text x="860" y="108" fill="#10203f" font-size="12.5" text-anchor="middle" font-weight="700">score</text>
+        <text x="860" y="126" fill="#5e6f8e" font-size="10.5" text-anchor="middle" font-family="monospace">[0,1]</text>
+        <path d="M764 110 L 812 110" class="dash" stroke="#1aa86b" stroke-width="2" fill="none"/>
+      </svg>
+      <p class="small muted">Le <b style="color:var(--ink)">même</b> encodeur projette A et B sur une <b>hypersphère unité</b> (L2-normalisée). La <b>distance cosinus</b> décide du match ; le seuil tranche. Poids partagés = comparaison équitable. <span class="tag l2">MIT L2 · metric learning</span></p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="pretraitement" data-part="3" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">03</span>&nbsp; Solution — prétraitement du texte</div>
+    <h2>Nettoyer le texte <span class="grad">avant</span> de le découper.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <h3 style="color:var(--blue)">_clean_text — commun aux 3 datasets</h3>
+        <ol class="steps small">
+          <li><b>NFC</b> — normalisation Unicode</li>
+          <li><b>minuscules</b></li>
+          <li><b>strip HTML</b> — retrait des balises</li>
+          <li><b>normalisation des espaces</b></li>
+        </ol>
+      </div>
+      <div class="card">
+        <h3 style="color:var(--green)">Par dataset — le nettoyage suit le domaine</h3>
+        <ul class="clean small">
+          <li><b>Restaurants</b> → <span class="mono">normalize_phone</span> <span class="muted">(les téléphones deviennent comparables)</span></li>
+          <li><b>Amazon-Google</b> → strip_html + <b>min_token = 2</b> + price numérique→texte</li>
+          <li><b>DBLP</b> → <b>aucun</b> <span class="muted">(holdout brut — on ne triche pas)</span></li>
+        </ul>
+      </div>
+    </div>
+    <div class="insight a" style="margin-top:12px"><b>Règle d'or.</b> Le vocabulaire est construit <b>uniquement sur <span class="mono">df_train</span></b> → <b style="color:var(--ink)">zéro fuite</b> vers la validation ou le test.</div>
+  </div>
+</section>
+
+<section class="scene" id="vocab" data-part="3" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">03</span>&nbsp; Du texte aux tokens — 3 vocabulaires</div>
+    <h2>Trois façons de découper le texte.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card"><h3 style="color:var(--blue)">char</h3><p class="small muted"><span class="mono">list(text)</span> — caractères isolés.</p><div class="mono small">katsu → <span style="color:var(--blue)">[k,a,t,s,u]</span></div></div>
+      <div class="card"><h3 style="color:var(--purple)">n-gramme</h3><p class="small muted">n-grammes de <b style="color:var(--ink)">caractères</b>, n ∈ [2,3].</p><div class="mono small">katsu → <span style="color:var(--purple)">[ka,at,ts,su, kat,ats,tsu]</span></div></div>
+      <div class="card"><h3 style="color:var(--amber)">text / TF-IDF</h3><p class="small muted">pondération de termes (baseline) · dual char_wb+word sur Amazon.</p><div class="mono small">katsu → <span style="color:var(--amber)">poids(term)</span></div></div>
+    </div>
+    <p class="foot">Même architecture + vocab différent = <b>expérience contrôlée</b>. Ce levier sera décisif (arc 1).</p>
+  </div>
+</section>
+
+<!-- ===================== PART 4 — MÉTHODOLOGIE ===================== -->
+<section class="scene" id="methodo" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — 3 datasets &amp; zéro fuite</div>
+    <h2>Trois bancs, difficulté <span class="grad">croissante</span>.</h2>
+    <div class="card" style="margin-top:8px">
+      <table>
+        <thead><tr><th>Dataset</th><th>Type</th><th class="num">Test</th><th>Rôle</th><th>Champs</th></tr></thead>
+        <tbody>
+          <tr><td><b>Restaurants</b></td><td>homogène (1 CSV)</td><td class="num">38 paires</td><td>texte court (noms)</td><td class="small muted">name · address · phone</td></tr>
+          <tr><td><b>Amazon–Google</b></td><td>hétérogène (3 CSV)</td><td class="num">588 paires</td><td>texte long, bruité · <b>fiable</b></td><td class="small muted">name · description · price</td></tr>
+          <tr><td><b>DBLP–ACM</b> <span class="tag l2">holdout</span></td><td>jamais entraîné</td><td class="num">4448 paires</td><td>généralisation pure</td><td class="small muted">title · authors · venue</td></tr>
+        </tbody>
+      </table>
+      <div class="insight g" style="margin-top:12px"><b>Zéro fuite.</b> Split 70/15/15 <b>sur les enregistrements avant de former les paires</b> · vocabulaire construit <b>uniquement sur le train</b> · holdout DBLP jamais vu en apprentissage.</div>
+    </div>
+    <p class="foot">Tableau 1 — bancs d'essai. Le test à 38 paires impose de départager au <b>K-fold</b>, pas au point.</p>
+  </div>
+</section>
+
+<section class="scene" id="models" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — 11 modèles, 4 familles</div>
+    <h2>Onze architectures comparées à conditions égales.</h2>
+    <div class="grid g4" style="margin-top:8px">
+      <div class="card"><h3>CNN</h3><div class="small"><b>char_cnn</b> <span class="stars">★★</span></div><div class="small"><b>ngram_cnn</b> <span class="stars">★★</span></div><p class="foot">Conv1D + BN + mix-pool</p></div>
+      <div class="card"><h3>RNN / LSTM</h3><div class="small"><b>char_lstm</b> <span class="stars">★★★</span></div><div class="small"><b>ngram_lstm</b> <span class="stars">★★★</span></div><div class="small"><b>ngram_rnn</b> <span class="stars">★★★</span></div><p class="foot">récurrence + BPTT</p></div>
+      <div class="card"><h3>BiLSTM</h3><div class="small"><b>char_bilstm</b> <span class="stars">★★★★</span></div><div class="small"><b>ngram_bilstm</b> <span class="stars">★★★★</span></div><p class="foot">bidirectionnel + R-Drop</p></div>
+      <div class="card"><h3>Attention / Transformer</h3><div class="small"><b>rnn_attention</b> <span class="stars">★★★★</span></div><div class="small"><b>char_transformer</b> <span class="stars">★★★★★</span></div><p class="foot">self-attention + HNM</p></div>
+    </div>
+    <div class="card" style="margin-top:13px"><div class="small">+ deux références : <b>tfidf</b> <span class="stars">★</span> (baseline) · <b>char_phonetic</b> <span class="stars">★★★★★</span> (canal Metaphone/Soundex)</div></div>
+  </div>
+</section>
+
+<section class="scene" id="modeltech" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — techniques internes des 11 modèles</div>
+    <h2>Ce que chaque modèle <span class="grad">met en œuvre</span>.</h2>
+    <div class="card" style="margin-top:8px;overflow-x:auto">
+      <table>
+        <thead><tr><th>Modèle</th><th>vocab</th><th class="num">emb</th><th>Techniques mobilisées</th><th>MIT</th></tr></thead>
+        <tbody>
+          <tr><td><b>tfidf</b></td><td>text</td><td class="num">—</td><td class="small">TF-IDF (dual char_wb + word sur Amazon) → MLP résiduel + <b>temperature scaling</b></td><td><span class="tag l1">L1</span></td></tr>
+          <tr><td><b>char_cnn</b></td><td>char</td><td class="num">64</td><td class="small"><b>Conv1D</b> noyaux [2,3,4,5] + BatchNorm/conv + <b>mix-pool</b> + skip + temperature</td><td><span class="tag l1">L1</span>+<span class="tag l2">L2</span></td></tr>
+          <tr><td><b>ngram_cnn</b> 🏆</td><td>ngram</td><td class="num">128</td><td class="small">idem char_cnn, vocabulaire <b>n-grammes</b> — le champion polyvalent</td><td><span class="tag l1">L1</span>+<span class="tag l2">L2</span></td></tr>
+          <tr><td><b>char_lstm</b></td><td>char</td><td class="num">64</td><td class="small"><b>LSTM</b> unidirectionnel + mean-pool + <b>BPTT</b></td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>ngram_lstm</b></td><td>ngram</td><td class="num">128</td><td class="small">LSTM + vocabulaire n-grammes</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>char_bilstm</b></td><td>char</td><td class="num">64</td><td class="small"><b>BiLSTM</b> (bidirectionnel) + <b>R-Drop</b> (KL, α=0.1) + gradient accumulation ×4</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>ngram_bilstm</b></td><td>ngram</td><td class="num">128</td><td class="small">BiLSTM + vocabulaire n-grammes</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>ngram_rnn</b></td><td>ngram</td><td class="num">128</td><td class="small"><b>GRU</b> léger, 2 couches</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>rnn_attention</b></td><td>ngram</td><td class="num">128</td><td class="small">GRU + <b>self-attention multi-tête (4 têtes)</b> + Hard Negative Mining</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>char_transformer</b></td><td>char</td><td class="num">128</td><td class="small">encodeur <b>Transformer</b> : MultiheadAttention + <b>Positional Encoding sinusoïdal</b> + BOS/EOS + HNM</td><td><span class="tag l2">L2</span></td></tr>
+          <tr><td><b>char_phonetic</b></td><td>text</td><td class="num">—</td><td class="small">canal <b>phonétique</b> (Metaphone/Soundex) ∥ char → concaténation</td><td><span class="tag l1">L1</span>+<span class="tag l2">L2</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="foot">Contrat commun : encodeur → <span class="mono">F.normalize</span> → cosinus → score. Ils ne diffèrent que par le <b>vocabulaire</b> et les <b>briques</b> ci-dessus — c'est ce qui rend l'étude contrôlée.</p>
+  </div>
+</section>
+
+<section class="scene" id="briques" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — les briques techniques</div>
+    <h2>Le <span class="grad">vocabulaire technique</span>, et qui l'utilise.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <h3>Attention &amp; séquences <span class="tag l2">L2</span></h3>
+        <ul class="clean small">
+          <li><b>Multi-head attention</b> — pondère toutes les positions en parallèle → <i>rnn_attention</i> (4 têtes), <i>char_transformer</i></li>
+          <li><b>Transformer</b> + <b>Positional Encoding sinusoïdal</b> + BOS/EOS — l'ordre sans récurrence → <i>char_transformer</i></li>
+          <li><b>BiLSTM</b> — lecture dans les deux sens → <i>char_bilstm, ngram_bilstm</i></li>
+          <li><b>GRU / LSTM</b> — récurrence (légère / à portes) → <i>ngram_rnn, char_lstm…</i></li>
+          <li><b>BPTT</b> — rétropropagation dans le temps → tous les récurrents</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Régularisation, features &amp; calibration <span class="tag l1">L1</span></h3>
+        <ul class="clean small">
+          <li><b>Conv1D multi-noyaux + mix-pool + skip</b> — motifs locaux → <i>char_cnn, ngram_cnn</i></li>
+          <li><b>Temperature scaling</b> — durcit la frontière (calibration) → <i>tfidf, char_cnn</i></li>
+          <li><b>R-Drop (KL)</b> — deux passes dropout régularisées → <i>char_bilstm</i></li>
+          <li><b>Hard Negative Mining</b> — apprend sur les négatifs durs → <i>rnn_attention, char_transformer, char_phonetic</i></li>
+          <li><b>Canal phonétique</b> (Metaphone/Soundex) — similarité de prononciation → <i>char_phonetic</i></li>
+        </ul>
+      </div>
+    </div>
+    <p class="foot">Toutes ces briques sont ancrées MIT 6.S191 (slide 7) : L1 = fondations &amp; calibration · L2 = séquences, attention, metric learning.</p>
+  </div>
+</section>
+
+<section class="scene" id="losses" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — 4 fonctions de perte &amp; hyperparamètres</div>
+    <h2>Quatre <i>losses</i>, deux philosophies.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <div class="tag l1">MIT L1 · classification</div>
+        <p class="small" style="margin:8px 0 0"><b>BCE</b> — entropie croisée + <span class="mono">pos_weight</span> + label smoothing.</p>
+        <p class="small"><b>Focal</b> — concentre sur les paires <b>difficiles</b> (α, γ).</p>
+      </div>
+      <div class="card">
+        <div class="tag l2">MIT L2 · metric learning</div>
+        <p class="small" style="margin:8px 0 0"><b>Contrastive</b> — rapproche les identiques, éloigne au-delà d'une <b>marge</b>.</p>
+        <p class="small"><b>Triplet</b> — ancre/positif/négatif : positif plus proche d'une <b>marge</b>.</p>
+      </div>
+    </div>
+    <div class="card" style="margin-top:13px">
+      <table>
+        <thead><tr><th>Hyperparamètre réglé par dataset</th><th class="num">Restaurants</th><th class="num">Amazon</th><th class="num">DBLP</th></tr></thead>
+        <tbody>
+          <tr><td>Focal α / γ</td><td class="num">0.75 / 1.0</td><td class="num">0.85 / 2.0</td><td class="num">0.80 / 1.5</td></tr>
+          <tr><td>Contrastive margin</td><td class="num">1.5</td><td class="num">1.5</td><td class="num">1.0</td></tr>
+          <tr><td>Triplet margin</td><td class="num">0.8</td><td class="num">1.0</td><td class="num">0.5</td></tr>
+          <tr><td>BCE pos_weight</td><td class="num">1.0</td><td class="num" style="color:var(--amber)">3.5</td><td class="num">—</td></tr>
+          <tr><td>threshold (per-loss)</td><td class="num" colspan="3" style="text-align:center">[0.70 — 0.95] · résolu par loss × modèle × dataset</td></tr>
+        </tbody>
+      </table>
+      <p class="foot">Tableau 2 — hyperparamètres clés. lr · dropout · weight decay · warmup · cosine T₀ · grad clip → tous depuis le YAML, zéro valeur en dur.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="pipeline" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — pipeline &amp; reproductibilité</div>
+    <h2>Un flux <span class="grad">reproductible</span>, bout-en-bout.</h2>
+    <div class="card" style="margin-top:8px;overflow-x:auto">
+      <div class="mono small" style="display:flex;gap:7px;align-items:center;flex-wrap:wrap;line-height:2.4">
+        <span class="chip b">YAML</span>→<span class="chip">Config</span>→<span class="chip">DatasetLoader + Preprocessor</span>→<span class="chip">PairDataset</span>→<span class="chip a">Trainer · 4 losses</span>→<span class="chip">Evaluator · 30 métriques</span>→<span class="chip b">Tracker · MLflow</span>→<span class="chip">20 graphes</span>
+      </div>
+    </div>
+    <div class="grid g3" style="margin-top:13px">
+      <div class="card center"><div class="statbig grad">27</div><p class="small muted">fichiers · framework PyTorch</p></div>
+      <div class="card center"><div class="statbig grad">132</div><p class="small muted">runs tracés sur disque</p></div>
+      <div class="card center"><div class="statbig grad">seed 42</div><p class="small muted">partout · déterministe</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="tracking" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — traçabilité (MLflow) &amp; tuning (Optuna)</div>
+    <h2>Rien n'est perdu, tout est <span class="grad">retrouvable</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <h3 style="color:var(--blue)">MLflow — 132 runs</h3>
+        <div class="tree">
+          <div class="p">▸ ngram_cnn_normal <span class="muted">(parent run)</span></div>
+          <div>&nbsp;&nbsp;<span class="c">├─ ngram_cnn_bce</span> · acc, F1, AUC, composite…</div>
+          <div>&nbsp;&nbsp;<span class="c">├─ ngram_cnn_focal</span> · tracing / epoch</div>
+          <div>&nbsp;&nbsp;<span class="c">├─ ngram_cnn_contrastive</span> · LoggedModel</div>
+          <div>&nbsp;&nbsp;<span class="c">└─ ngram_cnn_triplet</span> · hyperparams loggés</div>
+        </div>
+        <p class="foot">Parent → 4 child runs (une par loss) · tracing par epoch · bloc hyperparamètres filtré par loss × modèle.</p>
+      </div>
+      <div class="card">
+        <h3 style="color:var(--purple)">Optuna — TPE</h3>
+        <ul class="clean small">
+          <li>Sampler <b>TPE</b> + <b>MedianPruner</b>, ≤ 80 trials</li>
+          <li>TPE actif dès <b>8 trials</b> (sinon = recherche aléatoire)</li>
+          <li><b>fANOVA</b> : importance chiffrée des hyperparamètres</li>
+        </ul>
+        <div class="insight a" style="margin-top:8px">Leçon (arc 4) : un tuning n'aide que s'il <b>tourne assez longtemps</b>.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="tuning" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — le tuning automatique (Optuna)</div>
+    <h2>Régler les hyperparamètres <span class="grad">sans les deviner</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <h3>🎯 Le but</h3>
+        <p class="small muted">Chaque modèle a ~10–15 hyperparamètres (lr, dropout, weight decay, marges, focal α/γ, pos_weight, seuil…), <b style="color:var(--ink)">couplés entre eux</b> : impossible à régler à la main de façon fiable.</p>
+        <ul class="clean small">
+          <li>trouver <b>automatiquement</b> la meilleure combinaison</li>
+          <li>maximiser le <b>composite de validation</b> — <b>jamais</b> le test (zéro fuite)</li>
+          <li>produire un mode <b>« tuned »</b> à comparer au mode « normal »</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>⚙️ Comment ça marche — la boucle</h3>
+        <ol class="steps small">
+          <li>Optuna propose un <b>trial</b> = un jeu d'hyperparamètres dans l'espace de recherche (défini par dataset)</li>
+          <li>on <b>entraîne</b> le modèle → on mesure le <b>composite de validation</b></li>
+          <li>le <b>sampler TPE</b> apprend des trials passés et <b>concentre</b> la recherche sur les zones prometteuses <span class="muted">(≠ aléatoire · actif dès 8 trials)</span></li>
+          <li>le <b>MedianPruner</b> <b>coupe tôt</b> les trials sous la médiane → plus d'exploration à budget égal</li>
+          <li>après ≤ 80 trials → on garde les <b>best_params</b> → réentraînement = mode <b>tuned</b></li>
+          <li><b>fANOVA</b> chiffre ensuite <b>l'importance</b> de chaque hyperparamètre</li>
+        </ol>
+      </div>
+    </div>
+    <div class="insight a" style="margin-top:12px"><b>Règle prouvée (arc 4).</b> Le TPE n'a de valeur qu'au-delà de <b>8 trials</b> : en deçà, il dégénère en recherche aléatoire et peut <b>nuire</b>. On juge le gain par <b>composite(tuned) − composite(normal)</b>, avec <b>chevauchement des intervalles de confiance</b> pour la significativité.</div>
+  </div>
+</section>
+
+<section class="scene" id="optuna" data-part="4" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — Optuna en pratique : historique des essais &amp; importance fANOVA</div>
+    <h2>Le tuning, <span class="grad">en chiffres réels</span>.</h2>
+    <div class="grid g2" style="margin-top:6px">
+      <div class="figframe"><img src="assets/optuna_history.png" alt="Historique d'optimisation Optuna - ngram_rnn triplet restaurants"/><div class="cap">Historique des 57 essais — <b>ngram_rnn · triplet · restaurants</b>. L'essai 0 <b>collapse</b> (marge 0.50, précision 0.42) ; le sampler TPE remonte le <b>meilleur composite courant</b> jusqu'à <b>0.965</b> (marge réglée à 1.25 → collapse réparé).</div></div>
+      <div class="figframe"><img src="assets/fanova_importance.png" alt="Importance fANOVA - ngram_cnn triplet Amazon"/><div class="cap">Importance <b>fANOVA</b> — <b>ngram_cnn · triplet · Amazon</b>. Le <b>seuil per-loss</b> (57.5 %) puis le <b>taux d'apprentissage</b> (22 %) expliquent l'essentiel de la variance du composite.</div></div>
+    </div>
+    <table style="margin-top:12px">
+      <thead><tr><th>Étude Optuna — modèle · loss · dataset</th><th class="num">essais</th><th class="num">élagués</th><th class="num">meilleur composite</th><th>2 hyperparamètres les + influents (fANOVA)</th></tr></thead>
+      <tbody>
+        <tr><td>ngram_rnn · triplet · restaurants</td><td class="num">57</td><td class="num">0</td><td class="num"><b>0.965</b></td><td>hidden_dim 63 % · lr 7 %</td></tr>
+        <tr><td>ngram_cnn · triplet · Amazon</td><td class="num">26</td><td class="num">0</td><td class="num"><b>0.946</b></td><td>seuil 58 % · lr 22 %</td></tr>
+        <tr><td>char_lstm · bce/focal · restaurants</td><td class="num">35</td><td class="num">0</td><td class="num"><b>0.988</b></td><td>lr 48 % · warmup 11 %</td></tr>
+      </tbody>
+    </table>
+    <p class="foot center" style="margin-top:8px">Chiffres lus depuis les fichiers <span class="mono">optuna_{loss}.json</span> des runs — importance <b>fANOVA</b> calculée sur les essais réels.</p>
+  </div>
+</section>
+
+<section class="scene" id="robust" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — robustesse statistique</div>
+    <h2>Trois garde-fous contre les <span class="grad">faux résultats</span>.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card"><div class="tag l2">ROBUST-A</div><h3 style="margin-top:8px">Bootstrap CI</h3><p class="small muted">n = 1000 tirages stratifiés, IC 95 %. Sur 38 paires, 1 flip = 2.6 % → l'IC <b style="color:var(--ink)">quantifie l'incertitude</b>.</p></div>
+      <div class="card"><div class="tag l2">ROBUST-B</div><h3 style="margin-top:8px">K-fold CV (6 folds)</h3><p class="small muted">Composite <b style="color:var(--ink)">mean ± std</b> remplace le point. Vocab reconstruit par fold.</p></div>
+      <div class="card"><div class="tag l2">ROBUST-C</div><h3 style="margin-top:8px">Mapping-level split</h3><p class="small muted">Amazon : split sur les <b style="color:var(--ink)">composantes connexes</b> du graphe → aucune entité train+test.</p></div>
+    </div>
+    <p class="foot center" style="margin-top:12px">⚠ Le Bootstrap CI <b>ne détecte pas</b> les collapses — seul le <b style="color:var(--ink)">score_gap</b> les révèle.</p>
+  </div>
+</section>
+
+<!-- ===================== PART 5 — RÉSULTATS ===================== -->
+<section class="scene" id="defis" data-part="4" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">04</span>&nbsp; Méthodologie — défis techniques résolus</div>
+    <h2>Quatre bugs <span class="grad">non triviaux</span>, débogués.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card"><div class="tag l2">#1</div><h3 style="margin-top:6px">IndexError embedding (n-grammes)</h3><p class="small muted">Le vocabulaire gardait <span class="mono">most_common(N)</span> <b>puis</b> ajoutait les 4 jetons spéciaux → taille réelle N+4 &gt; embedding N → <b style="color:var(--ink)">crash au 1ᵉʳ batch</b>. <b>Fix</b> : réserver la place des spéciaux <i>dans</i> le budget.</p></div>
+      <div class="card"><div class="tag l1">#2</div><h3 style="margin-top:6px">Seuil 0,8 codé en dur</h3><p class="small muted">L'évaluateur ignorait les seuils du YAML → <b style="color:var(--ink)">recall effondré</b> sur le metric learning. <b>Fix</b> : seuil <b>per-loss × per-modèle</b>.</p></div>
+      <div class="card"><div class="tag l2">#3</div><h3 style="margin-top:6px"><span class="mono">mlflow.end_run()</span> tuait le parent Optuna</h3><p class="small muted">→ composite = 0 pour tous les trials (<b style="color:var(--ink)">Random Search déguisé</b>). <b>Fix</b> : garde conditionnelle en mode trial.</p></div>
+      <div class="card"><div class="tag l2">#4</div><h3 style="margin-top:6px">Timeouts Optuna trop courts</h3><p class="small muted">TPE jamais activé (8 startup trials jamais atteints). <b>Fix</b> : timeouts <b>×10-12</b> + collapses réparés (margins contrastive/triplet, hard-negative mining).</p></div>
+    </div>
+    <p class="foot center" style="margin-top:12px">Corriger ces quatre points, c'est ce qui a rendu les <b style="color:var(--ink)">résultats fiables</b>.</p>
+  </div>
+</section>
+
+<section class="scene" id="resultats" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — apprentissage</div>
+    <h2>Comment un modèle <span class="grad">converge</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="figframe"><img src="assets/loss_amazon.png" alt="Courbes de loss ngram_cnn / triplet"/><div class="cap">Courbes train/val — <b>ngram_cnn · triplet · Amazon</b> (MLflow, par epoch)</div></div>
+      <div class="figframe"><img src="assets/composite_curve.png" alt="Courbe composite par epoch"/><div class="cap">Composite par epoch — sélection du <b>meilleur epoch</b> (early stopping)</div></div>
+    </div>
+    <div class="insight" style="margin-top:12px">L'écart train/val maîtrisé (dropout, weight decay, early stopping — <b>MIT L1</b>) ; le meilleur epoch est choisi sur le <b>composite de validation</b>, jamais sur le test.</div>
+  </div>
+</section>
+
+<section class="scene" id="confusion" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — matrice de confusion</div>
+    <h2>Là où l'objectif <span class="grad">FN &gt; FP</span> se lit.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="figframe"><img src="assets/confusion_amazon.png" alt="Matrice de confusion ngram_cnn triplet Amazon"/><div class="cap">Matrice de confusion — <b>ngram_cnn · triplet · Amazon</b> (588 paires)</div></div>
+      <div class="card">
+        <h3>Lecture</h3>
+        <div class="grid g2 small">
+          <div class="metricline"><span>TN</span><b>364</b></div><div class="metricline"><span>FP</span><b>28</b></div>
+          <div class="metricline"><span>FN</span><b style="color:var(--bad)">9</b></div><div class="metricline"><span>TP</span><b>187</b></div>
+        </div>
+        <div class="divider"></div>
+        <div class="grid g2">
+          <div class="card center" style="padding:12px"><div class="statbig" style="color:var(--good)">0.954</div><div class="small muted">Recall</div></div>
+          <div class="card center" style="padding:12px"><div class="statbig" style="color:var(--blue)">0.870</div><div class="small muted">Precision</div></div>
+          <div class="card center" style="padding:12px"><div class="statbig">0.937</div><div class="small muted">Accuracy</div></div>
+          <div class="card center" style="padding:12px"><div class="statbig">0.910</div><div class="small muted">F1</div></div>
+        </div>
+        <div class="insight g" style="margin-top:10px"><b>Seulement 9 faux négatifs</b> sur 196 vrais matches → recall 0.954. L'objectif « rappel maximisé sous précision &gt; 0.80 » est tenu.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="threshold" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — analyse du seuil &amp; ROC</div>
+    <h2>Choisir le <span class="grad">seuil</span>, voir la séparation.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="figframe"><img src="assets/threshold_amazon.png" alt="Analyse du seuil F1/Precision/Recall"/><div class="cap">F1 / Precision / Recall vs seuil — seuil <b>per-loss = 0.70</b> (triplet)</div></div>
+      <div class="figframe"><img src="assets/roc_amazon.png" alt="Courbe ROC"/><div class="cap">Courbe ROC — séparation match / non-match (AUC élevé)</div></div>
+    </div>
+    <div class="insight a" style="margin-top:12px">Le <b>seuil per-loss</b> est calibré là où le recall reste haut sans casser la précision. BCE/Focal donnent des scores calibrés (~0.80) ; contrastive/triplet des scores comprimés (~0.70) → un seuil unique pénaliserait le metric learning.</div>
+  </div>
+</section>
+
+<section class="scene" id="mlflow" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — comparaison des 4 losses (MLflow)</div>
+    <h2>Quelle <i>loss</i> gagne, par modèle.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="figframe"><img src="assets/4losses_comparison.png" alt="Comparaison des 4 losses"/><div class="cap">Comparaison des 4 losses — <b>ngram_cnn · Amazon</b> (métriques agrégées MLflow)</div></div>
+      <div class="card">
+        <h3>Ce que MLflow trace</h3>
+        <ul class="clean small">
+          <li><b>132 runs</b> · 30 métriques chacun · tracing par epoch</li>
+          <li>comparaison directe BCE / Focal / Contrastive / Triplet</li>
+          <li><b>comparison_master.md</b> régénéré automatiquement : ranking + CI, normal vs tuned, K-fold, holdout, décisions</li>
+        </ul>
+        <div class="insight" style="margin-top:8px">Sur Amazon, la famille <b>triplet</b> mène pour ngram_cnn (composite 0.9468) — la séparation métrique gère le texte long bruité.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="robustres" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — validation croisée &amp; holdout</div>
+    <h2>Stable en K-fold, robuste <span class="grad">hors domaine</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <h3>K-fold (restaurants, 6 folds) — stabilité</h3>
+        <table>
+          <thead><tr><th>Modèle</th><th class="num">mean ± std</th><th>Stabilité</th></tr></thead>
+          <tbody>
+            <tr><td><b>ngram_cnn</b></td><td class="num">0.9795 ± 0.017</td><td><span class="pill deploy">STABLE</span></td></tr>
+            <tr><td>char_cnn</td><td class="num">0.9603 ± 0.012</td><td><span class="pill deploy">STABLE</span></td></tr>
+            <tr><td>rnn_attention</td><td class="num">0.9493 ± 0.034</td><td><span class="pill deploy">STABLE</span></td></tr>
+            <tr><td>tfidf</td><td class="num">0.9577 ± 0.049</td><td><span class="pill review">INSTABLE</span></td></tr>
+          </tbody>
+        </table>
+        <p class="foot">Le K-fold départage là où le test à 38 paires ne le peut pas.</p>
+      </div>
+      <div class="figframe"><img src="assets/holdout_G18_metric_degradation.png" alt="Dégradation métrique source → DBLP"/><div class="cap">Transfert source → <b>DBLP holdout</b> (jamais entraîné) — ngram_cnn généralise « vers le haut »</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- 5 ARCS -->
+<section class="scene" id="arc1" data-part="5" data-accent="#c9820a">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Cœur scientifique — arc 1/5 · vocabulaire</div>
+    <h2>Le <span class="grad">vocabulaire</span> débloque le texte long.</h2>
+    <div class="arc" style="margin-top:8px">
+      <div class="card bad-b"><h3 style="color:var(--bad)">char_lstm · Amazon</h3><p class="small muted"><b style="color:var(--ink)">Collapse</b> contrastive : scores confondus. score_gap ≈ 0.02 · precision 0.50.</p></div>
+      <div class="arrow">→</div>
+      <div class="card good-b"><h3 style="color:var(--good)">ngram_lstm · Amazon</h3><p class="small muted">Architecture <b style="color:var(--ink)">identique</b>, vocab n-gramme → <b style="color:var(--ink)">0.9502</b> (meilleur Amazon).</p></div>
+    </div>
+    <p class="foot" style="margin-top:12px">Re-joué : char_bilstm re-collapse (prec 0.333) → ngram_bilstm 0.80 → 0.88. <b style="color:var(--ink)">Le grain du token primait — pas la profondeur.</b></p>
+  </div>
+</section>
+
+<section class="scene" id="arc2" data-part="5" data-accent="#c9820a">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Cœur scientifique — arc 2/5 · architecture</div>
+    <h2>L'<span class="grad">attention globale</span> sauve le char.</h2>
+    <div class="card" style="margin-top:8px">
+      <p class="lead small">Si le grain char est le problème, une architecture qui <b>voit toute la séquence</b> devrait le compenser.</p>
+      <div class="divider"></div>
+      <div class="grid g2">
+        <div><h3 style="color:var(--good)">char_transformer</h3><p class="small muted"><b style="color:var(--ink)">Seul</b> modèle vocab char qui ne s'effondre <b>jamais</b> sur Amazon · seul char déployable.</p></div>
+        <div><p class="small muted">L'<b>attention globale</b> (+ jeton CLS) relie directement les caractères distants là où la récurrence « oublie » le début.</p></div>
+      </div>
+    </div>
+    <p class="foot">Arcs 1 &amp; 2 = les <b>deux voies</b> pour le texte long : changer le vocab, <i>ou</i> l'architecture.</p>
+  </div>
+</section>
+
+<section class="scene" id="arc3" data-part="5" data-accent="#c9820a">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Cœur scientifique — arc 3/5 · feature</div>
+    <h2>Une <span class="grad">feature</span> ne vaut que pour son domaine.</h2>
+    <div class="arc" style="margin-top:8px">
+      <div class="card good-b"><h3 style="color:var(--good)">char_phonetic · noms (resto)</h3><p class="small muted">Canal phonétique décisif. Focal <b style="color:var(--ink)">0.9856</b> — meilleur score restaurants.</p></div>
+      <div class="arrow">↔</div>
+      <div class="card bad-b"><h3 style="color:var(--bad)">char_phonetic · produits (Amazon)</h3><p class="small muted">Le même canal <b style="color:var(--ink)">bruite</b> : precision &lt; 0.80 → REVIEW.</p></div>
+    </div>
+    <p class="foot" style="margin-top:12px">Un tuning de <b>80 essais ne lève pas</b> le verdict → limite <b style="color:var(--ink)">structurelle</b>, pas un réglage.</p>
+  </div>
+</section>
+
+<section class="scene" id="arc4" data-part="5" data-accent="#c9820a">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Cœur scientifique — arc 4/5 · tuning</div>
+    <h2>Le <span class="grad">tuning</span> : décisif… s'il est budgété.</h2>
+    <div class="arc" style="margin-top:8px">
+      <div class="card good-b"><h3 style="color:var(--good)">ngram_rnn (20+ trials, TPE on)</h3><p class="small muted">Répare le collapse (→ 0.9646) et <b style="color:var(--ink)">+0.090</b> sur Amazon (0.846 → 0.9362).</p></div>
+      <div class="arrow">vs</div>
+      <div class="card bad-b"><h3 style="color:var(--bad)">rnn_attention (3 trials, TPE off)</h3><p class="small muted">Étude trop courte → aléatoire → <b style="color:var(--ink)">dégrade</b> (bce −0.120), reste REVIEW.</p></div>
+    </div>
+    <p class="foot center" style="margin-top:12px">Règle prouvée : <b style="color:var(--ink)">n_trials ≥ 8</b> pour que le TPE s'active et aide.</p>
+  </div>
+</section>
+
+<section class="scene" id="arc5" data-part="5" data-accent="#c9820a">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Cœur scientifique — arc 5/5 · piège d'implémentation</div>
+    <h2>Le piège <span class="grad mono">bce_focal</span> mutualisé.</h2>
+    <div class="card" style="margin-top:8px">
+      <p class="lead small">Mutualiser une <b>seule étude Optuna</b> pour BCE <i>et</i> focal casse le réglage de l'une au profit de l'autre.</p>
+      <div class="divider"></div>
+      <p class="small muted">Motif retrouvé sur <b style="color:var(--ink)">7 modèles</b> : tfidf · char_lstm · ngram_lstm · char_bilstm · ngram_bilstm · char_transformer · rnn_attention.</p>
+      <div class="insight g" style="margin-top:8px">Pas une fatalité des données — un <b>artefact d'ingénierie</b> identifié, nommé, corrigeable : <b>scinder l'étude en deux.</b></div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="podiums" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — podiums &amp; tableau maître</div>
+    <h2>Qui gagne, <span class="grad">où</span>.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card"><h3 style="color:var(--blue)">Restaurants <span class="small muted">(K-fold)</span></h3>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_cnn</span><span class="v">0.980</span></div><div class="bar" data-w="98"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">char_cnn</span><span class="v">0.960</span></div><div class="bar" data-w="96"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">rnn_attention</span><span class="v">0.949</span></div><div class="bar" data-w="95"><span></span></div></div>
+      </div>
+      <div class="card"><h3 style="color:var(--purple)">Amazon <span class="small muted">(tuned)</span></h3>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_lstm 🏆</span><span class="v">0.950</span></div><div class="bar gold" data-w="95"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_cnn</span><span class="v">0.949</span></div><div class="bar" data-w="95"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_rnn</span><span class="v">0.936</span></div><div class="bar" data-w="94"><span></span></div></div>
+      </div>
+      <div class="card"><h3 style="color:var(--amber)">DBLP holdout</h3>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_cnn 🏆</span><span class="v">0.988</span></div><div class="bar gold" data-w="99"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">ngram_bilstm</span><span class="v">0.971</span></div><div class="bar" data-w="97"><span></span></div></div>
+        <div class="barrow"><div class="barlabel"><span class="n">char_transformer</span><span class="v">0.967</span></div><div class="bar" data-w="97"><span></span></div></div>
+      </div>
+    </div>
+    <p class="foot">Tableau maître complet (11×3) dans le mémoire · <b>n-gramme</b> domine Amazon &amp; DBLP. Lire la <b>precision</b> sur le holdout : ngram_cnn 0.962.</p>
+  </div>
+</section>
+
+<section class="scene" id="champion" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner center">
+    <div class="eyebrow" style="justify-content:center"><span class="partno">05</span>&nbsp; Résultats — le champion polyvalent</div>
+    <h1 class="grad">ngram_cnn</h1>
+    <p class="lead" style="margin:6px auto 16px">N-Gram CNN — premier ou quasi sur <b>chaque</b> banc, le plus stable en validation croisée.</p>
+    <div class="grid g4">
+      <div class="card center"><div class="statbig" style="color:var(--purple)">0.95</div><p class="small muted">Amazon (fiable)</p></div>
+      <div class="card center"><div class="statbig" style="color:var(--amber)">0.988</div><p class="small muted">DBLP holdout</p></div>
+      <div class="card center"><div class="statbig" style="color:var(--good)">0.962</div><p class="small muted">precision DBLP</p></div>
+      <div class="card center"><div class="statbig" style="color:var(--blue)">±0.017</div><p class="small muted">K-fold le + stable</p></div>
+    </div>
+    <p class="foot">Baseline imbattable de simplicité : <b style="color:var(--ink)">tfidf</b>. Texte court (noms) : <b style="color:var(--ink)">char_phonetic</b>.</p>
+  </div>
+</section>
+
+<section class="scene" id="taxonomie" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — cadre de décision</div>
+    <h2>Comment je décide : <span class="grad">4 statuts</span>, 3 verdicts.</h2>
+    <table style="margin-top:8px">
+      <thead><tr><th>Statut (auto — evaluator)</th><th>Signal mesuré</th><th>Décision finale</th></tr></thead>
+      <tbody>
+        <tr><td><b>GOOD</b></td><td>composite ≥ cible, séparation saine</td><td><b style="color:var(--good)">DEPLOY</b></td></tr>
+        <tr><td><b>OVERFIT</b></td><td>gap_tv (train−val) élevé</td><td>REVIEW <span class="muted">(régularisation)</span></td></tr>
+        <tr><td><b>UNDERFIT</b></td><td>ep★ trop tôt / sous-cible</td><td>REVIEW <span class="muted">(epochs / capacité)</span></td></tr>
+        <tr><td><b>COLLAPSE</b></td><td>score_gap &lt; 0,05</td><td>REVIEW <span class="muted">(margin / lr / temperature)</span></td></tr>
+      </tbody>
+    </table>
+    <p class="small muted" style="margin-top:8px"><span class="mono">score_gap</span> = moyenne(scores match) − moyenne(scores non-match) → <b>&gt; 0,20</b> sain, <b>&lt; 0,10</b> critique.</p>
+    <div class="insight a" style="margin-top:10px"><b>Bilan du projet.</b> <b style="color:var(--good)">18 DEPLOY</b> · <b style="color:var(--warn)">4 REVIEW</b> · <b>0 REJECT</b> sur les 22 cas entraînables (11 modèles × 2 datasets) — les 4 REVIEW sont sur Amazon, expliqués par les arcs ; holdout DBLP : <b>11/11 ROBUSTE</b>.</div>
+  </div>
+</section>
+
+<section class="scene" id="decisions" data-part="5" data-accent="#1466d6">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">05</span>&nbsp; Résultats — décisions &amp; limites assumées</div>
+    <h2>Honnête plutôt que parfait.</h2>
+    <div class="grid g4" style="margin-top:8px">
+      <div class="card center"><div class="statbig" style="color:var(--good)">11/11</div><span class="pill deploy">DEPLOY</span><p class="small muted" style="margin-top:8px">Restaurants</p></div>
+      <div class="card center"><div class="statbig" style="color:var(--good)">7/11</div><span class="pill deploy">DEPLOY</span> <span class="pill review">4 REVIEW</span><p class="small muted" style="margin-top:8px">Amazon</p></div>
+      <div class="card center"><div class="statbig" style="color:var(--blue)">11/11</div><span class="pill robust">ROBUSTE</span><p class="small muted" style="margin-top:8px">DBLP holdout</p></div>
+      <div class="card center"><div class="statbig">0</div><span class="pill rej">REJECT</span><p class="small muted" style="margin-top:8px">aucun modèle jeté</p></div>
+    </div>
+    <div class="card" style="margin-top:13px">
+      <h3>Limites énoncées sans les masquer</h3>
+      <ul class="clean small">
+        <li>Test restaurants <b>38 paires</b> → composite ≈ 1.0 non significatif (K-fold tranche)</li>
+        <li><b>composite ≠ objectif</b> : C &gt; 0.85 possible avec precision &lt; 0.80 (REVIEW Amazon : char_lstm, char_bilstm, rnn_attention, char_phonetic)</li>
+        <li>Bootstrap CI <b>aveugle aux collapses</b> → croiser avec score_gap</li>
+        <li><b>3 tunings dégénérés</b> (&lt; 8 trials) : gains sous-estimés, à reprendre</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== PART 6 — USAGE ===================== -->
+<section class="scene" id="usage" data-part="6" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">06</span>&nbsp; Du modèle à l'usage — la géométrie</div>
+    <h2>Une paire devient une <span class="grad">décision</span>.</h2>
+    <div class="card" style="margin-top:8px">
+      <div class="mono small center" style="font-size:clamp(12px,1.7vw,16px);line-height:2.6">
+        <span class="chip b">cosinus θ(A,B)</span> → <span class="chip">(cos+1)/2 &nbsp;|&nbsp; sigmoid(temp·cos)</span> → <span class="chip a">seuil per-loss</span> → <span class="chip g">MATCH / NON-MATCH</span>
+      </div>
+      <div class="divider"></div>
+      <p class="small muted">Chaque enregistrement est un <b style="color:var(--ink)">vecteur L2-normalisé</b> : seule la <b>direction</b> porte le sens (un nom court peut pointer comme un nom long). La <b>température apprise</b> (tfidf, char_cnn) durcit la frontière. Tout est traçable — rien d'opaque.</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="demo" data-part="6" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">06</span>&nbsp; Du modèle à l'usage — démo live A↔B</div>
+    <h2>Essayez : <span class="grad">deux fiches, un verdict.</span></h2>
+    <div class="card" style="margin-top:8px">
+      <div class="grid g2 io">
+        <div><label>Record A</label><input id="inA" value="Pizza Hut, 123 Main Street" /></div>
+        <div><label>Record B</label><input id="inB" value="Pizza Hut Restaurant, 123 Main St" /></div>
+      </div>
+      <div style="margin:13px 0 4px;display:flex;gap:9px;flex-wrap:wrap;align-items:center">
+        <button class="btn" id="cmpBtn">Comparer ↔</button>
+        <button class="btn ghost" id="exMatch">paire MATCH</button>
+        <button class="btn ghost" id="exNo">paire NON-MATCH</button>
+        <button class="btn ghost" id="exTrap">piège anagramme</button>
+      </div>
+      <div class="gauge"><div class="thr" title="seuil 0.75"></div><div class="nub" id="nub"></div></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
+        <div class="verdict" id="verdict">—</div>
+        <div class="mono" id="scoreOut" style="font-size:19px;font-weight:800">score 0.000</div>
+      </div>
+      <div class="warnbox" id="warn">⚠ Régime <b>hors-domaine</b> : le record linkage compare des <b>entités</b> (fiches multi-champs), pas des mots isolés. Les anagrammes (« dear » / « read ») piègent les encodeurs char insensibles à l'ordre — c'est la frontière de la tâche, pas un bug.</div>
+      <div class="divider"></div>
+      <div class="grid g4">
+        <div class="metricline"><span>Jaccard n-gram</span><span id="mJac">—</span></div>
+        <div class="metricline"><span>Jaro-Winkler</span><span id="mJw">—</span></div>
+        <div class="metricline"><span>Levenshtein</span><span id="mLev">—</span></div>
+        <div class="metricline"><span>phonétique</span><span id="mPho">—</span></div>
+      </div>
+      <p class="foot">Widget <b>illustratif</b> (similarité de surface → score). L'inférence réelle des 11 <span class="mono">model.pt</span> tourne dans <span class="mono">live_app.py</span> (port 7861).</p>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="dashboard" data-part="6" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">06</span>&nbsp; Du modèle à l'usage — le dashboard</div>
+    <h2>Tout le travail, dans <span class="grad">une interface</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card" style="padding:0;overflow:hidden">
+        <div class="winbar"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span class="small muted" style="margin-left:6px">Dashboard audit · 127.0.0.1:7860</span></div>
+        <div class="tabs">
+          <span class="tab on">📊 Vue d'ensemble</span><span class="tab">📊 Bilan comparatif</span><span class="tab">🔬 Théorie &amp; Implémentation</span>
+          <span class="tab">🔬 Détail par modèle</span><span class="tab">🎚️ Atelier seuil &amp; FP/FN</span><span class="tab">🎯 Objectif acc&amp;prec</span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Deux applications</h3>
+        <ul class="clean small">
+          <li><b>Audit (7860)</b> — 6 onglets : ranking, bilan, théorie/glossaire, détail par modèle, atelier seuil &amp; FP/FN, objectif</li>
+          <li><b>Test live + Active Learning (7861)</b> — charge les 11 <span class="mono">model.pt</span> en inférence déterministe, explicabilité, garde-fou hors-domaine</li>
+        </ul>
+        <div class="insight" style="margin-top:8px">+ 20 graphiques (G01–G22) et <b>comparison_master.md</b> régénéré automatiquement.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="scene" id="active" data-part="6" data-accent="#6a32d8">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">06</span>&nbsp; Du modèle à l'usage — active learning</div>
+    <h2>Apprendre plus en <span class="grad">annotant moins</span>.</h2>
+    <div class="grid g2" style="margin-top:8px">
+      <div class="card">
+        <p class="small muted">On cible les paires <b style="color:var(--ink)">incertaines</b> — la « zone grise » près du seuil (<i>uncertainty sampling</i>, MIT L2). Boucle oracle : sélection → label → fine-tune → ré-évaluation sur un <b style="color:var(--ink)">jeu figé sans fuite</b>.</p>
+        <ul class="clean small">
+          <li>la courbe monte vite avec <b>peu</b> de paires bien choisies</li>
+          <li>checkpoints isolés <span class="mono">active_learning/round_n/</span> — les 132 runs restent intacts</li>
+        </ul>
+      </div>
+      <div class="card">
+        <svg viewBox="0 0 400 210" style="width:100%;height:auto">
+          <line x1="40" y1="172" x2="380" y2="172" stroke="#cdd8ea"/><line x1="40" y1="172" x2="40" y2="20" stroke="#cdd8ea"/>
+          <text x="210" y="198" fill="#5e6f8e" font-size="11" text-anchor="middle">paires annotées →</text>
+          <text x="15" y="100" fill="#5e6f8e" font-size="11" text-anchor="middle" transform="rotate(-90 15 100)">composite →</text>
+          <path id="alcurve" d="M40 168 C 110 116, 150 66, 220 52 S 330 40, 380 38" fill="none" stroke="url(#enc)" stroke-width="3"/>
+          <circle cx="40" cy="168" r="4" fill="#d6455d"/><circle cx="220" cy="52" r="4" fill="#c9820a"/><circle cx="380" cy="38" r="4" fill="#1aa86b"/>
+        </svg>
+        <p class="foot center">preuve : étiquetage ciblé sur l'incertitude ≈ bon niveau avec une fraction des annotations.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== PART 7 — CONCLUSION ===================== -->
+<section class="scene" id="conclusion" data-part="7" data-accent="#1f8a52">
+  <div class="wrap inner">
+    <div class="eyebrow"><span class="partno">07</span>&nbsp; Conclusion — ce que le projet prouve</div>
+    <h2>Trois affirmations, <span class="grad">expérimentalement établies</span>.</h2>
+    <div class="grid g3" style="margin-top:8px">
+      <div class="card"><div class="statbig grad">01</div><p class="small muted">Sur le texte long, <b style="color:var(--ink)">n-gramme</b> (vocab) et <b style="color:var(--ink)">attention globale</b> (archi) sont les leviers gagnants — et se substituent l'un à l'autre.</p></div>
+      <div class="card"><div class="statbig grad">02</div><p class="small muted">Le <b style="color:var(--ink)">feature engineering</b> ne paie que s'il épouse le domaine — le phonétique sauve les noms, bruite les produits.</p></div>
+      <div class="card"><div class="statbig grad">03</div><p class="small muted">Le <b style="color:var(--ink)">tuning</b> n'aide que correctement budgété — sous 8 essais, il redevient aléatoire et peut nuire.</p></div>
+    </div>
+    <p class="foot">Chaque affirmation est adossée à des modèles qui ne diffèrent que par le facteur testé — une <b>expérience contrôlée</b>.</p>
+  </div>
+</section>
+
+<section class="scene" id="merci" data-part="7" data-accent="#1f8a52">
+  <div class="wrap inner center">
+    <div class="trophy">🏆</div>
+    <h1 class="grad">Merci de votre attention.</h1>
+    <p class="lead" style="margin:8px auto 16px">132 expériences · 11 modèles · 4 losses · 3 datasets · zéro fuite · champion <b style="color:var(--ink)">ngram_cnn</b>.</p>
+    <div class="card" style="display:inline-block;text-align:left;max-width:680px">
+      <h3>Perspectives</h3>
+      <ul class="clean small">
+        <li>scinder l'étude <span class="mono">bce_focal</span> + relever les budgets de tuning Amazon</li>
+        <li>compléter le holdout cross-source de <b>char_transformer</b></li>
+        <li>déploiement mono-modèle <b>ngram_cnn</b> · baseline légère <b>tfidf</b></li>
+      </ul>
+    </div>
+    <p class="lead" style="margin-top:18px">Questions du jury.</p>
+    <p class="foot">Klouche Djedid Yacine · Encadré par Dr. BENKHALED Hamid Naceur · Université d'Oran 1 Ahmed Ben Bella · <span class="kbd">↑↓</span> naviguer · <span class="kbd">G</span> début</p>
+  </div>
+</section>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/ScrollTrigger.min.js"></script>
+<script>
+(function(){
+  "use strict";
+  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var parts=[
+    {id:0,name:"Sommaire",scene:"toc"},
+    {id:1,name:"Contexte",scene:"contexte"},
+    {id:2,name:"État de l'art",scene:"sota"},
+    {id:3,name:"Solution",scene:"solution"},
+    {id:4,name:"Méthodologie",scene:"methodo"},
+    {id:5,name:"Résultats",scene:"resultats"},
+    {id:6,name:"Usage",scene:"usage"},
+    {id:7,name:"Conclusion",scene:"conclusion"}
+  ];
+  var rail=document.getElementById("rail");
+  parts.forEach(function(p){
+    var b=document.createElement("button"); b.dataset.part=p.id;
+    b.innerHTML='<span class="lbl">'+p.id+' · '+p.name+'</span>';
+    b.addEventListener("click",function(){var el=document.getElementById(p.scene); if(el) el.scrollIntoView({behavior:"smooth"});});
+    rail.appendChild(b);
+  });
+  var railBtns=[].slice.call(rail.children);
+
+  var prog=document.getElementById("progress");
+  function onScroll(){var h=document.body.scrollHeight-window.innerHeight;var p=h>0?window.scrollY/h:0;prog.style.width=(p*100).toFixed(2)+"%";}
+  window.addEventListener("scroll",onScroll,{passive:true}); onScroll();
+
+  /* agenda links */
+  document.querySelectorAll(".agenda a[data-go]").forEach(function(a){
+    a.style.cursor="pointer";
+    a.addEventListener("click",function(){var el=document.getElementById(a.getAttribute("data-go")); if(el) el.scrollIntoView({behavior:"smooth"});});
+  });
+
+  /* typewriter (subtle) */
+  var voEl=document.getElementById("vo");
+  if(voEl){
+    var voText="Le record linkage : reconnaître la même entité du monde réel sous des formes différentes — le problème, et comment nous l'avons mesuré honnêtement.";
+    var cur=document.createElement("span"); cur.className="cursor"; voEl.appendChild(cur);
+    if(reduce){ voEl.insertBefore(document.createTextNode(voText),cur); }
+    else {
+      var started=false;
+      var trig=function(){ if(started) return; started=true; var i=0;
+        (function step(){ if(i<voText.length){ cur.insertAdjacentText("beforebegin",voText.charAt(i)); i++; setTimeout(step,18);} })(); };
+      if(window.ScrollTrigger){ ScrollTrigger.create({trigger:"#contexte",start:"top 70%",once:true,onEnter:trig}); }
+      else setTimeout(trig,600);
+    }
+  }
+
+  var scenes=[].slice.call(document.querySelectorAll(".scene"));
+  if(window.gsap && window.ScrollTrigger){
+    gsap.registerPlugin(ScrollTrigger);
+    scenes.forEach(function(sc){
+      var inner=sc.querySelector(".inner"); if(!inner) return;
+      gsap.to(inner,{opacity:1,y:0,duration:.85,ease:"power3.out",
+        scrollTrigger:{trigger:sc,start:"top 74%",toggleActions:"play none none reverse"}});
+    });
+    document.querySelectorAll(".bar").forEach(function(bar){
+      var span=bar.querySelector("span"); var w=bar.getAttribute("data-w")||0;
+      ScrollTrigger.create({trigger:bar,start:"top 88%",once:true,onEnter:function(){span.style.width=w+"%";}});
+    });
+    var curve=document.getElementById("alcurve");
+    if(curve){var len=curve.getTotalLength();curve.style.strokeDasharray=len;curve.style.strokeDashoffset=len;
+      ScrollTrigger.create({trigger:curve,start:"top 82%",once:true,onEnter:function(){gsap.to(curve,{strokeDashoffset:0,duration:1.5,ease:"power2.out"});}});}
+    scenes.forEach(function(sc){
+      ScrollTrigger.create({trigger:sc,start:"top 55%",end:"bottom 55%",
+        onToggle:function(self){ if(self.isActive){
+          var pt=sc.getAttribute("data-part"); var acc=sc.getAttribute("data-accent")||"#1466d6";
+          document.documentElement.style.setProperty("--accent",acc);
+          railBtns.forEach(function(b){ b.classList.toggle("active", b.dataset.part===pt); });
+          if(window.__setParticleColor) window.__setParticleColor(acc);
+        }}});
+    });
+  } else {
+    scenes.forEach(function(sc){var i=sc.querySelector(".inner"); if(i){i.style.opacity=1;i.style.transform="none";}});
+    document.querySelectorAll(".bar").forEach(function(b){var s=b.querySelector("span");s.style.width=(b.getAttribute("data-w")||0)+"%";});
+  }
+
+  document.addEventListener("keydown",function(e){
+    var idx=curIdx();
+    if(e.key==="ArrowDown"||e.key==="PageDown"){e.preventDefault();go(idx+1);}
+    else if(e.key==="ArrowUp"||e.key==="PageUp"){e.preventDefault();go(idx-1);}
+    else if(e.key==="g"||e.key==="G"){window.scrollTo({top:0,behavior:"smooth"});}
+  });
+  function curIdx(){var mid=window.scrollY+window.innerHeight/2,best=0;scenes.forEach(function(s,i){if(s.offsetTop<=mid)best=i;});return best;}
+  function go(i){i=Math.max(0,Math.min(scenes.length-1,i));scenes[i].scrollIntoView({behavior:"smooth"});}
+
+  /* ===== interactive A<->B ===== */
+  function norm(s){return (s||"").toLowerCase().replace(/[^a-z0-9 ]/g," ").replace(/\s+/g," ").trim();}
+  function ngrams(s,n){s=s.replace(/ /g,"");var o={};for(var i=0;i+n<=s.length;i++)o[s.substr(i,n)]=1;return o;}
+  function jaccard(a,b){var A=Object.assign({},ngrams(a,2),ngrams(a,3)),B=Object.assign({},ngrams(b,2),ngrams(b,3));
+    var ka=Object.keys(A),kb=Object.keys(B);if(!ka.length||!kb.length)return 0;var x=0;ka.forEach(function(k){if(B[k])x++;});return x/(ka.length+kb.length-x);}
+  function lev(a,b){var m=a.length,n=b.length;if(!m)return n;if(!n)return m;var d=[];for(var i=0;i<=m;i++)d[i]=[i];for(var j=0;j<=n;j++)d[0][j]=j;
+    for(i=1;i<=m;i++)for(j=1;j<=n;j++){var c=a.charAt(i-1)===b.charAt(j-1)?0:1;d[i][j]=Math.min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+c);}return d[m][n];}
+  function levRatio(a,b){var L=Math.max(a.length,b.length);return L?1-lev(a,b)/L:1;}
+  function jaro(a,b){if(a===b)return 1;var la=a.length,lb=b.length;if(!la||!lb)return 0;var md=Math.max(0,Math.floor(Math.max(la,lb)/2)-1);
+    var ma=new Array(la).fill(false),mb=new Array(lb).fill(false),m=0;
+    for(var i=0;i<la;i++){var lo=Math.max(0,i-md),hi=Math.min(i+md+1,lb);for(var j=lo;j<hi;j++){if(mb[j])continue;if(a.charAt(i)!==b.charAt(j))continue;ma[i]=mb[j]=true;m++;break;}}
+    if(!m)return 0;var t=0,k=0;for(i=0;i<la;i++){if(!ma[i])continue;while(!mb[k])k++;if(a.charAt(i)!==b.charAt(k))t++;k++;}t/=2;return (m/la+m/lb+(m-t)/m)/3;}
+  function jw(a,b){var j=jaro(a,b),p=0,L=Math.min(4,Math.min(a.length,b.length));for(var i=0;i<L;i++){if(a.charAt(i)===b.charAt(i))p++;else break;}return j+p*0.1*(1-j);}
+  function phon(s){return s.replace(/[^a-z]/g,"").replace(/[aeiou]/g,"").replace(/(.)\1+/g,"$1");}
+  function phonSim(a,b){var pa=phon(a),pb=phon(b);if(!pa&&!pb)return 1;return levRatio(pa,pb);}
+  function sortL(s){return s.replace(/[^a-z]/g,"").split("").sort().join("");}
+  var inA=document.getElementById("inA"),inB=document.getElementById("inB"),nub=document.getElementById("nub"),
+      scoreOut=document.getElementById("scoreOut"),verdict=document.getElementById("verdict"),warn=document.getElementById("warn"),
+      mJac=document.getElementById("mJac"),mJw=document.getElementById("mJw"),mLev=document.getElementById("mLev"),mPho=document.getElementById("mPho");
+  var THRESH=0.75;
+  function compare(){
+    var a=norm(inA.value),b=norm(inB.value);
+    var jc=jaccard(a,b),jww=jw(a,b),lr=levRatio(a,b),ph=phonSim(a,b);
+    var score=Math.max(0,Math.min(1,0.40*jc+0.28*jww+0.20*lr+0.12*ph));
+    mJac.textContent=jc.toFixed(3);mJw.textContent=jww.toFixed(3);mLev.textContent=lr.toFixed(3);mPho.textContent=ph.toFixed(3);
+    scoreOut.textContent="score "+score.toFixed(3); nub.style.left=(score*100)+"%";
+    var m=score>=THRESH; verdict.textContent=m?"✓ MATCH":"✗ NON-MATCH"; verdict.style.color=m?"var(--good)":"var(--bad)";
+    var ana=a.length>0&&sortL(a)===sortL(b)&&a!==b, one=a.split(" ").length===1&&b.split(" ").length===1, contra=(jc<0.10&&score>0.55);
+    if((one&&(ana||a.length<=6))||ana||contra) warn.classList.add("show"); else warn.classList.remove("show");
+  }
+  if(inA&&inB){
+    inA.addEventListener("input",compare);inB.addEventListener("input",compare);
+    document.getElementById("cmpBtn").addEventListener("click",compare);
+    document.getElementById("exMatch").addEventListener("click",function(){inA.value="The French Laundry, Yountville CA";inB.value="French Laundry Restaurant, Yountville";compare();});
+    document.getElementById("exNo").addEventListener("click",function(){inA.value="Joe's Diner, Brooklyn NY";inB.value="Sakura Sushi Bar, Seattle WA";compare();});
+    document.getElementById("exTrap").addEventListener("click",function(){inA.value="dear";inB.value="read";compare();});
+    compare();
+  }
+
+  /* ===== Three.js subtle network (light theme) ===== */
+  function initThree(){
+    if(typeof THREE==="undefined"){document.documentElement.classList.add("no3d");return;}
+    var canvas=document.getElementById("bg-canvas"),gl=null;
+    try{gl=canvas.getContext("webgl")||canvas.getContext("experimental-webgl");}catch(e){}
+    if(!gl){document.documentElement.classList.add("no3d");return;}
+    var renderer=new THREE.WebGLRenderer({canvas:canvas,antialias:true,alpha:true});
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio,2)); renderer.setSize(window.innerWidth,window.innerHeight);
+    var scene=new THREE.Scene();
+    var camera=new THREE.PerspectiveCamera(60,window.innerWidth/window.innerHeight,0.1,100); camera.position.z=16;
+    var COUNT=(window.innerWidth<760)?1800:4200;
+    var geo=new THREE.BufferGeometry(),pos=new Float32Array(COUNT*3);
+    for(var i=0;i<COUNT;i++){var r=13*Math.cbrt(Math.random())+2,th=Math.random()*Math.PI*2,ph=Math.acos(2*Math.random()-1);
+      pos[i*3]=r*Math.sin(ph)*Math.cos(th);pos[i*3+1]=r*Math.sin(ph)*Math.sin(th);pos[i*3+2]=r*Math.cos(ph);}
+    geo.setAttribute("position",new THREE.BufferAttribute(pos,3));
+    var mat=new THREE.PointsMaterial({color:new THREE.Color(0x9fb4d8),size:0.055,transparent:true,opacity:0.55,depthWrite:false});
+    var points=new THREE.Points(geo,mat); scene.add(points);
+    var twinMat=new THREE.MeshBasicMaterial({color:0x9fb4d8,transparent:true,opacity:0.16,wireframe:true});
+    var tA=new THREE.Mesh(new THREE.IcosahedronGeometry(1.7,1),twinMat),tB=new THREE.Mesh(new THREE.IcosahedronGeometry(1.7,1),twinMat.clone());
+    tA.position.set(-5,2,-2);tB.position.set(5,-2,-2);scene.add(tA);scene.add(tB);
+    var target=new THREE.Color(0x9fb4d8);
+    window.__setParticleColor=function(hex){try{var c=new THREE.Color(hex);target.copy(c.lerp(new THREE.Color(0xb8c4dc),0.45));}catch(e){}};
+    var sp=0; window.addEventListener("scroll",function(){var h=document.body.scrollHeight-window.innerHeight;sp=h>0?window.scrollY/h:0;},{passive:true});
+    var mx=0,my=0; window.addEventListener("mousemove",function(e){mx=e.clientX/window.innerWidth-0.5;my=e.clientY/window.innerHeight-0.5;});
+    window.addEventListener("resize",function(){camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();renderer.setSize(window.innerWidth,window.innerHeight);});
+    var t=0;
+    function loop(){t+=0.0014;
+      points.rotation.y=t*0.4+sp*1.0; points.rotation.x=Math.sin(t*0.35)*0.12+sp*0.4;
+      mat.color.lerp(target,0.05); tA.material.color.lerp(target,0.04); tB.material.color.lerp(target,0.04);
+      tA.rotation.x+=0.0025;tA.rotation.y+=0.0032;tB.rotation.x-=0.0025;tB.rotation.y-=0.0032;
+      camera.position.z=16-sp*4; camera.position.x+=((mx*1.6)-camera.position.x)*0.03; camera.position.y+=((-my*1.6)-camera.position.y)*0.03;
+      camera.lookAt(0,0,0); renderer.render(scene,camera); requestAnimationFrame(loop);
+    }
+    loop();
+  }
+  initThree();
+
+  /* slide numbering */
+  var slideno=document.getElementById("slideno");
+  function updateSlideNo(){ if(slideno){ var i=curIdx(); slideno.innerHTML="<b>"+(i+1)+"</b> / "+scenes.length; } }
+  window.addEventListener("scroll",updateSlideNo,{passive:true});
+  window.addEventListener("resize",updateSlideNo,{passive:true});
+  window.addEventListener("load",updateSlideNo);
+  updateSlideNo();
+})();
+</script>
+</body>
+</html>

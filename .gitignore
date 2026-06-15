@@ -8,3 +8,5 @@ results/
 *.pkl
 .venv/
 mlflow.db.orphan-bak
+.DS_Store
+*.bak
