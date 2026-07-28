@@ -41,7 +41,7 @@ Ce fichier centralise TOUS les paramètres pour le dataset `restaurants` (datase
 Les 11 modèles : tfidf, char_cnn, ngram_cnn, char_lstm, ngram_lstm, char_bilstm, ngram_bilstm, ngram_rnn, rnn_attention, char_transformer, char_phonetic.
 
 ## 5. Points d'attention / pièges
-- **Valeurs immuables cross-YAML** : `global.seed=42`, `global.device=cpu`. `generate_configs.py` vérifie cette cohérence. `metric.threshold=0.8` est le fallback global — le threshold réel utilisé par chaque modèle est dans `models.{model}.training.threshold` [v4 — 14 valeurs calibrées, plage 0.65–0.85, §2 P6 CLAUDE.md]. Ne jamais modifier le fallback global; calibrer les seuils per-modèle uniquement.
+- **Valeurs immuables cross-YAML** : `global.seed=42`, `global.device=cpu`. `generate_configs.py` vérifie cette cohérence. `metric.threshold=0.8` est le fallback global — le threshold réel utilisé par chaque modèle est dans `models.{model}.training.threshold` [v4 — 14 valeurs calibrées, plage 0.65–0.85, §2 P6 spécification projet]. Ne jamais modifier le fallback global; calibrer les seuils per-modèle uniquement.
 - `tuning.enabled: true` ici — `generate_configs.py` émet un *warning* (et non une erreur) recommandant `false` en dev.
 - `tuning.n_startup_trials: 5` (S14, était 10) — TPE s'active dès le trial 6.
 - Les poids du composite ne changent JAMAIS : 0.40×AUC + 0.40×F1 + 0.20×Recall.

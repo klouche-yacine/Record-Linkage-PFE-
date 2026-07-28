@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # MIT L1 — Device : CPU direct, M1 Mac
 device = torch.device("cpu")
 
-# MIT L2 — Constantes spéciales — ordre FIXE (CLAUDE.md)
+# MIT L2 — Constantes spéciales — ordre FIXE (spécification projet)
 PAD_IDX = 0
 UNK_IDX = 1
 BOS_IDX = 2
@@ -150,7 +150,7 @@ class CharTransformerEncoder(SiameseBase):
       La position 0 est toujours non-masquée (CLS reçoit toute l'attention).
 
     MIT L2 — BOS/EOS :
-      PAD=0, UNK=1, BOS=2, EOS=3 — ordre FIXE (CLAUDE.md).
+      PAD=0, UNK=1, BOS=2, EOS=3 — ordre FIXE (spécification projet).
       Le préprocesseur ajoute BOS en début et EOS en fin de séquence.
       Le Transformer peut ainsi distinguer début et fin de record.
 
@@ -1164,7 +1164,7 @@ def _device_label() -> str:
 
 def _run_full_sequence() -> None:
     """
-    [7] Séquence complète dans l'ordre canonique CLAUDE.md :
+    [7] Séquence complète dans l'ordre canonique du projet :
 
         restaurants normal → restaurants tuned →
         amazon_google normal → amazon_google tuned →

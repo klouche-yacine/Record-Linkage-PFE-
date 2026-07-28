@@ -63,7 +63,7 @@ LOSS_TO_TUNING_KEY = {
     "triplet":     "triplet",
 }
 
-# P6 — Threshold PER-LOSS × PER-DATASET, plage [0.70, 0.95] (CLAUDE.md).
+# P6 — Threshold PER-LOSS × PER-DATASET, plage [0.70, 0.95] (spécification projet).
 # Bornes dures : toute valeur YAML hors plage est refusée par _validate().
 THRESHOLD_MIN = 0.70
 THRESHOLD_MAX = 0.95
@@ -265,7 +265,7 @@ class Config:
                 hint="Valeurs typiques : 0.75, 0.80, 0.85"
             )
 
-        # P6 — Validation thresholds PER-LOSS [0.70, 0.95] (CLAUDE.md)
+        # P6 — Validation thresholds PER-LOSS [0.70, 0.95] (spécification projet)
         # Tout threshold (per-modèle ou threshold_{loss}) doit être dans la plage.
         for m_name, m_cfg in models.items():
             training = m_cfg.get("training", {})
@@ -284,7 +284,7 @@ class Config:
                     raise ConfigError(
                         f"models.{m_name}.training.{key} = {val} hors plage [0.70, 0.95]",
                         yaml_file=str(self._yaml_path),
-                        hint="P6 CLAUDE.md : threshold per-loss obligatoirement dans [0.70, 0.95]"
+                        hint="P6 spécification projet : threshold per-loss obligatoirement dans [0.70, 0.95]"
                     )
 
     def _resolve_dot(self, data: dict, key: str, default: Any = None) -> Any:

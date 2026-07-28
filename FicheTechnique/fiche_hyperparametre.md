@@ -493,7 +493,7 @@ La régularisation empêche le **surapprentissage (overfitting)** : le modèle m
 | **Rôle** | Garantit qu'aucun enregistrement n'apparaît dans deux splits différents → les métriques de validation reflètent la vraie généralisation. |
 | **Anti-pattern interdit** | Générer toutes les paires puis splitter → les deux membres d'une paire test peuvent être dans train |
 | **Implémentation** | `dataset.py` — `_split_records_*()` → `_generate_pairs(df_train)` + `_generate_pairs(df_val)` + `_generate_pairs(df_test)` séparément |
-| **Règle CLAUDE.md** | P8 — immuable |
+| **Règle spécification projet** | P8 — immuable |
 | **Cours MIT** | L2 — Zero Data Leakage |
 
 ---
@@ -504,7 +504,7 @@ La régularisation empêche le **surapprentissage (overfitting)** : le modèle m
 | **Définition** | Sauvegarde des IDs tokenisés (`.pt`) et du vectorizer TF-IDF (`.pkl`) pour éviter de recalculer à chaque run. |
 | **Rôle** | Réduit le temps de démarrage de plusieurs minutes à quelques secondes. Partagé entre CPU/MPS/GPU. |
 | **Implémentation** | `results/{ds}/cache/` — `preprocessor.py` · `clear_on_vocab_change: true` (régénère si vocab change) |
-| **Règle** | ❌ Ne jamais supprimer `results/{ds}/cache/` — règle P22 CLAUDE.md |
+| **Règle** | ❌ Ne jamais supprimer `results/{ds}/cache/` — règle P22 spécification projet |
 
 ---
 
@@ -541,7 +541,7 @@ La régularisation empêche le **surapprentissage (overfitting)** : le modèle m
 | **Définition** | Graine fixe pour tous les générateurs aléatoires : Python `random`, `numpy`, `torch`, `torch.cuda`. |
 | **Rôle** | **Reproductibilité totale** — le même run produit exactement les mêmes résultats. Indispensable pour comparer des expériences. |
 | **Implémentation** | `config.py` · `reset_parameters(seed=42)` dans SiameseBase (règle R03) · `torch.manual_seed(42)` partout |
-| **Règle** | ❌ Modifier seed = bug — règle P5 + P22 CLAUDE.md |
+| **Règle** | ❌ Modifier seed = bug — règle P5 + P22 spécification projet |
 | **Cours MIT** | L1 — Reproductibilité |
 
 ---
@@ -599,7 +599,7 @@ Ces trois mécanismes adressent la **fragilité statistique** des petits jeux de
 | **Définition** | Combinaison linéaire pondérée de trois métriques : AUC, F1 et Recall. |
 | **Formule** | **`composite = 0.40 × AUC + 0.40 × F1 + 0.20 × Recall`** |
 | **Rôle** | Métrique de décision unique pour comparer les modèles et les losses. AUC mesure la capacité de ranking (indépendant du seuil). F1 mesure l'équilibre précision/rappel. Recall pénalise les FN (matches manqués critiques). |
-| **Règle** | ❌ Formule IMMUABLE — modifier = bug (P5, P22 CLAUDE.md) |
+| **Règle** | ❌ Formule IMMUABLE — modifier = bug (P5, P22 spécification projet) |
 | **Cours MIT** | L1 — AUC/ROC · F1 · Recall |
 
 ---
@@ -630,7 +630,7 @@ Ces trois mécanismes adressent la **fragilité statistique** des petits jeux de
 | **Rôle** | Contrôle le trade-off Précision/Recall. Seuil élevé → plus précis mais plus de FN. Seuil bas → plus de recall mais plus de FP. |
 | **Calibration** | Dérivé du `best_threshold_info` (seuil optimal F1 calculé post-hoc sur le test set). Enregistré dans le YAML par modèle et par dataset. |
 | **Bug corrigé** | Était hardcodé à 0.80 global dans `evaluator.py` L114 — ignorait les YAML. Fix: `Evaluator(config, model_name)` lit `models.{model}.training.threshold`. |
-| **Valeurs** | Plage `[0.65, 0.85]` selon modèle × dataset (voir §2 P6 CLAUDE.md) |
+| **Valeurs** | Plage `[0.65, 0.85]` selon modèle × dataset (voir §2 P6 spécification projet) |
 | **Cours MIT** | L1 — Threshold Calibration |
 
 ---

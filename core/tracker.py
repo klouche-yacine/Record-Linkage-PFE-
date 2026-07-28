@@ -1929,7 +1929,7 @@ class Tracker:
         except Exception:
             threshold_eff = _gt("threshold", 0.80)
 
-        # ── Hyperparamètres FILTRÉS par loss × modèle (CLAUDE.md §9 P17b) ──
+        # ── Hyperparamètres FILTRÉS par loss × modèle (spécification projet §9 P17b) ──
         # On n'affiche QUE ce qui s'applique : pas de "N/A" inutile.
         extra_rows = []
 
@@ -2680,7 +2680,7 @@ class Tracker:
         })
 
         # ── Métrique composite personnalisée ─────────────────────────────────
-        # Figée : 0.40×AUC + 0.40×F1 + 0.20×Recall — CLAUDE.md §3
+        # Figée : 0.40×AUC + 0.40×F1 + 0.20×Recall — spécification projet §3
         # MLflow 3.x — utilise builtin_metrics (classifier evaluator: f1, recall, precision)
         # roc_auc_val capturé depuis la fermeture (outer scope).
         def _composite_eval_fn(eval_df: pd.DataFrame, builtin_metrics: dict) -> MetricValue:

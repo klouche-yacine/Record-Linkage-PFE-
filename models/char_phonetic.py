@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 # MIT L1 — Device : CPU direct, M1 Mac
 device = torch.device("cpu")
 
-# MIT L2 — Constantes spéciales — ordre FIXE (CLAUDE.md)
+# MIT L2 — Constantes spéciales — ordre FIXE (spécification projet)
 PAD_IDX = 0
 UNK_IDX = 1
 BOS_IDX = 2
@@ -1085,7 +1085,7 @@ def _device_label() -> str:
 
 def _run_full_sequence() -> None:
     """
-    [7] Séquence complète dans l'ordre canonique CLAUDE.md :
+    [7] Séquence complète dans l'ordre canonique du projet :
 
         restaurants normal → restaurants tuned →
         amazon_google normal → amazon_google tuned →

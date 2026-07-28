@@ -81,7 +81,7 @@ PAD_IDX=0  UNK_IDX=1  BOS_IDX=2  EOS_IDX=3    # ordre FIXE
 threshold PER-LOSS ∈ [0.70, 0.95]      # config.get_threshold(model, loss)
 ```
 
-## Thresholds PER-LOSS × PER-DATASET v5 (source de vérité : CLAUDE.md §2 P6)
+## Thresholds PER-LOSS × PER-DATASET v5 (source de vérité : spécification projet §2 P6)
 
 `config.get_threshold(model, loss)` résout `threshold_{loss}` → `threshold` per-modèle → global → défaut per-loss, clampé **[0.70, 0.95]**. 88 valeurs (11×4×2) à calibrer depuis `best_threshold_info` (C8 data-driven, drift>0.05 → réaligner). Valeurs proposées : `plan/threshold_perloss_proposed.md`. Tant qu'absent du YAML : fallback per-modèle (rétro-compatible).
 

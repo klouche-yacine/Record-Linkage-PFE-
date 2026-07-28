@@ -1136,7 +1136,7 @@ def _device_label() -> str:
 
 def _run_full_sequence() -> None:
     """
-    [7] Séquence complète dans l'ordre canonique CLAUDE.md :
+    [7] Séquence complète dans l'ordre canonique du projet :
 
         restaurants normal → restaurants tuned →
         amazon_google normal → amazon_google tuned →

@@ -1,7 +1,7 @@
 # THRESHOLDS PER-LOSS PROPOSÉS (data-driven depuis best_threshold_info)
 
 > Généré 2026-06-04 depuis `results/cpu/{ds}/{model}/normal/run_report.json`.
-> ⚠ Ces BTI viennent des runs **PRÉ-FIX** (CLAUDE.md §8). **RECALIBRER après les reruns lr** (étape 4)
+> ⚠ Ces BTI viennent des runs **PRÉ-FIX** (spécification projet §8). **RECALIBRER après les reruns lr** (étape 4)
 > via `audit-normal-threshold` (drift C8 auto). Plage [0.70, 0.95] (P6). Valeurs clampées.
 > Le code `config.get_threshold()` lit déjà `threshold_{loss}` — tant qu'absent : fallback per-modèle.
 

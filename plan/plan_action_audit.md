@@ -1,7 +1,7 @@
 # PLAN D'ACTION — AUDIT ULTIME (source du DASHBOARD interactif)
 
 > Document **VIVANT**. Méthode d'audit des 11 modèles — **4 méthodes** :
-> NORMAL · TUNED · HOLDOUT-NORMAL · HOLDOUT-TUNED (CLAUDE.md §3 P9b).
+> NORMAL · TUNED · HOLDOUT-NORMAL · HOLDOUT-TUNED (spécification projet §3 P9b).
 > **OBJECTIF DÉCISIF : résultats RÉELS, FORTS, SOLIDES — `accuracy ET precision > 80 %` + recall solide.**
 > Le `composite` (0.40·AUC+0.40·F1+0.20·Recall) **ne contrôle PAS la precision** → toujours exposer
 > les DEUX : best_loss(composite) ET la loss qui atteint l'objectif (acc&prec>80, recall max).
@@ -44,7 +44,7 @@
 3. **Ordre des modèles** : tfidf (baseline) → char_cnn → ngram_cnn → char_lstm → ngram_lstm →
    char_bilstm → ngram_bilstm → ngram_rnn → rnn_attention → char_transformer → char_phonetic.
 
-4. **4 MÉTHODES distinctes (CLAUDE.md §3 P9b)** — fichiers + questions différents :
+4. **4 MÉTHODES distinctes (spécification projet §3 P9b)** — fichiers + questions différents :
    - **NORMAL** (critères ①-⑦ ⑩-⑭) : « apprend-il bien ? que corriger ? » → RERUN / TUNED / LIMITE.
    - **TUNED** (critère ⑧ + ⑨ fANOVA) : « le tuning a-t-il amélioré ? » → DEPLOY / DBLP READY / RERUN TUNED.
    - **HOLDOUT-NORMAL** : delta = composite(dblp) − composite(source_normal) → ROBUSTE / SPÉCIALISÉ / FRAGILE.
@@ -64,8 +64,8 @@
 - Les 8 critères sont **séquentiels, pas parallèles** : si ① dit que le modèle ne converge pas,
   les critères ④+ sont du bruit. Ordre = fondations → santé interne → décision → fiabilité → synthèse.
 - **Chaque jugement chiffré doit être confirmé par son plot** (critère ⑦). Désaccord chiffre/plot = creuser (bug).
-- **Règle absolue §3 CLAUDE.md** : jamais d'évaluation sans `evaluating-models` · jamais de FP/FN sans `analyzing-errors`.
-- Chaque levier hyperparamètre cite son **ancrage MIT** (L1/L2) — exigence §3/P10 CLAUDE.md.
+- **Règle absolue §3 spécification projet** : jamais d'évaluation sans `evaluating-models` · jamais de FP/FN sans `analyzing-errors`.
+- Chaque levier hyperparamètre cite son **ancrage MIT** (L1/L2) — exigence §3/P10 spécification projet.
 - **Ne rien lancer / relancer sans ordre explicite.** L'audit lit les résultats sur disque uniquement.
 
 ---
@@ -172,7 +172,7 @@
 ### ⑫ Gain attendu par fix — *« combien de points si je change ce param ? »*
 | | |
 |---|---|
-| **Signal** | patterns projet (CLAUDE.md §8) + `comparison_master.md` |
+| **Signal** | patterns projet (spécification projet §8) + `comparison_master.md` |
 | **Lecture** | ex char_lstm amazon lr fix → +0.117 confirmé (tuned). Table priorité P1/P2/Optuna avec gain estimé |
 | **Skill** | `audit-normal-hyperparams` |
 
@@ -283,7 +283,7 @@ delta_tuned vs delta_normal → **TUNING AIDE / NEUTRE / NUIT**.
 - **margins ↑ contre-productifs** (le TPE préfère bas).
 - **Code mort** : grep le call-site d'un flag avant de croire qu'il agit (ex. `hard_negative_mining`).
 - **Doc drift** : YAML/code = vérité, pas les fiches (vérifier `pos_neg_ratio`, `label_smoothing`,
-  `vocab_type`, seuils). Ex. déjà vu : CLAUDE.md §8 disait char_lstm resto 0.9461 → disque = 1.000.
+  `vocab_type`, seuils). Ex. déjà vu : spécification projet §8 disait char_lstm resto 0.9461 → disque = 1.000.
 - **Runs manquants** : dresser la MATRICE réelle model×dataset×mode (`find run_report.json`) — voir §5.
 - **Composite ≠ objectif** : best_loss(composite) ≠ loss qui atteint acc&prec>80 → **exposer les deux**.
 - **Perfect score = SUSPECT** : composite 1.000 sur 38 paires + K-fold instable → pas un champion.
@@ -354,7 +354,7 @@ H  delta cross-domain    (dblp − source)       → ROBUSTE/SPÉCIALISÉ/FRAGIL
 > ⏳ à faire · 🔄 en cours · ✅ fiche écrite (frontmatter + §0–§8)
 > Composites = `comparison_master.md §1` (rerun complet). **Objectif** = une loss atteint acc&prec>80
 > (extraction `metrics.json` 2026-06-11). **OBJ resto/amz** : ✅ = au moins une loss passe · ❌ = aucune.
-> **DBLP holdout-normal = VALIDE** (fix §10e CLAUDE.md : vocab+poids source, 11/11 + 6 graphes).
+> **DBLP holdout-normal = VALIDE** (fix §10e spécification projet : vocab+poids source, 11/11 + 6 graphes).
 
 | # | Modèle | Resto comp. | OBJ resto | Amz comp. | OBJ amz | Δ holdout-N | K-fold | Audit |
 |---|--------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|

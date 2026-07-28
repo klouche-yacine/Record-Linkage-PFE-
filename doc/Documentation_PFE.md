@@ -231,7 +231,7 @@ Phase A — Audit     : Quel rôle ? Quelles dépendances ? Quels concepts MIT ?
 Phase B — Code      : Header MIT + SiameseBase contract + encode() + CLI
 Phase C — Exécution : 15 tests + 3 datasets + lecture vrais résultats
 Phase D — Décision  : GOOD → continuer / OVERFIT/UNDERFIT → ajuster
-Phase E — Commit    : git commit + mise à jour CLAUDE.md
+Phase E — Commit    : git commit + mise à jour des notes projet
 ```
 
 ---
@@ -1190,7 +1190,6 @@ ngram_cnn [18/27] → à faire
 ```
 Project_PFE/
 │
-├── CLAUDE.md                       ← Mémoire projet (mis à jour chaque session)
 │
 ├── data/                           ← NE PAS TOUCHER — données brutes nettoyées
 │   ├── restaurants/
@@ -1290,7 +1289,7 @@ Project_PFE/
 [D05] MIT 6.S191 → chaque concept théorique mappé à du code réel
 [D06] Analyse réelle → exécuter, lire les vrais résultats, décider
 [D07] Validation → ne pas passer au fichier suivant sans [OK]
-[D08] CLAUDE.md → mis à jour en fin de chaque session
+[D08] spécification projet → mis à jour en fin de chaque session
 ```
 
 ---
@@ -1313,7 +1312,7 @@ Project_PFE/
 
 **4. Pipeline reproductible**
 > seed=42 partout + MLflow tracking → les expériences sont reproductibles à l'identique.
-> git log traçable + CLAUDE.md → historique complet de chaque décision.
+> git log traçable + spécification projet → historique complet de chaque décision.
 
 ### 20.2 Hiérarchie des contributions
 

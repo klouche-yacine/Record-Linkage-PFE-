@@ -1291,7 +1291,7 @@ def _device_label() -> str:
 
 def _run_full_sequence() -> None:
     """
-    [7] Séquence complète dans l'ordre canonique CLAUDE.md :
+    [7] Séquence complète dans l'ordre canonique du projet :
 
         restaurants normal → restaurants tuned →
         amazon_google normal → amazon_google tuned →
@@ -1338,7 +1338,7 @@ def main_menu() -> None:
       Phase B (code)    → fait ✅
       Phase C (exec)    → CE MENU — on lance, on lit les résultats
       Phase D (décision)→ après lecture résultats dans ce menu
-      Phase E (commit)  → git commit + CLAUDE.md + ngram_cnn.py [18/27]
+      Phase E (commit)  → git commit + notes projet + ngram_cnn.py [18/27]
 
     Ordre recommandé :
       [1] Tests → tous [OK] ?
